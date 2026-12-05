@@ -1,17 +1,17 @@
 #requires -Version 7.2
 <#
-Ollama Overnight Benchmark 3.1 — Windows / PowerShell 7
+Ollama Overnight Benchmark 3.2 — Windows / PowerShell 7
 Run with no arguments. Local synthetic repository fixtures only. Generated code is never executed.
-Default: 12-hour active wall-clock budget per invocation, 3 GiB RAM reserve, 2 GiB emergency floor.
+Default: 12-hour active wall-clock budget per invocation, 2 GiB RAM reserve, 1.5 GiB emergency floor.
 Resume the same unfinished campaign simply by running this script again. No model deletion.
 #>
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
-$script:Version = '3.1'
+$script:Version = '3.2'
 $script:Deadline = [datetime]::UtcNow.AddHours(12)
 $TimeoutSeconds = 420
-$MinFreeRamGiB = 3.0
-$AbortFreeRamGiB = 2.0
+$MinFreeRamGiB = 2.0
+$AbortFreeRamGiB = 1.5
 $ReserveDiskGiB = 15.0
 $DownloadBudgetGiB = 43.0
 $base = 'http://127.0.0.1:11434'
