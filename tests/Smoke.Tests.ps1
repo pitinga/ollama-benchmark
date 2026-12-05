@@ -64,7 +64,7 @@ try {
     Save-Reports -Force
     Assert-That (Test-Path (Join-Path $script:root 'report.html')) 'HTML generated'
     Assert-That ((Import-Csv (Join-Path $script:root 'samples.csv')).Count -eq 1) 'CSV sample exported'
-    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.6') 'Dynamic report version'
+    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.7') 'Dynamic report version'
     $h=Get-JobHash $jobs
     $k1=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 64 $h
     $k2=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 128 $h
@@ -110,6 +110,31 @@ try {
     $null=Invoke-Api '/control' @{malformed_failures=1}
     $fixedMalformed=Test-Run 'Screen' -1 8 8192 'malformed-retry' $jobs
     Assert-That ($fixedMalformed.Status -eq 'OK' -and $script:recordKeys.Count -eq ($beforeMalformed+1)) 'Malformed stream recovers and commits once'
+    $baselineCount=$script:recordKeys.Count
+    $null=Invoke-Api '/control' @{runner_failures=3}
+    $unstable=Test-Run 'Screen' -1 8 8192 'runner-unstable' $jobs
+    Assert-That ($unstable.Status -eq 'UNSTABLE' -and $null -eq $unstable.ScoreSec -and !$script:ownsModel) 'Repeated runner crash isolated after verified cleanup and responsive API'
+    Assert-That ($script:recordKeys.Count -eq ($baselineCount+1)) 'Unstable configuration checkpointed once'
+    $callsBefore=(Invoke-Api '/calls').calls
+    $againUnstable=Test-Run 'Screen' -1 8 8192 'runner-unstable' $jobs
+    Assert-That ($againUnstable.Status -eq 'UNSTABLE' -and (Invoke-Api '/calls').calls -eq $callsBefore) 'Unstable configuration not retried on resume'
+    $baselineCount=$script:recordKeys.Count
+    $null=Invoke-Api '/control' @{runner_failures=3;runner_health_failure=$true}
+    Assert-Fails {Test-Run 'Screen' -1 8 8192 'runner-health-failed' $jobs} '^TRANSIENT'
+    Assert-That ($script:recordKeys.Count -eq $baselineCount) 'No isolation checkpoint when API health fails'
+    $null=Invoke-Api '/control' @{runner_health_failure=$false;tags_failures=0}
+    $savedTimeout=$TimeoutSeconds
+    $TimeoutSeconds=1
+    $null=Invoke-Api '/control' @{delay_inference=3}
+    $timed=Test-Run 'Screen' -1 8 8192 'local-timeout' $jobs
+    Assert-That ($timed.Status -eq 'TIMEOUT' -and $null -eq $timed.ScoreSec -and $timed.RequestTimeoutSeconds -eq 1) 'Local inference timeout isolated without three long retries'
+    $TimeoutSeconds=$savedTimeout
+    $null=Invoke-Api '/control' @{delay_inference=0}
+    $longJob=New-Job 'long' 'Performance' 10649 96
+    $estimate=Get-InferenceTimeout $longJob -1 8 16384
+    Assert-That ($estimate -ge $TimeoutSeconds -and $estimate -le $script:maxInferenceSeconds) 'Adaptive inference timeout bounded by configured cap'
+    Assert-That ((Get-InferenceTimeout $jobs[0] -1 8 8192) -eq $TimeoutSeconds) 'Short workload uses original timeout'
+    Assert-That ((Get-InferenceTimeout (New-Job 'long' 'Performance' 10649 96) 0 12 16384) -gt $TimeoutSeconds) 'Unmeasured long context receives extended timeout'
     $null=Invoke-Api '/control' @{external_on_inference=$true}
     $countBefore=$script:recordKeys.Count
     Assert-Fails {Test-Run 'Screen' -1 8 8192 'external-during-inference' $jobs} '^CONCURRENT'
@@ -290,6 +315,49 @@ try {
     Set-Content (Join-Path $rd 'state.json') '{"broken":'
     Assert-That ($null -eq (Find-ResumeState 'test-fingerprint')) 'Corrupt state preserved; fresh run required'
     Assert-That (Test-Path (Join-Path $rd 'state.json')) 'Corrupt state not deleted'
+    # Build a realistic V3.4 record/state fixture in a separate campaign.
+    $originalRoot=$script:root
+    $originalState=$script:state
+    $originalRecords=$script:records
+    $originalKeys=$script:recordKeys
+    $script:records=[System.Collections.Generic.List[object]]::new()
+    $script:recordKeys=@{}
+    $legacyId='20261204-232905-378'
+    $legacyRoot=Join-Path $OutputDirectory $legacyId
+    foreach ($d in @('records','models','recommended','in-progress')) {$null=New-Item -ItemType Directory -Path (Join-Path $legacyRoot $d) -Force}
+    $observed=[ordered]@{Version='3.4';OllamaVersion='mock-1';PowerShell='7.7.0';CPU=@(@{Name='Mock CPU'});GPU=@(@{Name='Mock GPU'});RamBytes=16GB;ModelsDirectory=$ModelsDirectory;Models=[ordered]@{'mock:3b'=2.0};Threads=@(0,8);RamReserveGiB=2.0;HardRamFloorGiB=1.5;DiskReserveGiB=15.0;DownloadBudgetGiB=43.0;Environment=@()}
+    Save-Json $observed (Join-Path $legacyRoot 'environment.json')
+    Save-Json $script:cases (Join-Path $legacyRoot 'quality-rubric.json')
+    $legacyRecord=ConvertFrom-Json (ConvertTo-Json -InputObject $row -Depth 30)
+    $legacyRecord.Version='3.4'
+    $legacyRecord.PSObject.Properties.Remove('EngineVersion')
+    $script:protocolVersion='3.4'
+    $legacyRecord.Key=Get-RecordKey $legacyRecord.Phase $legacyRecord.Model $legacyRecord.Digest $legacyRecord.GpuLayers $legacyRecord.Threads $legacyRecord.Context $legacyRecord.Variant $legacyRecord.Thinking $legacyRecord.Batch $legacyRecord.JobHash
+    $script:protocolVersion=$script:Version
+    $legacyPath=Join-Path (Join-Path $legacyRoot 'records') ($legacyRecord.Key+'.json')
+    Save-Json $legacyRecord $legacyPath
+    Save-Json ([ordered]@{RunId=$legacyId;Version='3.4';Fingerprint=('a'*64);Completed=$false;CompletedRecords=1;DownloadBudgetUsed=38.6;PendingDownload=$null;OwnedModel=$null;Sessions=@();LastStatus='TRANSIENT'}) (Join-Path $legacyRoot 'state.json')
+    $legacyHash=(Get-FileHash -LiteralPath $legacyPath).Hash
+    $legacyStateHash=(Get-FileHash -LiteralPath (Join-Path $legacyRoot 'state.json')).Hash
+    $pointer=Join-Path $OutputDirectory 'current.json'
+    Save-Json @{RunId=$legacyId} $pointer
+    $legacy=Find-LegacyCampaign $pointer $observed
+    Assert-That ($legacy.Root -eq $legacyRoot) 'Compatible V3.4 campaign detected'
+    $observed.RamBytes=8GB
+    Assert-Fails {Find-LegacyCampaign $pointer $observed} '^MIGRATION: incompatible RamBytes'
+    $observed.RamBytes=16GB
+    $migration=Copy-LegacyCampaign $legacy 'new-fingerprint' $observed
+    Assert-That ($migration.State.ImportedRecords -eq 1 -and $migration.State.ProtocolVersion -eq '3.4' -and $migration.State.Version -eq $script:Version -and $migration.State.DownloadBudgetUsed -eq 38.6) 'Migration preserves protocol, checkpoint count and download budget'
+    Assert-That ((Get-FileHash -LiteralPath $legacyPath).Hash -eq $legacyHash -and (Get-FileHash -LiteralPath (Join-Path $legacyRoot 'state.json')).Hash -eq $legacyStateHash) 'Original legacy record and state unchanged'
+    $script:root=$migration.Root;$script:state=$migration.State;$script:protocolVersion='3.4'
+    $script:records.Clear();$script:recordKeys.Clear()
+    Import-Records -Strict
+    $callsBefore=(Invoke-Api '/calls').calls
+    $script:Model=$legacyRecord.Model
+    $resumed=Test-Run $legacyRecord.Phase $legacyRecord.GpuLayers $legacyRecord.Threads $legacyRecord.Context $legacyRecord.Variant $jobs
+    Assert-That ($resumed.Key -eq $legacyRecord.Key -and (Invoke-Api '/calls').calls -eq $callsBefore) 'Migrated V3.4 workload reuses original key without rerunning'
+    $script:root=$originalRoot;$script:state=$originalState;$script:protocolVersion=$script:Version
+    $script:records=$originalRecords;$script:recordKeys=$originalKeys
     Write-Host 'All deterministic smoke tests passed.' -ForegroundColor Green
 } finally {
     if ($proc -and !$proc.HasExited) {Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue}
