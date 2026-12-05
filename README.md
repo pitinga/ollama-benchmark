@@ -1,1 +1,47 @@
-# ollama-benchmark
+# Ollama Benchmark
+
+A reproducible, unattended Windows / PowerShell 7 benchmark for local Ollama models, focused on code review, refactoring and multi-file development rather than autocomplete.
+
+## Run
+
+1. Start Ollama Desktop and close other Ollama conversations.
+2. Keep the computer plugged in, with at least 3 GiB of available physical RAM and 15 GiB free on the model drive after downloads.
+3. From a PowerShell 7 session run:
+
+```powershell
+.\Ollama-Benchmark.ps1
+```
+
+No command-line parameters are needed. The default active wall-clock budget is 12 hours per invocation, including downloads; cleanup and report generation may finish after that deadline. Rerun the same command to resume an incomplete campaign on the same machine, with the same benchmark version and observed environment. Do not run multiple instances.
+
+## Scope and methodology
+
+- Eleven selected models from 2B to 9B. Missing models are downloaded only when resource preflight permits.
+- Nine GPU placement targets (automatic plus 0–87.5% in 12.5% steps), using architecture-specific layer counts. Placement is measured via Ollama, not assumed.
+- Threads: auto, 2, 4, 6, 8, 10, 12, with larger counts automatically added on more powerful hosts. Unsupported counts are omitted.
+- 2K fallback; 4K, 8K, 16K and 32K contexts subject to model limits and memory. Batch tests: auto, 64, 128, 256, 512, 1024.
+- Eight phases: model preparation/pilot, 14 coding fixtures, early repository context checks, hardware matrix (round-robin), finalist repetition, context stress, batch and thinking.
+- Performance score estimates time for 512 input + 256 output tokens using measured rates. Lower is better. Model quality is separate: lexical evidence and output-format validation are heuristic, not proof of correctness. PowerShell patches can be parsed but generated code is never executed.
+- Input lengths are estimated; actual prompt and output token counts are recorded. Context retrieval uses two sentinel values. GPU allocation is not live GPU utilization.
+- Model digests, hardware, settings and PowerShell/Ollama versions are saved for comparison. Different machines create different campaigns. Change the internal model catalog and limits for future hardware if desired; there is no mandatory CLI argument.
+- Disk/RAM guards are sampled, not OS-enforced quotas. Critical memory pressure stops the current configuration; it can continue only after unloading and confirming recovery. Unrecoverable resource or cleanup problems stop safely and preserve results.
+- No installed models are deleted and no persistent Ollama settings are changed. An existing cached model may be unloaded at startup; avoid concurrent requests. The benchmark cannot distinguish another request to the same model.
+- The tests use synthetic source files; no private repositories are read. The run directory is ignored by Git because metadata may contain local paths. Review/redact output before publishing historical results.
+
+## Results
+
+Results are stored under `ollama-benchmark-overnight/<run-id>/`, relative to the script. See `report.html`, `models-summary.csv`, `configurations.csv`, `samples.csv`, `quality.csv`, `best-per-context.csv` and the per-configuration JSON records. Partial results and errors are retained for diagnosis. The recommended Modelfiles are not applied automatically.
+
+Historical measurements: [Intel Core i7-1265U baseline](docs/results/2026-12-04-iris-xe.md).
+
+## CI and development
+
+CI parses all PowerShell scripts and runs static analysis and deterministic tests on Windows. The mock HTTP fixture covers the streaming path, successful load/unload, checkpoint reuse, report creation, malformed/incomplete responses, HTTP errors, deadline and critical-memory guard. These checks use no Ollama installation or model downloads. They do not establish performance or driver compatibility on the target computer.
+
+To run the smoke tests locally (requires Python and PowerShell 7):
+
+```powershell
+pwsh -NoProfile -File tests/Smoke.Tests.ps1
+```
+
+The hardware benchmark is deliberately not executed on hosted CI runners.
