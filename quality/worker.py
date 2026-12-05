@@ -1,6 +1,5 @@
 """Trusted Python worker; launched ONLY inside a disposable Linux container."""
 import contextlib
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -13,18 +12,26 @@ import tempfile
 def evaluate(payload):
     task, solution = payload["task"], payload["solution"]
     if task["suite"] == "evalplus":
-        from evalplus.evaluate import get_groundtruth, check_correctness
-        from evalplus.eval import PASS
+        from evalplus.eval import PASS, untrusted_check
+        from evalplus.gen.util import trusted_exec
+        from evalplus.config import DEFAULT_MIN_TIME_LIMIT, DEFAULT_GT_TIME_LIMIT_FACTOR
         if importlib.metadata.version("evalplus") != task["source"]["package"]:
             raise RuntimeError("EvalPlus package version does not match the dataset.")
         problem = task["problem"]
-        key = hashlib.sha256(json.dumps(problem, sort_keys=True).encode()).hexdigest()
-        expected = get_groundtruth({problem["task_id"]: problem}, key, [])
-        result = check_correctness("humaneval", 0, problem, solution,
-                                   expected[problem["task_id"]], fast_check=False)
-        return {"status": "PASS" if result["base"][0] == PASS and result["plus"][0] == PASS else "FAIL",
-                "base_pass": result["base"][0] == PASS,
-                "plus_pass": result["plus"][0] == PASS}
+        # Match EvalPlus v0.3.1 check_correctness for HumanEval+, without
+        # importing its unrelated model providers or sharing a writable cache.
+        checks = {}
+        for cohort in ("base", "plus"):
+            inputs = problem[cohort + "_input"]
+            expected, timings = trusted_exec(problem["prompt"] + problem["canonical_solution"],
+                                             inputs, problem["entry_point"], record_time=True)
+            result = untrusted_check("humaneval", solution, inputs, problem["entry_point"],
+                                     expected=expected, atol=problem["atol"], ref_time=timings,
+                                     fast_check=False, min_time_limit=DEFAULT_MIN_TIME_LIMIT,
+                                     gt_time_limit_factor=DEFAULT_GT_TIME_LIMIT_FACTOR)
+            checks[cohort] = result[0] == PASS
+        return {"status": "PASS" if all(checks.values()) else "FAIL",
+                "base_pass": checks["base"], "plus_pass": checks["plus"]}
     if task["suite"] != "aider-polyglot" or not re.fullmatch(r"[a-z][a-z0-9_]*", task["module"]):
         raise ValueError("Unsupported Python task")
     with tempfile.TemporaryDirectory(dir="/tmp") as folder:
