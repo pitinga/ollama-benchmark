@@ -326,7 +326,7 @@ function Save-Record($Row) {
 function Convert-ApiLine([string]$Line,[string]$Endpoint) {
     try {
         $part=ConvertFrom-Json -InputObject $Line -ErrorAction Stop -NoEnumerate
-        if ($part -isnot [pscustomobject]) {throw 'Expected a JSON object.'}
+        if ($null -eq $part -or $part.GetType() -ne [System.Management.Automation.PSCustomObject]) {throw 'Expected a JSON object.'}
         return $part
     } catch {
         # Server framing/JSON errors are retryable, not a terminal benchmark result.
