@@ -1,0 +1,45 @@
+name: Copilot Static Review
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/overnight-benchmark]
+    paths:
+      - '.github/workflows/copilot-review.yml'
+permissions:
+  contents: read
+  copilot-requests: write
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Install GitHub Copilot CLI
+        run: |
+          npm install --global @github/copilot
+          copilot --version
+      - name: Request independent read-only static review
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_AUTO_UPDATE: 'false'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/copilot-review"
+          prompt="$(cat docs/review/copilot-static-review.md)"
+          copilot -p "$prompt" -s --no-ask-user --no-auto-update --allow-tool=read --deny-tool=shell,write,url,memory,github | tee "$RUNNER_TEMP/copilot-review/review.md"
+          test -s "$RUNNER_TEMP/copilot-review/review.md"
+          cat "$RUNNER_TEMP/copilot-review/review.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload review report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: copilot-static-review
+          path: ${{ runner.temp }}/copilot-review/review.md
+          if-no-files-found: warn
+          retention-days: 30
