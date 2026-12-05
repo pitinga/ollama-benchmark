@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False, "malformed_failures": 0, "missing_reason": False, "missing_pulls": 0, "pull_counts": {}}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False, "malformed_failures": 0, "missing_reason": False, "missing_pulls": 0, "pull_counts": {}, "runner_failures": 0, "runner_health_failure": False}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -177,6 +177,12 @@ class Handler(BaseHTTPRequestHandler):
         if state["external_on_inference"]:
             state["external"] = True
             state["external_on_inference"] = False
+        if state["runner_failures"] > 0:
+            state["runner_failures"] -= 1
+            if state["runner_health_failure"] and state["runner_failures"] == 0:
+                state["tags_failures"] = 1
+            self.send_json({"error": "an error was encountered while running the model: connection forcibly closed by remote host"}, 500)
+            return
         if state["stream_failures"] > 0:
             state["stream_failures"] -= 1
             self.close_connection = True
