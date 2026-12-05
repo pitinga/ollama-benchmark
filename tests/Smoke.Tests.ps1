@@ -106,8 +106,15 @@ try {
     $stillLoaded=@(Get-Running)
     Assert-That ($stillLoaded.Count -eq 1 -and $stillLoaded[0].name -eq 'external:3b' -and !$script:ownsModel) 'Own model unloaded; external model untouched'
     Assert-That ($script:recordKeys.Count -eq $countBefore) 'Concurrency interruption does not create terminal checkpoint'
-    $null=Invoke-Api '/control' @{external=$false}
-    $null=Invoke-Api '/control' @{short_output=$true}
+    Assert-Fails {Initialize-ModelSession} '^CONCURRENT'
+    Assert-That (@(Get-Running).Count -eq 1) 'Resume does not evict unowned external model'
+    $null=Invoke-Api '/control' @{external=$false;loaded=$true}
+    $script:state.OwnedModel='mock:3b'
+    Initialize-ModelSession
+    Assert-That (@(Get-Running).Count -eq 0 -and $null -eq $script:state.OwnedModel) 'Restart reclaims only previously owned model'
+    $null=Invoke-Api '/control' @{bad_ps=$true}
+    Assert-Fails {Get-Running} '^TRANSIENT'
+    $null=Invoke-Api '/control' @{bad_ps=$false;short_output=$true}
     $short=Test-Run 'Screen' -1 8 8192 'short-stop' $jobs
     Assert-That ($short.Status -eq 'INVALID' -and !$short.Samples[0].Valid -and $null -eq $short.ScoreSec) 'Short natural stop excluded from speed ranking'
     $null=Invoke-Api '/control' @{short_output=$false}
@@ -165,10 +172,13 @@ try {
     $script:Deadline=[datetime]::UtcNow.AddMinutes(1)
     Start-CampaignSession
     Set-CampaignPhase 'PHASE TEST'
-    $script:Deadline=[datetime]::UtcNow.AddSeconds(-1)
-    Assert-Fails { Assert-Time } 'TIME_BUDGET'
     $countBefore=$script:recordKeys.Count
-    Assert-Fails {Test-Run 'Screen' -1 8 8192 'deadline-resume' $jobs} 'TIME_BUDGET'
+    $null=Invoke-Api '/control' @{delay_inference=4}
+    $script:Deadline=[datetime]::UtcNow.AddSeconds(2)
+    Assert-Fails {Test-Run 'Screen' -1 8 8192 'deadline-resume' $jobs} '^TIME_BUDGET'
+    Assert-That ($script:recordKeys.Count -eq $countBefore -and !$script:ownsModel) 'Deadline during real HTTP inference leaves pending configuration and cleans up'
+    Assert-Fails { Assert-Time } 'TIME_BUDGET'
+    $null=Invoke-Api '/control' @{delay_inference=0}
     $script:state.LastStatus='TIME_BUDGET: session ended'
     Finish-CampaignSession (Get-CampaignExitCode $script:state.LastStatus)
     Assert-That (!$script:state.Completed -and $script:state.Sessions[0].ExitCode -eq 2) 'Deadline exits with distinct resumable status'
