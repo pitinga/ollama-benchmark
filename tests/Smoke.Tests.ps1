@@ -93,7 +93,14 @@ try {
     $script:Deadline=[datetime]::UtcNow.AddSeconds(-1)
     Assert-Fails { Assert-Time } 'TIME_BUDGET'
     $script:Deadline=[datetime]::UtcNow.AddMinutes(2)
+    Assert-That ($MinFreeRamGiB -eq 2.0 -and $AbortFreeRamGiB -eq 1.5) 'Revised RAM guard defaults'
+    function Get-FreeRamGiB { 2.0 }
+    Measure-Ram -Force -Guard
+    Assert-That (!$script:peakPressure) '2 GiB does not trigger emergency guard'
     function Get-FreeRamGiB { 1.5 }
+    Measure-Ram -Force -Guard
+    Assert-That (!$script:peakPressure) 'Emergency floor equality is allowed'
+    function Get-FreeRamGiB { 1.4 }
     Assert-Fails { Measure-Ram -Force -Guard } 'RAM_HARD'
     Write-Host 'All deterministic smoke tests passed.' -ForegroundColor Green
 } finally {
