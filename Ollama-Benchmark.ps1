@@ -1,13 +1,13 @@
 #requires -Version 7.2
 <#
-Ollama Overnight Benchmark 3.4 — Windows / PowerShell 7
+Ollama Overnight Benchmark 3.5 — Windows / PowerShell 7
 Run with no arguments. Local synthetic repository fixtures only. Generated code is never executed.
 Default: 12-hour active wall-clock budget per invocation, 2 GiB RAM reserve, 1.5 GiB emergency floor.
 Resume the same unfinished campaign simply by running this script again. No model deletion.
 #>
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
-$script:Version = '3.4'
+$script:Version = '3.5'
 $script:Deadline = [datetime]::UtcNow.AddHours(12)
 $TimeoutSeconds = 420
 $MinFreeRamGiB = 2.0
@@ -178,9 +178,31 @@ function Initialize-ModelSession {
 }
 function Get-CampaignExitCode([string]$Status) {
     if ($Status -eq 'COMPLETE_WITH_ELIGIBILITY_LIMITS') {return 0}
+    if ($Status -eq 'COMPLETE_NO_ELIGIBLE_MODELS') {return 4}
     if ($Status -match '^TIME_BUDGET') {return 2}
     if ($Status -match '^TRANSIENT') {return 3}
     return 1
+}
+function Set-ScheduleCompleted {
+    Assert-Time
+    # Only models prepared for this invocation and their current digests count.
+    $eligible=@(foreach ($name in $script:models.Keys) {
+        if ($script:metadata.ContainsKey($name)) {
+            $best=Get-Best $name
+            if ($best) {$best}
+        }
+    })
+    if ($eligible.Count) {
+        $script:state.LastStatus='COMPLETE_WITH_ELIGIBILITY_LIMITS'
+        Log 'All scheduled phases finished for eligible models. Review skipped/invalid configurations in the reports.' Green
+    } else {
+        $script:state.LastStatus='COMPLETE_NO_ELIGIBLE_MODELS'
+        Log 'All scheduled phases finished, but no model produced valid performance results. Review eligibility limits and start a new campaign when ready.' Yellow
+    }
+    Get-CampaignExitCode $script:state.LastStatus
+}
+function Set-CampaignCompletion([int]$Code) {
+    $script:state.Completed=(($Code -eq 0 -and $script:state.LastStatus -eq 'COMPLETE_WITH_ELIGIBILITY_LIMITS') -or ($Code -eq 4 -and $script:state.LastStatus -eq 'COMPLETE_NO_ELIGIBLE_MODELS'))
 }
 function Save-CampaignState {
     if ($script:root -and $script:state) {
@@ -301,31 +323,61 @@ function Save-Record($Row) {
         if (Test-Path -LiteralPath $partial) {Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue}
     }
 }
+function Convert-ApiLine([string]$Line,[string]$Endpoint) {
+    try {
+        $part=ConvertFrom-Json -InputObject $Line -ErrorAction Stop -NoEnumerate
+        if ($part -isnot [pscustomobject]) {throw 'Expected a JSON object.'}
+        return $part
+    } catch {
+        # Server framing/JSON errors are retryable, not a terminal benchmark result.
+        # Do not embed the untrusted response or exception text in the classifier.
+        throw "TRANSIENT: malformed JSON object received from $Endpoint."
+    }
+}
 function Pull-Model([string]$Name) {
     # API streams progress. Cancel if disk falls below reserve; downloaded blobs are not deleted.
     $cts=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds([math]::Max(1,[math]::Min(3600,($script:Deadline-[datetime]::UtcNow).TotalSeconds))))
+    $idle=[Threading.CancellationTokenSource]::CreateLinkedTokenSource($cts.Token)
+    $idle.CancelAfter([TimeSpan]::FromSeconds($TimeoutSeconds))
     $req=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post,"$base/api/pull")
     $req.Content=[Net.Http.StringContent]::new((@{model=$Name;stream=$true}|ConvertTo-Json -Compress),[Text.Encoding]::UTF8,'application/json')
-    $response=$null;$reader=$null;$done=$false;$lastCheck=[datetime]::MinValue
+    $response=$null;$reader=$null;$done=$false;$lastCheck=[datetime]::MinValue;$lastProgress=$null
     try {
-        $task=$client.SendAsync($req,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token)
-        while (!$task.IsCompleted) { $cts.Token.ThrowIfCancellationRequested();Assert-Time;if (([datetime]::UtcNow-$lastCheck).TotalSeconds -ge 2) {$lastCheck=[datetime]::UtcNow;Update-DownloadUsage -Guard};Start-Sleep -Milliseconds 250 }
-        $response=$task.GetAwaiter().GetResult();$null=$response.EnsureSuccessStatusCode()
+        $task=$client.SendAsync($req,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$idle.Token)
+        while (!$task.IsCompleted) { Assert-Time;$idle.Token.ThrowIfCancellationRequested();if (([datetime]::UtcNow-$lastCheck).TotalSeconds -ge 2) {$lastCheck=[datetime]::UtcNow;Update-DownloadUsage -Guard};Start-Sleep -Milliseconds 250 }
+        $response=$task.GetAwaiter().GetResult()
+        Assert-Time;$idle.Token.ThrowIfCancellationRequested()
+        if ([int]$response.StatusCode -eq 404) {throw 'MISSING_MODEL: Ollama pull returned HTTP 404.'}
+        $null=$response.EnsureSuccessStatusCode()
+        $idle.CancelAfter([TimeSpan]::FromSeconds($TimeoutSeconds))
         Update-DownloadUsage -Guard
-        $reader=[IO.StreamReader]::new($response.Content.ReadAsStreamAsync($cts.Token).GetAwaiter().GetResult())
+        $reader=[IO.StreamReader]::new($response.Content.ReadAsStreamAsync($idle.Token).GetAwaiter().GetResult())
         while ($true) {
-            $task=$reader.ReadLineAsync($cts.Token).AsTask()
+            $task=$reader.ReadLineAsync($idle.Token).AsTask()
             while (!$task.IsCompleted) {
-                $cts.Token.ThrowIfCancellationRequested();Assert-Time
+                Assert-Time;$idle.Token.ThrowIfCancellationRequested()
                 if (([datetime]::UtcNow-$lastCheck).TotalSeconds -ge 2) {
                     $lastCheck=[datetime]::UtcNow
                     Update-DownloadUsage -Guard
                 }
                 Start-Sleep -Milliseconds 250
             }
-            $line=$task.GetAwaiter().GetResult();if ($null -eq $line) { break };if (!$line.Trim()) { $cts.Token.ThrowIfCancellationRequested();Assert-Time;Update-DownloadUsage -Guard;continue }
-            $part=$line|ConvertFrom-Json
-            if ($part.error) { throw [string]$part.error }
+            $line=$task.GetAwaiter().GetResult()
+            Assert-Time;$idle.Token.ThrowIfCancellationRequested()
+            if ($null -eq $line) {break}
+            if (!$line.Trim()) {Update-DownloadUsage -Guard;continue}
+            $part=Convert-ApiLine $line '/api/pull'
+            if ($part.error) {
+                if ([string]$part.error -match '(?i)pull model manifest: (file does not exist|manifest unknown|not found)') {throw 'MISSING_MODEL: model manifest does not exist.'}
+                throw [string]$part.error
+            }
+            if ($part.status -isnot [string] -or [string]::IsNullOrWhiteSpace($part.status)) {throw 'TRANSIENT: pull response has no valid status.'}
+            # Repeated identical heartbeats do not extend the inactivity budget.
+            $progress=ConvertTo-Json -InputObject @($part.status,$part.digest,$part.total,$part.completed) -Compress
+            if ($progress -cne $lastProgress) {
+                $lastProgress=$progress
+                $idle.CancelAfter([TimeSpan]::FromSeconds($TimeoutSeconds))
+            }
             if (([datetime]::UtcNow-$lastCheck).TotalSeconds -ge 2) {
                 $lastCheck=[datetime]::UtcNow
                 Update-DownloadUsage -Guard
@@ -336,9 +388,14 @@ function Pull-Model([string]$Name) {
         }
         if (!$done) {throw 'Download stream ended without success.'}
         Update-DownloadUsage -Guard
+    } catch {
+        if ([datetime]::UtcNow -ge $script:Deadline) {Assert-Time}
+        if ($cts.IsCancellationRequested) {throw 'TRANSIENT: pull attempt exceeded its one-hour time limit.'}
+        if ($idle.IsCancellationRequested) {throw "TRANSIENT: pull inactive for $TimeoutSeconds seconds."}
+        throw
     } finally {
         Write-Progress -Id 3 -Activity "Downloading $Name" -Completed
-        $cts.Cancel();if ($reader) {$reader.Dispose()};if ($response) {$response.Dispose()};$req.Dispose();$cts.Dispose()
+        $idle.Cancel();$cts.Cancel();if ($reader) {$reader.Dispose()};if ($response) {$response.Dispose()};$req.Dispose();$idle.Dispose();$cts.Dispose()
     }
 }
 
@@ -383,8 +440,9 @@ function Invoke-Stream([string]$Prompt, [hashtable]$Options, [string]$Label) {
             $line = $task.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
             if ([string]::IsNullOrWhiteSpace($line)) { $cts.Token.ThrowIfCancellationRequested();Measure-Ram -Guard;Assert-Time;continue }
-            $part = $line | ConvertFrom-Json
+            $part = Convert-ApiLine $line '/api/generate'
             if ($part.error) { throw [string]$part.error }
+            if ($part.done -isnot [bool]) {throw 'TRANSIENT: generate response has no boolean done field.'}
             if ($part.thinking) { $thinking = $true; if ($null -eq $first) { $first = $watch.Elapsed.TotalSeconds } }
             if ($part.response) {
                 if ($null -eq $first) { $first = $watch.Elapsed.TotalSeconds }
@@ -725,16 +783,16 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
             $pr=Get-Rate $a.prompt_eval_count $a.prompt_eval_duration
             $gr=Get-Rate $a.eval_count $a.eval_duration
             $evidence=$null;$retrieval=$null;$score=$null
-            $valid=($r.TextChars -gt 0 -and $null -ne $r.FirstTextSec -and $gr -gt 0 -and ($Think -or !$r.Thinking))
+            $valid=($r.TextChars -gt 0 -and $null -ne $r.FirstTextSec -and $gr -gt 0 -and ($Think -or !$r.Thinking) -and $a.done_reason -cin @('stop','length'))
             if ($job.Kind -eq 'Performance') {
                 $valid=($valid -and $pr -gt 0 -and $a.eval_count -ge $job.Output)
                 if ($valid) {$score=512/$pr+256/$gr}
             } elseif ($job.Kind -eq 'Quality') {
                 $evidence=Get-QualityResult $job.Case $r.Answer
-                $valid=($valid -and $evidence.JsonFormatOk -and $a.done_reason -ne 'length' -and ($null -eq $evidence.PowerShellParseErrors -or $evidence.PowerShellParseErrors -eq 0))
+                $valid=($valid -and $evidence.JsonFormatOk -and $a.done_reason -ceq 'stop' -and ($null -eq $evidence.PowerShellParseErrors -or $evidence.PowerShellParseErrors -eq 0))
             } elseif ($job.Kind -eq 'Retrieval') {
                 $policy=(Get-Hash "$nonce|policy").Substring(0,12);$last=(Get-Hash "$nonce|last").Substring(0,12)
-                $retrieval=($valid -and $a.done_reason -ne 'length' -and $r.Answer.Trim() -ceq "POLICY-$policy LAST-$last")
+                $retrieval=($valid -and $a.done_reason -ceq 'stop' -and $r.Answer.Trim() -ceq "POLICY-$policy LAST-$last")
             }
             # Report raw counts; do not assume cached-token semantics across Ollama versions.
             $sample=[pscustomobject][ordered]@{Id=$job.Id;Kind=$job.Kind;Technology=$job.Case.Technology;TargetInput=$job.Target;RequestedOutput=$job.Output;Valid=$valid;PromptTokens=$a.prompt_eval_count;CachedPromptTokens=$a.prompt_eval_cached_count;OutputTokens=$a.eval_count;PromptTokSec=[math]::Round($pr,3);GenerationTokSec=[math]::Round($gr,3);WallSec=[math]::Round($r.WallSec,3);FirstTextSec=$r.FirstTextSec;FirstAnySec=$r.FirstSec;ApiLoadSec=[math]::Round($a.load_duration/1e9,3);DoneReason=$a.done_reason;ThinkingRequested=$Think;ThinkingObserved=$r.Thinking;TruncatedOutput=($a.done_reason -eq 'length');NormalizedSec=$score;MinFreeRamGiB=$script:minimumRam;Quality=$evidence;QualityCreditPct=$(if ($job.Kind -eq 'Quality') {if ($valid) {$evidence.EvidencePct} else {0.0}});RetrievalExact=$retrieval;Prompt=$prompt;Answer=$r.Answer}
@@ -795,7 +853,8 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
 
 function Test-Retryable([System.Management.Automation.ErrorRecord]$Failure) {
     $msg=$Failure.Exception.Message
-    if ($msg -match '^(RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)' -or $msg -match '\b(400|401|403|404)\b|not found') {return $false}
+    if ($msg -match '^TRANSIENT:') {return $true}
+    if ($msg -match '^(MISSING_MODEL|RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)' -or $msg -match '\b(400|401|403|404)\b|not found') {return $false}
     if ($msg -match '^TRANSIENT|\b(408|429|5\d\d)\b|timeout|timed out|connection|temporar|cancel|stream ended|without final metrics|network|response ended|unexpected end|forcibly closed|broken pipe') {return $true}
     for ($e=$Failure.Exception; $null -ne $e; $e=$e.InnerException) {
         if ($e -is [Net.Http.HttpRequestException] -or $e -is [OperationCanceledException] -or $e -is [IO.IOException]) {return $true}
@@ -822,7 +881,7 @@ function Prepare-ModelOnce([string]$Name) {
         try {Pull-Model $Name} finally {Complete-DownloadAccounting}
         $tag=@((Invoke-Api '/api/tags').models|Where-Object name -eq $Name)|Select-Object -First 1
     }
-    if (!$tag -or !$tag.digest -or !$tag.size) {throw 'Missing local model metadata after pull.'}
+    if (!$tag -or !$tag.digest -or !$tag.size) {throw 'TRANSIENT: missing local model metadata after pull.'}
     $weight=[math]::Round([double]$tag.size/1GB,3)
     $free=Get-FreeRamGiB
     if ($free -lt ($MinFreeRamGiB+0.75*$weight)) {throw "RAM_PREFLIGHT: $free GiB available for $weight GiB weights."}
@@ -843,6 +902,12 @@ function Prepare-ModelOnce([string]$Name) {
 function Prepare-Model([string]$Name) {
     Assert-Time
     if ($script:metadata.ContainsKey($Name)) {return $true}
+    if ($null -eq $script:state.MissingModels) {$script:state.MissingModels=@{}}
+    if ($script:state.MissingModels.Contains($Name)) {
+        $script:modelNotes[$Name]=[string]$script:state.MissingModels[$Name]
+        Log "$Name skipped: previously confirmed missing in this campaign." Yellow
+        return $false
+    }
     $script:Model=$Name
     $script:peakPressure=$false
     for ($attempt=1;$attempt -le 3;$attempt++) {
@@ -861,6 +926,10 @@ function Prepare-Model([string]$Name) {
             $script:modelNotes[$Name]=$msg
             Save-Json $script:modelNotes (Join-Path $script:root 'model-notes.json')
             if (Test-Retryable $failure) {throw "TRANSIENT: preparation of $Name exhausted retries: $msg"}
+            if ($msg -match '^MISSING_MODEL:') {
+                $script:state.MissingModels[$Name]=$msg
+                Save-CampaignState
+            }
             Log "$Name skipped: $msg" Yellow
             return $false
         }
@@ -1012,7 +1081,7 @@ try {
         $script:root=Join-Path $OutputDirectory $id
         $null=New-Item -ItemType Directory -Path $script:root -Force
         foreach ($d in @('records','in-progress','models','recommended')) {$null=New-Item -ItemType Directory -Path (Join-Path $script:root $d) -Force}
-        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();Created=(Get-Date).ToString('o');LastStatus='STARTED'}
+        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();MissingModels=@{};Created=(Get-Date).ToString('o');LastStatus='STARTED'}
         Save-Json $script:state (Join-Path $script:root 'state.json')
         Save-Json @{RunId=$id} $pointer
         Save-Json ([ordered]@{Version=$script:Version;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();CPU=$cpu;GPU=$gpu;RamBytes=$ram;ModelsDirectory=$ModelsDirectory;Models=$script:models;Threads=$script:threads;RamReserveGiB=$MinFreeRamGiB;HardRamFloorGiB=$AbortFreeRamGiB;DiskReserveGiB=$ReserveDiskGiB;DownloadBudgetGiB=$DownloadBudgetGiB;Environment=$envInfo;Note='Environment observed in client/session and registry, not guaranteed server configuration.'}) (Join-Path $script:root 'environment.json')
@@ -1149,10 +1218,8 @@ try {
         $null=Test-Run 'Thinking' $best.GpuLayers $best.Threads $best.Context 'on' $jobs $true
         Save-Reports
     }
-    if (!@($script:records|Where-Object {$_.Status -eq 'OK' -and $null -ne $_.ScoreSec}).Count) {throw 'NO_ELIGIBLE_MODELS: no valid performance results; campaign remains incomplete.'}
-    $script:state.LastStatus='COMPLETE_WITH_ELIGIBILITY_LIMITS'
+    $exitCode=Set-ScheduleCompleted
     # Publish the completed flag only after final reports have been generated.
-    Log 'All scheduled phases finished for eligible models. Review skipped/invalid configurations in the reports.' Green
 } catch {
     $exitCode=Get-CampaignExitCode $_.Exception.Message
     if ($script:state) {$script:state.LastStatus=$_.Exception.Message}
@@ -1164,7 +1231,7 @@ try {
     if ($script:root -and $script:state) {
         try {
             Save-Reports -Force
-            $script:state.Completed=($exitCode -eq 0 -and $script:state.LastStatus -eq 'COMPLETE_WITH_ELIGIBILITY_LIMITS')
+            Set-CampaignCompletion $exitCode
             Finish-CampaignSession $exitCode
         } catch {
             Write-Warning "Final report/state generation failed: $_"
@@ -1174,6 +1241,7 @@ try {
         Write-Host "`nReports: $script:root" -ForegroundColor Green
         Write-Host "Campaign completed: $($script:state.Completed) | exit code: $exitCode | terminal configurations: $($script:recordKeys.Count)" -ForegroundColor Cyan
         if (!$script:state.Completed) {Write-Host 'Resume with the same script: .\Ollama-Benchmark.ps1 (new 12-hour budget)' -ForegroundColor Yellow}
+        elseif ($exitCode -eq 4) {Write-Host 'No eligible model. Inspect the reports; the next invocation starts a fresh campaign.' -ForegroundColor Yellow}
         Write-Host 'Send the entire run directory as ZIP; in-progress records help diagnose interruptions.' -ForegroundColor White
     }
     $client.Dispose();if ($lock) {$lock.Dispose()}
