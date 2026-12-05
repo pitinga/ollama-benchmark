@@ -64,7 +64,7 @@ try {
     Save-Reports -Force
     Assert-That (Test-Path (Join-Path $script:root 'report.html')) 'HTML generated'
     Assert-That ((Import-Csv (Join-Path $script:root 'samples.csv')).Count -eq 1) 'CSV sample exported'
-    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.3') 'Dynamic report version'
+    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.4') 'Dynamic report version'
     $h=Get-JobHash $jobs
     $k1=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 64 $h
     $k2=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 128 $h
@@ -84,8 +84,39 @@ try {
     Assert-That ($contextRow.Status -eq 'OK' -and $contextRow.RetrievalPassed -eq 1) 'Repository retrieval sentinel'
     $badCase=[pscustomobject]@{Id='failure';Technology='Test';Prompt='FAIL_CONFIGURATION';Checks=@('never');Output=64}
     $badRow=Test-Run 'Quality' -1 8 8192 'failure-smoke' @(New-Job 'failure' 'Quality' 0 64 $badCase)
-    Assert-That ($badRow.Status -eq 'ERROR' -and $badRow.Error -match 'HTTP 500') 'Failed configuration captured without stopping campaign'
+    Assert-That ($badRow.Status -eq 'ERROR' -and $badRow.Error -match 'HTTP 400') 'Failed configuration captured without stopping campaign'
     Assert-That (@(Get-Running).Count -eq 0) 'Model unloaded after failed configuration'
+    # A transient outage must never become a terminal checkpoint.
+    $countBefore=$script:recordKeys.Count
+    $null=Invoke-Api '/control' @{ps_failures=3}
+    Assert-Fails {Test-Run 'Screen' -1 8 8192 'recover-preflight' $jobs} '^TRANSIENT'
+    Assert-That ($script:recordKeys.Count -eq $countBefore) 'Persistent transient preflight is not checkpointed'
+    $script:records.Clear();$script:recordKeys.Clear()
+    Import-Records
+    Assert-That ($script:recordKeys.Count -eq $countBefore) 'Transient records not imported on resume'
+    $recovered=Test-Run 'Screen' -1 8 8192 'recover-preflight' $jobs
+    Assert-That ($recovered.Status -eq 'OK' -and $script:recordKeys.Count -eq ($countBefore+1)) 'Interrupted configuration completes after server recovers'
+    $null=Invoke-Api '/control' @{stream_failures=1}
+    $recoveredStream=Test-Run 'Screen' -1 8 8192 'recover-stream' $jobs
+    Assert-That ($recoveredStream.Status -eq 'OK') 'Disconnected stream retried after unloading owned model'
+    Assert-That (@(Get-ChildItem (Join-Path $script:root 'in-progress/attempts') -File).Count -ge 4) 'Partial attempts preserved separately'
+    $null=Invoke-Api '/control' @{external_on_inference=$true}
+    $countBefore=$script:recordKeys.Count
+    Assert-Fails {Test-Run 'Screen' -1 8 8192 'external-during-inference' $jobs} '^CONCURRENT'
+    $stillLoaded=@(Get-Running)
+    Assert-That ($stillLoaded.Count -eq 1 -and $stillLoaded[0].name -eq 'external:3b' -and !$script:ownsModel) 'Own model unloaded; external model untouched'
+    Assert-That ($script:recordKeys.Count -eq $countBefore) 'Concurrency interruption does not create terminal checkpoint'
+    $null=Invoke-Api '/control' @{external=$false}
+    $null=Invoke-Api '/control' @{short_output=$true}
+    $short=Test-Run 'Screen' -1 8 8192 'short-stop' $jobs
+    Assert-That ($short.Status -eq 'INVALID' -and !$short.Samples[0].Valid -and $null -eq $short.ScoreSec) 'Short natural stop excluded from speed ranking'
+    $null=Invoke-Api '/control' @{short_output=$false}
+    $invalidCase=[pscustomobject]@{Id='invalid-struct';Technology='Test';Prompt='INVALID_QUALITY';Checks=@('unsafe paths');Output=64}
+    $invalid=Test-Run 'Quality' -1 8 8192 'invalid-structure' @(New-Job $invalidCase.Id 'Quality' 0 64 $invalidCase)
+    Assert-That (!$invalid.Samples[0].Valid -and $invalid.Samples[0].Quality.EvidencePct -eq 100 -and $invalid.Samples[0].QualityCreditPct -eq 0 -and $invalid.QualityEvidencePct -eq 0) 'Invalid response has raw evidence but no quality credit'
+    Save-Reports -Force
+    $invalidCsv=Import-Csv (Join-Path $script:root 'quality.csv')|Where-Object Id -eq 'invalid-struct'
+    Assert-That ([double]$invalidCsv.RawEvidencePct -eq 100 -and [double]$invalidCsv.EvidencePct -eq 0) 'CSV distinguishes raw evidence from quality credit'
     $next=Test-Run 'Screen' 0 4 8192 'after-failure' $jobs
     Assert-That ($next.Status -eq 'OK' -and $next.GpuPct -eq 0) 'Next configuration succeeds after failure'
     Save-Reports -Force
@@ -114,6 +145,10 @@ try {
     $script:mockDiskFree=100.0
     Assert-That (!(Prepare-Model 'missing:3b')) 'Missing model skipped without aborting campaign'
     Assert-That ($script:modelNotes['missing:3b'] -match '404|Not Found') 'Failed pull recorded'
+    $script:models['outage:3b']=1.0
+    $null=Invoke-Api '/control' @{tags_failures=3}
+    Assert-Fails {Prepare-Model 'outage:3b'} '^TRANSIENT'
+    Assert-That (!$script:metadata.ContainsKey('outage:3b')) 'Persistent metadata outage remains pending'
     $script:Model='mock:3b'
     $opts=Get-Options -1 8 8192 64
     Assert-Fails { Invoke-Stream 'http-error' $opts 'HTTP failure' } 'HTTP 500'
@@ -127,8 +162,25 @@ try {
     $TimeoutSeconds=$oldTimeout
     Clear-Model
     Assert-That (@(Get-Running).Count -eq 0) 'Cleanup after stream failures'
+    $script:Deadline=[datetime]::UtcNow.AddMinutes(1)
+    Start-CampaignSession
+    Set-CampaignPhase 'PHASE TEST'
     $script:Deadline=[datetime]::UtcNow.AddSeconds(-1)
     Assert-Fails { Assert-Time } 'TIME_BUDGET'
+    $countBefore=$script:recordKeys.Count
+    Assert-Fails {Test-Run 'Screen' -1 8 8192 'deadline-resume' $jobs} 'TIME_BUDGET'
+    $script:state.LastStatus='TIME_BUDGET: session ended'
+    Finish-CampaignSession (Get-CampaignExitCode $script:state.LastStatus)
+    Assert-That (!$script:state.Completed -and $script:state.Sessions[0].ExitCode -eq 2) 'Deadline exits with distinct resumable status'
+    $script:state=Get-Content (Join-Path $script:root 'state.json') -Raw|ConvertFrom-Json -AsHashtable
+    $script:Deadline=[datetime]::UtcNow.AddHours(12)
+    Start-CampaignSession
+    Assert-That ($script:session.Number -eq 2 -and $script:session.RecordsAtStart -eq $countBefore -and $script:state.Sessions[0].ExitCode -eq 2) 'Second 12-hour session retains first session and checkpoints'
+    $afterDeadline=Test-Run 'Screen' -1 8 8192 'deadline-resume' $jobs
+    Assert-That ($afterDeadline.Status -eq 'OK') 'Pending deadline configuration runs in next session'
+    Start-CampaignSession
+    Assert-That ($script:state.Sessions[1].Status -eq 'INTERRUPTED' -and $script:session.Number -eq 3) 'Abruptly interrupted session identified'
+    Assert-That ((Get-CampaignExitCode 'TRANSIENT: server unavailable') -eq 3 -and (Get-CampaignExitCode 'COMPLETE_WITH_ELIGIBILITY_LIMITS') -eq 0 -and (Get-CampaignExitCode 'CLEANUP: failed') -eq 1) 'Exit status distinguishes completion, transient failure and fatal failure'
     $script:Deadline=[datetime]::UtcNow.AddMinutes(2)
     Assert-That ($MinFreeRamGiB -eq 2.0 -and $AbortFreeRamGiB -eq 1.5) 'Revised RAM guard defaults'
     function Get-FreeRamGiB { 2.0 }
