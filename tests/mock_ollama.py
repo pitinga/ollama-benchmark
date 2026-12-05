@@ -1,11 +1,12 @@
 """Deterministic loopback Ollama API fixture; no models or network downloads."""
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -30,7 +31,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/ps":
             self.send_json({"models": [{"name": MODEL, "context_length": state["ctx"], "size": 3 * 1024**3, "size_vram": state["gpu"]}] if state["loaded"] else []})
         elif self.path == "/calls":
-            self.send_json({"calls": state["calls"]})
+            self.send_json({"calls": state["calls"], "pull_attempts": state["pull_attempts"]})
         else:
             self.send_json({"error": "unknown endpoint"}, 404)
 
@@ -40,8 +41,17 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("model") == "missing:3b":
                 self.send_json({"error": "model not found"}, 404)
             else:
+                state["pull_attempts"] += 1
+                if state["pull_attempts"] == 1:
+                    self.send_json({"error": "temporary failure"}, 503)
+                    return
                 state["downloaded"] = True
-                self.send_json({"status": "success"})
+                raw = b'{"status":"pulling","total":100,"completed":50}\n{"status":"success"}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
             return
         if self.path == "/api/show":
             self.send_json({"model_info": {"general.architecture": "mock", "mock.block_count": 32, "mock.context_length": 32768}, "capabilities": ["completion", "thinking"]})
@@ -62,6 +72,21 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt:
             self.send_json({"done": True})
             return
+        if prompt == "slow-headers":
+            time.sleep(3)
+            try:
+                self.send_json({"done": True})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if prompt == "silent-stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", "1024")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(3)
+            return
         if "FAIL_CONFIGURATION" in prompt or prompt == "http-error":
             self.send_json({"error": "simulated failure"}, 500)
             return
@@ -76,6 +101,13 @@ class Handler(BaseHTTPRequestHandler):
                       {"done": True, "done_reason": "stop", "prompt_eval_count": 300, "prompt_eval_duration": 2000000000, "eval_count": 30, "eval_duration": 1000000000, "load_duration": 5000000}]
         elif prompt == "stream-error":
             chunks = [{"error": "simulated stream error"}]
+        elif prompt == "malformed-stream":
+            raw = b'{"broken":\n'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         elif prompt == "missing-done":
             chunks = [{"response": "incomplete", "done": False}]
         else:
