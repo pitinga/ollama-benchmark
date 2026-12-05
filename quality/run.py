@@ -231,7 +231,9 @@ def evaluate(task, solution, image, timeout=120):
         return result
     finally:
         # Exact random name: never remove unrelated containers.
-        docker("rm", "-f", name if container is None else container)
+        existing = docker("ps", "-aq", "--filter", "name=^/" + name + "$")
+        if existing:
+            docker("rm", "-f", name)
         if docker("ps", "-aq", "--filter", "name=^/" + name + "$"):
             raise InfrastructureError("Sandbox cleanup could not be confirmed.")
 
@@ -309,7 +311,9 @@ def settings(args, model_digest):
         with (root / "configurations.csv").open(encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.DictReader(stream))
         candidates = [r for r in rows if r["Model"] == args.model and r["Digest"] == model_digest and
-                      r["Status"] == "OK" and r.get("ScoreSec")]
+                      r["Status"] == "OK" and r.get("ScoreSec") and
+                      r["Phase"] in ("Final", "Screen", "Pilot", "Fallback", "Batch", "Context", "ContextPilot") and
+                      r.get("Thinking", "").lower() != "true"]
         if not candidates:
             raise InfrastructureError("No compatible measured configuration for this model digest.")
         def decimal(value):
@@ -331,6 +335,49 @@ def settings(args, model_digest):
     return options, provenance
 
 
+def guarded_generate_request(payload, timeout):
+    # Separate trusted HTTP transport, not candidate execution. Killing the
+    # client closes its connection. Server-side cancellation is not guaranteed;
+    # a failed request stops the session and is never scored as a wrong answer.
+    transport = ("import sys, urllib.request as u; "
+                 "data=sys.stdin.buffer.read(); "
+                 "opener=u.build_opener(u.ProxyHandler({})); "
+                 "r=opener.open(u.Request('http://127.0.0.1:11434/api/generate',"
+                 "data=data,headers={'Content-Type':'application/json'}),timeout="+str(timeout)+"); "
+                 "sys.stdout.buffer.write(r.read("+str(MAX_BODY+1)+"))")
+    # Do not follow redirects, even from a misconfigured local service.
+    transport = ("import urllib.request as u\n"
+                 "class NoRedirect(u.HTTPRedirectHandler):\n"
+                 " def redirect_request(self,*args,**kwargs): return None\n" +
+                 transport.replace("u.ProxyHandler({})", "u.ProxyHandler({}),NoRedirect()"))
+    proc = subprocess.Popen([sys.executable, "-I", "-c", transport],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout
+    data = json.dumps(payload).encode()
+    try:
+        while True:
+            if free_gib() < 1.5:
+                raise InfrastructureError("Emergency physical RAM floor reached during inference.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise InfrastructureError("Inference request timed out; inspect Ollama before resuming.")
+            try:
+                raw, _ = proc.communicate(input=data, timeout=min(2, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                data = None
+        if proc.returncode != 0 or len(raw) > MAX_BODY:
+            raise InfrastructureError("Local inference transport failed or exceeded response limit.")
+        response = json.loads(raw)
+        if not isinstance(response, dict) or response.get("error"):
+            raise InfrastructureError("Invalid inference response.")
+        return response
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+
+
 def generate(task, model, options, thinking_supported, timeout):
     opts = dict(options)
     raw = task["suite"] == "multipl-e"
@@ -340,14 +387,14 @@ def generate(task, model, options, thinking_supported, timeout):
                "stream": False, "keep_alive": 0}
     if thinking_supported:
         payload["think"] = False
-    result = api("/api/generate", payload, timeout=timeout)
+    result = guarded_generate_request(payload, timeout)
     if result.get("done") is not True:
         raise InfrastructureError("Ollama did not return final generation metrics.")
     reason = result.get("done_reason")
     if reason not in ("stop", "length"):
         raise InfrastructureError("Unknown generation termination reason.")
     answer = result.get("response")
-    if not isinstance(answer, str):
+    if not isinstance(answer, str) or result.get("thinking"):
         raise InfrastructureError("Missing generation text.")
     return {"answer": answer, "done_reason": reason,
             "prompt_tokens": result.get("prompt_eval_count"), "output_tokens": result.get("eval_count"),
@@ -395,12 +442,23 @@ def run(args):
             raise InfrastructureError("Invalid model capabilities.")
         code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
                        for name in ("run.py", "prepare.py", "worker.py", "worker.js")}
+        hardware = {}
+        if args.campaign:
+            hardware_file = args.campaign / "hardware.json"
+            if not hardware_file.is_file():
+                raise InfrastructureError("Hardware inventory is required for linked functional results.")
+            inventory = json.loads(hardware_file.read_text(encoding="utf-8-sig"))
+            hardware = {key: inventory.get(key) for key in ("CPU", "GPU", "RamBytes", "OS")}
+            hardware["DedicatedGPU"] = [{key: row.get(key) for key in ("Name", "DedicatedGiB", "DriverVersion", "Source")}
+                                         for row in inventory.get("DedicatedGPU", [])]
         manifest = {"schema": 1, "protocol": "functional-subset-v1", "model": args.model, "digest": model_digest,
                     "ollama": version, "options": options, "thinking_disabled": "thinking" in capabilities,
                     "bundle_sha256": bundle["sha256"], "selected": [(t["suite"], t["id"]) for t in tasks],
                     "images": images, "source": provenance, "code_hashes": code_hashes,
                     "host": {"system": platform.system(), "release": platform.release(),
-                             "machine": platform.machine(), "logical_cpus": os.cpu_count()},
+                             "machine": platform.machine(), "processor": platform.processor(), "logical_cpus": os.cpu_count(),
+                             "local_host_hash": hashlib.sha256(platform.node().encode()).hexdigest()},
+                    "hardware_inventory": hardware,
                     "generation_timeout": args.generation_timeout, "evaluation_timeout": args.evaluation_timeout}
         campaign = args.output / digest(manifest)
         campaign.mkdir(parents=True, exist_ok=True)
@@ -415,7 +473,8 @@ def run(args):
             path = campaign / (key + ".json")
             if path.exists():
                 row = json.loads(path.read_text(encoding="utf-8"))
-                if row.get("key") != key or row.get("status") not in TERMINAL:
+                if (row.get("key") != key or row.get("status") not in TERMINAL or
+                        row.get("suite") != task["suite"] or row.get("task_id") != task["id"]):
                     raise InfrastructureError("Invalid checkpoint; preserve and inspect " + str(path))
                 records[identity] = row
         save_summary()
