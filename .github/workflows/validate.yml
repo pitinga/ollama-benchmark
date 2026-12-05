@@ -9,7 +9,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - name: Parse every PowerShell script
@@ -50,3 +50,18 @@ jobs:
           Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -RequiredVersion 1.24.0
           $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error)
           if ($findings.Count) { $findings | Format-Table -AutoSize | Out-String | Write-Host; throw 'PSScriptAnalyzer errors' }
+      - name: Verify exact target PowerShell 7.7.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'PowerShell-7.7.0-win-x64.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'pwsh-7.7.0'
+          Invoke-WebRequest -Uri 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/PowerShell-7.7.0-win-x64.zip' -OutFile $zip
+          $expected = '7c74e03b20a75b59715847439d046a6214b1863ee79b187872980f139bb4a05f'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine $expected) { throw 'PowerShell archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $exe = Join-Path $dir 'pwsh.exe'
+          & $exe -NoProfile -Command '$PSVersionTable; if ($PSVersionTable.PSVersion.ToString() -ne "7.7.0") { exit 1 }; $files = @(Get-ChildItem -Recurse -File -Filter "*.ps1"); foreach ($file in $files) { $tokens = $null; $errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors); if ($errors.Count) { $errors | Format-List; exit 1 }; Write-Host "Parsed: $($file.Name)" }'
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version parser validation failed' }
+          & $exe -NoProfile -File tests/Smoke.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version behavioral tests failed' }
