@@ -1,0 +1,489 @@
+"""Opt-in, resumable, model-only functional coding tests for local Ollama.
+
+Generated code is passed as data to disposable Docker containers, never run on
+the host. This module is intentionally independent of the V3.7 hardware sweep.
+"""
+import argparse
+import contextlib
+import csv
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+
+from prepare import digest, write_json
+
+HERE = Path(__file__).resolve().parent
+SUITES = ("evalplus", "aider-polyglot", "multipl-e")
+TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
+MAX_BODY = 4 * 1024 * 1024
+MAX_WORKER_OUTPUT = 64 * 1024
+BASE = "http://127.0.0.1:11434"
+
+
+class InfrastructureError(RuntimeError):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def api(path, body=None, timeout=30):
+    if path not in ("/api/version", "/api/tags", "/api/ps", "/api/show", "/api/generate"):
+        raise ValueError("Unexpected Ollama endpoint")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(BASE + path, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_BODY + 1)
+        if len(raw) > MAX_BODY:
+            raise InfrastructureError("Ollama response exceeds size limit.")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or result.get("error"):
+            raise InfrastructureError("Invalid or unsuccessful Ollama response.")
+        return result
+    except (OSError, ValueError) as exc:
+        raise InfrastructureError("Ollama API failed: " + str(exc)) from exc
+
+
+def load_bundle(path):
+    bundle = json.loads(path.read_text(encoding="utf-8"))
+    expected = bundle.pop("sha256")
+    if bundle.get("schema") != 1 or digest(bundle) != expected or not isinstance(bundle.get("tasks"), list):
+        raise ValueError("Task bundle identity mismatch.")
+    seen = set()
+    for task in bundle["tasks"]:
+        key = (task["suite"], task["id"])
+        if task["suite"] not in SUITES or key in seen or not isinstance(task["id"], str):
+            raise ValueError("Unknown or duplicate task.")
+        if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+            raise ValueError("Missing task prompt.")
+        if not isinstance(task.get("source"), dict):
+            raise ValueError("Missing task provenance.")
+        if task["suite"] == "evalplus":
+            p = task["problem"]
+            if (p["task_id"] != task["id"] or p["prompt"] != task["prompt"]
+                    or not p["base_input"] or not p["plus_input"]
+                    or not p["canonical_solution"] or task["source"]["package"] != "0.3.1"):
+                raise ValueError("Invalid EvalPlus task.")
+        elif task["suite"] == "aider-polyglot":
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", task["module"]) or not task["tests"].strip():
+                raise ValueError("Invalid Aider task.")
+        elif task["language"] != "javascript" or not task["tests"].strip() or not isinstance(task["stop_tokens"], list):
+            raise ValueError("Invalid MultiPL-E task.")
+        seen.add(key)
+    bundle["sha256"] = expected
+    return bundle
+
+
+def select_tasks(bundle, suites, limit):
+    tasks = []
+    for suite in suites:
+        cohort = [t for t in bundle["tasks"] if t["suite"] == suite]
+        if not cohort:
+            raise ValueError("No tasks for " + suite)
+        cohort.sort(key=lambda t: (hashlib.sha256(t["id"].encode()).hexdigest(), t["id"]))
+        tasks.extend(cohort[:limit] if limit else cohort)
+    return tasks
+
+
+def make_prompt(task):
+    if task["suite"] == "aider-polyglot":
+        return ("Implement this Python exercise. Return the entire replacement source file only, "
+                "without explanation. Preserve its public API.\n\n" + task["prompt"] +
+                "\n\nInitial source:\n" + task["stub"])
+    if task["suite"] == "evalplus":
+        return ("Complete the following Python function. Return the complete Python source, including "
+                "the function signature and imports, without explanation.\n\n" + task["prompt"])
+    return task["prompt"]
+
+
+def extract_code(task, answer):
+    if not isinstance(answer, str) or not answer.strip() or len(answer.encode()) > 256 * 1024:
+        return None
+    # Only strip a single surrounding fenced block. Never extract arbitrary code from prose.
+    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js)?[ \t]*\r?\n(.*?)\r?\n" +
+                          chr(96)*3 + r"\s*", answer, re.S)
+    code = fenced.group(1) if fenced else answer
+    if task["suite"] == "multipl-e":
+        if code.startswith(task["prompt"]):
+            code = code[len(task["prompt"]):]
+        for stop in task["stop_tokens"]:
+            if isinstance(stop, str) and stop and stop in code:
+                code = code.split(stop, 1)[0]
+    return code if code.strip() else None
+
+
+def docker(*args, timeout=30):
+    try:
+        result = subprocess.run(["docker", *args], capture_output=True, text=True,
+                                timeout=timeout, check=True)
+        return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InfrastructureError("Docker command failed: " + str(exc)) from exc
+
+
+def image_id(image):
+    result = docker("image", "inspect", "--format", "{{.Id}}", image)
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", result):
+        raise InfrastructureError("Expected one locally installed image ID.")
+    return result
+
+
+def sandbox_args(image, task, name):
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+        raise ValueError("Use an inspected local image ID.")
+    is_js = task["suite"] == "multipl-e"
+    worker = (HERE / ("worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
+    return ["create", "--name", name, "--interactive", "--pull=never",
+            "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
+            "--workdir=/tmp", "--user=65534:65534", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--memory=768m", "--memory-swap=768m",
+            "--cpus=1", "--pids-limit=64", "--ulimit", "fsize=16777216:16777216",
+            "--log-driver=none", "--env", "HOME=/tmp", "--env", "XDG_CACHE_HOME=/tmp",
+            "--env", "OPENBLAS_NUM_THREADS=1", "--env", "OMP_NUM_THREADS=1",
+            "--entrypoint", "node" if is_js else "python", image,
+            *(["-e", worker] if is_js else ["-I", "-c", worker])]
+
+
+def bounded_attach(container, payload, timeout):
+    """Bound captured output even if candidate code writes directly to stdout."""
+    proc = subprocess.Popen(["docker", "start", "-a", "-i", container],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    output = bytearray()
+    def reader():
+        try:
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    return
+                output.extend(chunk)
+                if len(output) > MAX_WORKER_OUTPUT:
+                    proc.kill()
+                    return
+        except OSError:
+            return
+    def writer():
+        try:
+            with proc.stdin:
+                proc.stdin.write(payload)
+        except OSError:
+            pass
+    threads = [threading.Thread(target=reader, daemon=True), threading.Thread(target=writer, daemon=True)]
+    for thread in threads:
+        thread.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+        return None, "EVAL_TIMEOUT"
+    finally:
+        for thread in threads:
+            thread.join(timeout=2)
+        if not threads[0].is_alive():
+            proc.stdout.close()
+    if any(thread.is_alive() for thread in threads) or len(output) > MAX_WORKER_OUTPUT:
+        raise InfrastructureError("Sandbox output exceeded limit or stream did not close.")
+    if proc.returncode != 0:
+        raise InfrastructureError("Sandbox attachment failed; do not score infrastructure failures.")
+    try:
+        result = json.loads(output)
+        if not isinstance(result, dict):
+            raise ValueError("Worker result is not an object")
+    except ValueError as exc:
+        raise InfrastructureError("Malformed sandbox result.") from exc
+    return result, None
+
+
+def evaluate(task, solution, image, timeout=120):
+    name = "ollama-quality-" + uuid.uuid4().hex
+    payload = json.dumps({"task": task, "solution": solution}).encode()
+    if len(payload) > MAX_BODY:
+        raise InfrastructureError("Sandbox payload too large.")
+    container = None
+    try:
+        container = docker(*sandbox_args(image, task, name))
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            raise InfrastructureError("Invalid container identity.")
+        result, failure = bounded_attach(container, payload, timeout)
+        if failure:
+            return {"status": failure}
+        if result.get("status") not in TERMINAL - {"INVALID_OUTPUT"}:
+            raise InfrastructureError("Evaluator did not report a valid candidate result: " + str(result.get("reason", "")))
+        if task["suite"] == "evalplus" and result["status"] in ("PASS", "FAIL"):
+            if (type(result.get("base_pass")) is not bool or type(result.get("plus_pass")) is not bool
+                    or (result["status"] == "PASS") != (result["base_pass"] and result["plus_pass"])):
+                raise InfrastructureError("EvalPlus result is inconsistent.")
+        return result
+    finally:
+        # Exact random name: never remove unrelated containers.
+        docker("rm", "-f", name if container is None else container)
+        if docker("ps", "-aq", "--filter", "name=^/" + name + "$"):
+            raise InfrastructureError("Sandbox cleanup could not be confirmed.")
+
+
+def free_gib():
+    if os.name == "nt":
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (n, ctypes.c_ulonglong) for n in ("total", "available", "page_total", "page_available",
+                                                 "virtual_total", "virtual_available", "extended")]
+        status = MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise InfrastructureError("Unable to measure available RAM.")
+        return status.available / 2**30
+    if sys.platform.startswith("linux"):
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 2**20
+    raise InfrastructureError("Unsupported host memory probe.")
+
+
+@contextlib.contextmanager
+def exclusive_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        # Match the PowerShell hardware runner's FileShare.None lock semantics.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                           ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        create.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = create(str(path.resolve()), 0xC0000000, 0, None, 4, 0x80, None)
+        if handle == ctypes.c_void_p(-1).value or handle is None:
+            raise InfrastructureError("Another benchmark owns the lock.")
+        try:
+            yield
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        import fcntl
+        with path.open("a+b") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise InfrastructureError("Another benchmark owns the lock.") from exc
+            yield
+
+
+def installed_digest(model):
+    rows = api("/api/tags").get("models")
+    if not isinstance(rows, list):
+        raise InfrastructureError("Invalid model inventory.")
+    matches = [m.get("digest") for m in rows if m.get("name") == model]
+    if len(matches) != 1 or not matches[0]:
+        raise InfrastructureError("Model must already be installed under its exact tag.")
+    return matches[0]
+
+
+def require_idle():
+    rows = api("/api/ps").get("models")
+    if not isinstance(rows, list) or rows:
+        raise InfrastructureError("Ollama must be idle; close other chats and stop cached models explicitly.")
+
+
+def settings(args, model_digest):
+    options = {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_gpu": -1, "num_predict": 1024}
+    provenance = {}
+    if args.campaign:
+        root = args.campaign.resolve()
+        state = json.loads((root / "state.json").read_text(encoding="utf-8-sig"))
+        if state.get("Completed") is not True:
+            raise InfrastructureError("Finish the hardware campaign before running functional tests.")
+        with (root / "configurations.csv").open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        candidates = [r for r in rows if r["Model"] == args.model and r["Digest"] == model_digest and
+                      r["Status"] == "OK" and r.get("ScoreSec")]
+        if not candidates:
+            raise InfrastructureError("No compatible measured configuration for this model digest.")
+        def decimal(value):
+            return float(value.replace(",", "."))
+        row = min(candidates, key=lambda r: decimal(r["ScoreSec"]))
+        for source, target in (("Context", "num_ctx"), ("GpuLayers", "num_gpu"),
+                               ("Threads", "num_thread"), ("Batch", "num_batch")):
+            if row.get(source) and (source not in ("Threads", "Batch") or int(row[source]) > 0):
+                options[target] = int(row[source])
+        provenance = {"run_id": state["RunId"], "protocol": state.get("ProtocolVersion", state["Version"]),
+                      "source_config_sha256": digest(row)}
+    for attr, key in (("ctx", "num_ctx"), ("gpu", "num_gpu"), ("threads", "num_thread"), ("batch", "num_batch")):
+        value = getattr(args, attr)
+        if value is not None:
+            if key in ("num_thread", "num_batch") and value == 0:
+                options.pop(key, None)
+            else:
+                options[key] = value
+    return options, provenance
+
+
+def generate(task, model, options, thinking_supported, timeout):
+    opts = dict(options)
+    raw = task["suite"] == "multipl-e"
+    if raw:
+        opts["stop"] = task["stop_tokens"]
+    payload = {"model": model, "prompt": make_prompt(task), "options": opts, "raw": raw,
+               "stream": False, "keep_alive": 0}
+    if thinking_supported:
+        payload["think"] = False
+    result = api("/api/generate", payload, timeout=timeout)
+    if result.get("done") is not True:
+        raise InfrastructureError("Ollama did not return final generation metrics.")
+    reason = result.get("done_reason")
+    if reason not in ("stop", "length"):
+        raise InfrastructureError("Unknown generation termination reason.")
+    answer = result.get("response")
+    if not isinstance(answer, str):
+        raise InfrastructureError("Missing generation text.")
+    return {"answer": answer, "done_reason": reason,
+            "prompt_tokens": result.get("prompt_eval_count"), "output_tokens": result.get("eval_count"),
+            "generation_ns": result.get("eval_duration"), "prompt_ns": result.get("prompt_eval_duration")}
+
+
+def summarize(tasks, records):
+    report = {}
+    for suite in SUITES:
+        selected = [t for t in tasks if t["suite"] == suite]
+        if not selected:
+            continue
+        rows = [records[(t["suite"], t["id"])] for t in selected if (t["suite"], t["id"]) in records]
+        passed = sum(r["status"] == "PASS" for r in rows)
+        report[suite] = {"scheduled": len(selected), "attempted": len(rows), "passed": passed,
+                         "failed": sum(r["status"] == "FAIL" for r in rows),
+                         "timeouts": sum(r["status"] == "EVAL_TIMEOUT" for r in rows),
+                         "invalid_output": sum(r["status"] == "INVALID_OUTPUT" for r in rows),
+                         "pass_at_1": passed / len(selected) if len(rows) == len(selected) else None}
+        if suite == "evalplus":
+            report[suite]["base_passed"] = sum(r.get("base_pass") is True for r in rows)
+    return report
+
+
+def run(args):
+    bundle = load_bundle(args.tasks)
+    tasks = select_tasks(bundle, args.suite or SUITES, args.limit)
+    lock = (args.campaign.resolve().parent if args.campaign else args.hardware_output.resolve()) / "benchmark.lock"
+    with exclusive_lock(lock), exclusive_lock(args.output / "quality.lock"):
+        require_idle()
+        if free_gib() < 3:
+            raise InfrastructureError("Need at least 3 GiB free RAM before functional evaluation.")
+        if docker("info", "--format", "{{.OSType}}") != "linux":
+            raise InfrastructureError("Linux containers are required.")
+        images = {}
+        for suite in {t["suite"] for t in tasks}:
+            images[suite] = image_id(args.js_image if suite == "multipl-e" else args.python_image)
+        model_digest = installed_digest(args.model)
+        options, provenance = settings(args, model_digest)
+        version = api("/api/version").get("version")
+        if not version:
+            raise InfrastructureError("Ollama version unavailable.")
+        capabilities = api("/api/show", {"model": args.model}).get("capabilities", [])
+        if not isinstance(capabilities, list):
+            raise InfrastructureError("Invalid model capabilities.")
+        code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
+                       for name in ("run.py", "prepare.py", "worker.py", "worker.js")}
+        manifest = {"schema": 1, "protocol": "functional-subset-v1", "model": args.model, "digest": model_digest,
+                    "ollama": version, "options": options, "thinking_disabled": "thinking" in capabilities,
+                    "bundle_sha256": bundle["sha256"], "selected": [(t["suite"], t["id"]) for t in tasks],
+                    "images": images, "source": provenance, "code_hashes": code_hashes,
+                    "host": {"system": platform.system(), "release": platform.release(),
+                             "machine": platform.machine(), "logical_cpus": os.cpu_count()},
+                    "generation_timeout": args.generation_timeout, "evaluation_timeout": args.evaluation_timeout}
+        campaign = args.output / digest(manifest)
+        campaign.mkdir(parents=True, exist_ok=True)
+        write_json(campaign / "manifest.json", manifest)
+        records = {}
+        deadline = time.monotonic() + args.hours * 3600
+        def save_summary():
+            write_json(campaign / "summary.json", {"manifest": manifest, "results": summarize(tasks, records)})
+        for task in tasks:
+            identity = (task["suite"], task["id"])
+            key = digest({"manifest": digest(manifest), "task": task})
+            path = campaign / (key + ".json")
+            if path.exists():
+                row = json.loads(path.read_text(encoding="utf-8"))
+                if row.get("key") != key or row.get("status") not in TERMINAL:
+                    raise InfrastructureError("Invalid checkpoint; preserve and inspect " + str(path))
+                records[identity] = row
+        save_summary()
+        for task in tasks:
+            identity = (task["suite"], task["id"])
+            if identity in records:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining < args.generation_timeout + args.evaluation_timeout + 90:
+                print("Session budget reached; rerun the same command to resume.")
+                break
+            require_idle()
+            if free_gib() < 3 or installed_digest(args.model) != model_digest:
+                raise InfrastructureError("Memory reserve or model identity changed.")
+            generated = generate(task, args.model, options, "thinking" in capabilities, args.generation_timeout)
+            # Never evaluate code while the inference model is still loaded.
+            for _ in range(20):
+                if api("/api/ps").get("models") == []:
+                    break
+                time.sleep(0.5)
+            require_idle()
+            if free_gib() < 3 or installed_digest(args.model) != model_digest:
+                raise InfrastructureError("Memory reserve or model identity changed after generation.")
+            code = extract_code(task, generated["answer"])
+            result = ({"status": "INVALID_OUTPUT"} if code is None or generated["done_reason"] != "stop"
+                      else evaluate(task, code, images[task["suite"]], args.evaluation_timeout))
+            key = digest({"manifest": digest(manifest), "task": task})
+            row = {"key": key, "suite": task["suite"], "task_id": task["id"],
+                   "generation": generated, **result}
+            write_json(campaign / (key + ".json"), row)
+            records[identity] = row
+            save_summary()
+            print(f"{task['suite']} | {task['id']} | {row['status']}", flush=True)
+        print("Results:", campaign / "summary.json")
+        return 0 if len(records) == len(tasks) else 2
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", required=True, help="Exact installed model tag")
+    p.add_argument("--tasks", type=Path, default=Path("quality-data/tasks.json"))
+    p.add_argument("--suite", action="append", choices=SUITES)
+    p.add_argument("--limit", type=int, default=5, help="Tasks per suite; 0 selects all")
+    p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
+    p.add_argument("--hardware-output", type=Path, default=Path("ollama-benchmark-overnight"))
+    p.add_argument("--output", type=Path, default=Path("quality-results"))
+    p.add_argument("--python-image", default="ollama-quality-evalplus:0.3.1")
+    p.add_argument("--js-image", default="node:24-bookworm-slim")
+    p.add_argument("--ctx", type=int)
+    p.add_argument("--gpu", type=int)
+    p.add_argument("--threads", type=int)
+    p.add_argument("--batch", type=int)
+    p.add_argument("--generation-timeout", type=int, default=420)
+    p.add_argument("--evaluation-timeout", type=int, default=120)
+    p.add_argument("--hours", type=float, default=12)
+    args = p.parse_args()
+    if (args.limit < 0 or args.suite and len(set(args.suite)) != len(args.suite)
+            or args.ctx is not None and args.ctx < 2048 or args.gpu is not None and args.gpu < -1
+            or args.threads is not None and args.threads < 0 or args.batch is not None and args.batch < 0
+            or not 1 <= args.generation_timeout <= 1800 or not 1 <= args.evaluation_timeout <= 600
+            or not 0 < args.hours <= 12):
+        p.error("Invalid limits or repeated suite.")
+    try:
+        return run(args)
+    except (InfrastructureError, ValueError, OSError, KeyError) as exc:
+        print("Stopped safely; completed checkpoints are preserved:", exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
