@@ -64,7 +64,7 @@ try {
     Save-Reports -Force
     Assert-That (Test-Path (Join-Path $script:root 'report.html')) 'HTML generated'
     Assert-That ((Import-Csv (Join-Path $script:root 'samples.csv')).Count -eq 1) 'CSV sample exported'
-    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.5') 'Dynamic report version'
+    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.6') 'Dynamic report version'
     $h=Get-JobHash $jobs
     $k1=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 64 $h
     $k2=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 128 $h
@@ -171,6 +171,38 @@ try {
     $script:state=Get-Content (Join-Path $script:root 'state.json') -Raw|ConvertFrom-Json -AsHashtable
     Assert-That ($script:state.MissingModels.Contains('missing:3b')) 'Missing model disposition persisted'
     Assert-That (!(Prepare-Model 'missing:3b') -and (Invoke-Api '/calls').missing_pulls -eq $missingCount) 'Missing model not pulled again on resume'
+    # Pull classification is based on explicit status codes and narrowly scoped
+    # missing-model messages, never arbitrary "not found" strings.
+    $recordCount=$script:recordKeys.Count
+    $missingNames=@('missing-model:3b','missing-quoted:3b','missing-double:3b','missing-manifest:3b','missing-file:3b','missing-prefixed:3b')
+    foreach ($name in $missingNames) {
+        $script:models[$name]=1.0
+        Assert-That (!(Prepare-Model $name)) "Explicit missing NDJSON model skipped: $name"
+        Assert-That ($script:state.MissingModels.Contains($name)) "Missing disposition cached: $name"
+        Assert-That ((Invoke-Api '/calls').pull_counts.$name -eq 1) "Missing model pulled once: $name"
+    }
+    $script:state=Get-Content (Join-Path $script:root 'state.json') -Raw|ConvertFrom-Json -AsHashtable
+    foreach ($name in $missingNames) {
+        Assert-That (!(Prepare-Model $name) -and (Invoke-Api '/calls').pull_counts.$name -eq 1) "Resume skips cached missing model: $name"
+    }
+    foreach ($name in @('local-file:3b','local-blob:3b','other-model:3b','stream-forbidden:3b','http-400:3b','http-401:3b','http-403:3b')) {
+        $script:models[$name]=1.0
+        Assert-That (!(Prepare-Model $name)) "Deterministic failure skips model: $name"
+        Assert-That (!$script:state.MissingModels.Contains($name) -and (Invoke-Api '/calls').pull_counts.$name -eq 1) "No retry or incorrect missing cache: $name"
+    }
+    foreach ($name in @('http-408:3b','http-429:3b','http-500:3b','http-503:3b','stream-transient:3b')) {
+        $script:models[$name]=1.0
+        Assert-Fails {Prepare-Model $name} '^TRANSIENT'
+        Assert-That ((Invoke-Api '/calls').pull_counts.$name -eq 3 -and !$script:state.MissingModels.Contains($name)) "Transient failure retries exactly three times without poisoning missing cache: $name"
+    }
+    Assert-That ($script:recordKeys.Count -eq $recordCount) 'Failed pulls never create terminal benchmark configuration records'
+    foreach ($status in @(400,401,403,408,429,500,503)) {
+        $retryExpected=$status -in @(408,429,500,503)
+        $httpException=[Net.Http.HttpRequestException]::new('Opaque localized diagnostic',$null,[Net.HttpStatusCode]$status)
+        try {throw [InvalidOperationException]::new('Wrapped HTTP failure without numeric status',$httpException)} catch {
+            Assert-That ((Test-Retryable $_) -eq $retryExpected) "Typed nested HTTP status classified independently of message: $status"
+        }
+    }
     $oldTimeout=$TimeoutSeconds
     $TimeoutSeconds=1
     foreach ($name in @('slow-pull-headers:3b','silent-pull:3b','heartbeat-pull:3b')) {
