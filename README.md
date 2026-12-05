@@ -1,9 +1,72 @@
 # Ollama Benchmark
 
-Hardware-aware benchmarking of local Ollama models for coding and software development.
+A reproducible, unattended Windows / PowerShell 7 benchmark for local Ollama models, focused on code review, refactoring and multi-file development rather than autocomplete.
 
-**[Start here — Project handoff and roadmap](https://github.com/pitinga/ollama-benchmark/blob/feature/overnight-benchmark/HANDOFF.md)**
+## Start here
 
-Active development is on [feature/overnight-benchmark](https://github.com/pitinga/ollama-benchmark/tree/feature/overnight-benchmark), tracked by [PR #1](https://github.com/pitinga/ollama-benchmark/pull/1). The handoff records the current validated implementation, recovery procedure, technical decisions, real measurements, outstanding work and roadmap. The development implementation has not been merged into main.
+**Continuing development in a new conversation or with another agent? Read [HANDOFF.md](HANDOFF.md) first.** It contains the full project context, current real-run recovery instructions, technical decisions, measured results, validation history, roadmap, and outstanding limitations.
 
-See the [development README](https://github.com/pitinga/ollama-benchmark/blob/feature/overnight-benchmark/README.md) for usage and methodology.
+## Run
+
+1. Start Ollama Desktop, close other Ollama conversations, and check `ollama ps`. If an unrelated or previously cached model is loaded, stop it explicitly with `ollama stop <model>` before starting. The benchmark will not evict unowned models.
+2. Keep the computer plugged in, with at least 2 GiB of available physical RAM and 15 GiB free on the model drive after downloads.
+3. From a PowerShell 7 session run:
+
+```powershell
+.\Ollama-Benchmark.ps1
+```
+
+No command-line parameters are needed. The default active wall-clock budget is 12 hours per invocation, including downloads; cleanup and report generation may finish after that deadline. Rerun the same command to resume an incomplete campaign on the same machine, with the same benchmark version and observed environment. Do not run multiple instances.
+
+### Resume and exit status
+
+Each invocation has a fresh 12-hour budget. The same command automatically resumes the latest compatible unfinished campaign. Completed terminal configuration records are reused; incomplete groups are repeated as a whole to preserve comparable load/inference measurements. Partial attempts remain in `in-progress/attempts/`. Session history, phase, completed record count, owned model identity and the last exit status are stored in `state.json`. Abruptly interrupted sessions are marked `INTERRUPTED` on recovery. A completed campaign starts a new run next time; different hardware or script SHA256 creates a separate campaign. Do not change the script between sessions if you intend to resume. V3.7 supports a specific, validated migration of a stopped compatible V3.4 campaign into a new directory, retaining the original protocol and checkpoints. Other versions are not silently migrated. See the [recovery procedure](HANDOFF.md#2-immediate-next-action--recover-the-existing-real-campaign) before upgrading an incomplete V3.4 run.
+
+| Exit code | Meaning |
+|---:|---|
+| 0 | Campaign complete, subject to documented eligibility limits |
+| 1 | Operational or safety failure; inspect logs before resuming |
+| 2 | Normal 12-hour deadline; resume by rerunning the same script |
+| 3 | Persistent transient Ollama/API failure; restore availability and rerun |
+| 4 | All phases finished, but no eligible model produced valid speed results; terminal unsuccessful campaign, next run starts fresh |
+
+There is no automatic second 12-hour invocation: the user decides when to launch the next session.
+
+## Scope and methodology
+
+- V3.7 uses a 30-tag candidate catalog for fresh campaigns, screened by estimated weight size, physical RAM and independently measured dedicated NVIDIA VRAM where available. Shared integrated GPU memory is not counted twice. Actual eligibility depends on load and resource checks. V3.4 recovery retains its original 11-model scope. Missing models are downloaded only when resource preflight permits.
+- Nine GPU placement targets (automatic plus 0–87.5% in 12.5% steps), using architecture-specific layer counts. Placement is measured via Ollama, not assumed.
+- Threads: auto, 2, 4, 6, 8, 10, 12, with larger counts automatically added on more powerful hosts. Unsupported counts are omitted.
+- 2K fallback; 4K, 8K, 16K and 32K contexts subject to model limits and memory. Batch tests: auto, 64, 128, 256, 512, 1024.
+- Eight phases: model preparation/pilot, 14 coding fixtures (round-robin groups across eligible models), early repository context checks, hardware matrix (round-robin), finalist repetition, context stress, batch and thinking.
+- Performance score estimates time for 512 input + 256 output tokens using measured rates. Lower is better. Performance samples require the full requested output token count, even if the stop reason is natural; intentional full-count output caps are valid. Short responses and missing/unknown generation termination reasons are reported but excluded from speed rankings. Only a recognized `stop` or `length` completion is accepted for performance; quality/retrieval require `stop`. Model quality is separate: the same fixtures, generation options and 8K context where feasible, with each model's own pilot-winning placement/threads. Smaller contexts are labeled fallback cohorts and are not equivalent. Malformed JSON, truncated quality responses and syntactically invalid PowerShell patches receive no quality credit. Lexical evidence is heuristic, not proof of correctness. Generated code is never executed.
+- Input lengths are estimated; actual prompt and output token counts are recorded. Context retrieval uses two sentinel values. GPU allocation is not live GPU utilization.
+- Model digests, hardware, settings, script SHA256 and PowerShell/Ollama versions are saved for comparison. Different machines or script versions create different campaigns. Configuration identity includes the ordered jobs, fixture/rubric contents, thinking and batch. Change the internal model catalog and limits for future hardware if desired; there is no mandatory CLI argument.
+- Disk/RAM guards are sampled, not OS-enforced quotas. The target reserve is 2 GiB and the emergency floor is 1.5 GiB. Critical memory pressure stops the current configuration; it can continue only after unloading and confirming recovery. Unrecoverable resource or cleanup problems stop safely and preserve results.
+- Download admission uses conservative size estimates; ongoing accounting measures model-volume free-space high-water consumption and reconciles interrupted pulls. The 43 GiB budget is cumulative, including retained partial downloads. Other writes on the same volume can be charged, concurrent releases can mask growth, and sampling is not an exact per-blob attribution. Transient download/metadata and inference failures retry up to three attempts, provided cleanup succeeded. Malformed or non-object API stream JSON is transient, never a terminal configuration failure. Exhausted generic transient failures remain pending and stop the invocation with resumable status. V3.7 uses adaptive inference timeouts (7–30 minutes for longer workloads); a local inference timeout or repeated recognizable runner crashes can be isolated as TIMEOUT or UNSTABLE only after confirmed cleanup and server/resource health. These configurations are excluded from speed ranking. Explicit pull HTTP 404 and recognized model-specific or manifest-missing NDJSON errors are cached in campaign state and are not pulled again during resume; a fresh campaign rechecks them. Generic missing files/blobs, unrelated model names and authorization errors are never cached as absent models. HTTP 400/401/403 and other non-retryable HTTP responses skip the affected model without retry; HTTP 408/429/5xx and recognized temporary registry errors get up to three attempts. HTTP classification uses the numeric status code, not localized diagnostic text. RAM/disk admission skips are deliberately not cached because available resources can change. Pulls have a 420-second header/progress inactivity guard and a one-hour total cap per attempt, both bounded by the remaining campaign time. Repeated identical progress lines and blank lines do not extend inactivity. Actual cancellation and storage effects depend on the real server. The 15 GiB disk reserve remains independently guarded.
+- No installed models are deleted and no persistent Ollama settings are changed. Only a benchmark-owned model may be unloaded during execution or recovered on restart. An external loaded model stops the campaign and remains untouched. Ownership is tracked by model name; another client using the same model cannot be distinguished, so do not use other Ollama clients during execution.
+- The tests use synthetic source files; no private repositories are read. The run directory is ignored by Git because metadata may contain local paths. Review/redact output before publishing historical results.
+
+## Results
+
+Results are stored under `ollama-benchmark-overnight/<run-id>/`, relative to the script. See `report.html`, `models-summary.csv`, `configurations.csv`, `samples.csv`, `quality.csv`, `best-per-context.csv` and the per-configuration JSON records. Partial results and errors are retained for diagnosis. Completed JSON records are authoritative; corrupt or mismatched records are quarantined under `in-progress/quarantine/` and retested. A broken current pointer is recoverable by scanning campaign states; if the newest applicable state is corrupt, it is preserved and a fresh campaign is started. CSV, HTML and Modelfile publication uses per-file atomic replacement (not a transaction across the entire report set). The recommended Modelfiles are not applied automatically.
+
+V3.7 also creates hardware.json, candidate-plan.json for fresh campaigns, and an allowlisted public-results.json intended for manual review and optional publication. Raw results remain private by default. No community submission service is implemented yet.
+
+Historical measurements: [Intel Core i7-1265U baseline](docs/results/2026-12-04-iris-xe.md) and [V3.4 overnight campaign, preliminary results and recovery status](HANDOFF.md#32-legacy-overnight-campaign-v34).
+
+## CI and development
+
+CI parses all PowerShell scripts and runs static analysis and deterministic tests on Windows. The mock HTTP fixture covers streaming, successful load/unload, checkpoint identity/reuse and corruption, report creation, structural quality validation, malformed/incomplete responses, HTTP errors and cancellation, retries, download-budget accounting, deadline during HTTP inference, multi-session resume, server outages, concurrent external model cleanup, strict speed/quality scoring, malformed stream retries, missing-model resume caching (including NDJSON variants and negative cases), HTTP status classification and wrapped exceptions, zero-eligible completion, pull inactivity/progress, and resource guards. CI tests both its default PowerShell version and the exact 7.7.0 target. These checks use no Ollama installation or model downloads. They do not establish performance or driver compatibility on the target computer.
+
+To run the smoke tests locally (requires Python and PowerShell 7):
+
+```powershell
+pwsh -NoProfile -File tests/Smoke.Tests.ps1
+```
+
+The hardware benchmark is deliberately not executed on hosted CI runners.
+
+Independent static reviews and design decisions: [review history](docs/review/).
+
+See [HANDOFF.md](HANDOFF.md) for the agreed roadmap (functional code tests, hardware-aware catalog, recommendations, community dataset, advanced agent benchmarks and platform portability), current validation status, and explicit gaps.

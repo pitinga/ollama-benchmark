@@ -1,0 +1,67 @@
+name: Validate PowerShell
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Parse every PowerShell script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSVersionTable
+          $files = @(Get-ChildItem -Recurse -File -Filter '*.ps1')
+          if (!$files.Count) { throw 'No PowerShell scripts found' }
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) {
+              $errors | Format-List | Out-String | Write-Host
+              throw "Syntax errors in $($file.FullName)"
+            }
+            Write-Host "Parsed: $($file.Name)"
+          }
+      - name: Verify Windows resource APIs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5
+          if ($os.FreePhysicalMemory -le 0) { throw 'Physical RAM probe failed' }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+      - name: Run deterministic behavioral tests
+        shell: pwsh
+        run: |
+          python --version
+          & pwsh -NoProfile -File tests/Smoke.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Smoke tests failed: $LASTEXITCODE" }
+      - name: Static analysis (errors are blocking)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -RequiredVersion 1.24.0
+          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error)
+          if ($findings.Count) { $findings | Format-Table -AutoSize | Out-String | Write-Host; throw 'PSScriptAnalyzer errors' }
+      - name: Verify exact target PowerShell 7.7.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'PowerShell-7.7.0-win-x64.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'pwsh-7.7.0'
+          Invoke-WebRequest -Uri 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/PowerShell-7.7.0-win-x64.zip' -OutFile $zip
+          $expected = '7c74e03b20a75b59715847439d046a6214b1863ee79b187872980f139bb4a05f'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine $expected) { throw 'PowerShell archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $exe = Join-Path $dir 'pwsh.exe'
+          & $exe -NoProfile -Command '$PSVersionTable; if ($PSVersionTable.PSVersion.ToString() -ne "7.7.0") { exit 1 }; $files = @(Get-ChildItem -Recurse -File -Filter "*.ps1"); foreach ($file in $files) { $tokens = $null; $errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors); if ($errors.Count) { $errors | Format-List; exit 1 }; Write-Host "Parsed: $($file.Name)" }'
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version parser validation failed' }
+          & $exe -NoProfile -File tests/Smoke.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version behavioral tests failed' }
