@@ -5,7 +5,7 @@ A reproducible, unattended Windows / PowerShell 7 benchmark for local Ollama mod
 ## Run
 
 1. Start Ollama Desktop and close other Ollama conversations.
-2. Keep the computer plugged in, with at least 3 GiB of available physical RAM and 15 GiB free on the model drive after downloads.
+2. Keep the computer plugged in, with at least 2 GiB of available physical RAM and 15 GiB free on the model drive after downloads.
 3. From a PowerShell 7 session run:
 
 ```powershell
@@ -24,7 +24,7 @@ No command-line parameters are needed. The default active wall-clock budget is 1
 - Performance score estimates time for 512 input + 256 output tokens using measured rates. Lower is better. Model quality is separate: lexical evidence and output-format validation are heuristic, not proof of correctness. PowerShell patches can be parsed but generated code is never executed.
 - Input lengths are estimated; actual prompt and output token counts are recorded. Context retrieval uses two sentinel values. GPU allocation is not live GPU utilization.
 - Model digests, hardware, settings and PowerShell/Ollama versions are saved for comparison. Different machines create different campaigns. Change the internal model catalog and limits for future hardware if desired; there is no mandatory CLI argument.
-- Disk/RAM guards are sampled, not OS-enforced quotas. Critical memory pressure stops the current configuration; it can continue only after unloading and confirming recovery. Unrecoverable resource or cleanup problems stop safely and preserve results.
+- Disk/RAM guards are sampled, not OS-enforced quotas. The target reserve is 2 GiB and the emergency floor is 1.5 GiB. Critical memory pressure stops the current configuration; it can continue only after unloading and confirming recovery. Unrecoverable resource or cleanup problems stop safely and preserve results.
 - No installed models are deleted and no persistent Ollama settings are changed. An existing cached model may be unloaded at startup; avoid concurrent requests. The benchmark cannot distinguish another request to the same model.
 - The tests use synthetic source files; no private repositories are read. The run directory is ignored by Git because metadata may contain local paths. Review/redact output before publishing historical results.
 
