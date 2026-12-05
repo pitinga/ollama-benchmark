@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False, "malformed_failures": 0, "missing_reason": False, "missing_pulls": 0}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False, "malformed_failures": 0, "missing_reason": False, "missing_pulls": 0, "pull_counts": {}}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -45,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
                 models.append({"name": "external:3b", "context_length": 8192, "size": 1024**3, "size_vram": 0})
             self.send_json({"models": models})
         elif self.path == "/calls":
-            self.send_json({"calls": state["calls"], "pull_attempts": state["pull_attempts"], "missing_pulls": state["missing_pulls"]})
+            self.send_json({"calls": state["calls"], "pull_attempts": state["pull_attempts"], "missing_pulls": state["missing_pulls"], "pull_counts": state["pull_counts"]})
         else:
             self.send_json({"error": "unknown endpoint"}, 404)
 
@@ -60,6 +60,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
             return
         if self.path == "/api/pull":
+            name = data.get("model", "")
+            state["pull_counts"][name] = state["pull_counts"].get(name, 0) + 1
+            if name.startswith("http-"):
+                status = int(name.split("-")[1].split(":")[0])
+                self.send_json({"error": "request rejected"}, status)
+                return
+            errors = {
+                "missing-model:3b": "model not found",
+                "missing-quoted:3b": "model 'missing-quoted:3b' not found",
+                "missing-double:3b": 'model "missing-double:3b" does not exist',
+                "missing-manifest:3b": "manifest unknown: missing-manifest:3b",
+                "missing-file:3b": "pull model manifest: file does not exist",
+                "missing-prefixed:3b": "pull model manifest: manifest unknown: missing-prefixed:3b",
+                "local-file:3b": "file does not exist",
+                "local-blob:3b": "blob file not found",
+                "other-model:3b": "model 'different:3b' not found",
+                "stream-forbidden:3b": "unauthorized: access denied",
+                "stream-transient:3b": "registry temporarily unavailable",
+            }
+            if name in errors:
+                raw = (json.dumps({"error": errors[name]}) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if data.get("model") == "slow-pull-headers:3b":
                 time.sleep(3)
                 try:
