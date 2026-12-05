@@ -2,10 +2,10 @@
 
 **Last updated:** 2026-12-05  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
-**Active development:** [feature/overnight-benchmark](https://github.com/pitinga/ollama-benchmark/tree/feature/overnight-benchmark) — [PR #1](https://github.com/pitinga/ollama-benchmark/pull/1) (open; not merged)  
+**Current integration branch:** `main` — [PR #1](https://github.com/pitinga/ollama-benchmark/pull/1) merged at [fdb123c](https://github.com/pitinga/ollama-benchmark/commit/fdb123c9743074687b669b2b6a33920d808959e0) on 2026-12-05. The original feature branch is historical; start new work from current `main`.  
 **Latest validated implementation at this handoff:** V3.7, commit [1fd84fa](https://github.com/pitinga/ollama-benchmark/commit/1fd84fa99278778b172e06fb8a970b544dbd6814), [CI run 47532605380](https://github.com/pitinga/ollama-benchmark/actions/runs/47532605380): 173 deterministic assertions on each of PowerShell 7.6.10 and 7.7.0, 346/346 total; syntax and blocking static-analysis checks passed.
 
-> **Start here when continuing this project in another chat, agent, or development session.** This document records decisions, evidence, current implementation, limitations, and the next actions. It is a living handoff, not a release announcement. Update it after meaningful work. Verify the latest PR head and CI before acting; the pinned commit above is the snapshot described here.
+> **Start here when continuing this project in another chat, agent, or development session.** This document records decisions, evidence, current implementation, limitations, and the next actions. It is a living handoff, not a release announcement. Update it after meaningful work. Verify the latest main commit, active PRs and CI before acting; the pinned implementation commit above is the snapshot described here. The README-only conflict was resolved while preserving the validated source tree; real-machine V3.7 recovery remains unconfirmed.
 
 ## 1. Mission and product direction
 
@@ -24,7 +24,7 @@ Project defaults and agreed preferences:
 
 ## 2. Immediate next action — recover the existing real campaign
 
-The last user-provided results are from V3.4, after two stopped sessions. V3.7 is available on the development branch, but **the user has not yet confirmed real-machine migration or resumed execution with V3.7**. Do not claim that the migration already occurred. The immediate priority is to finish the legacy campaign, not launch the expanded 30-model sweep or change its workload.
+The last user-provided results are from V3.4, after two stopped sessions. V3.7 is integrated into main, but **the user has not yet confirmed real-machine migration or resumed execution with V3.7**. Do not claim that the migration already occurred. The immediate priority is to finish the legacy campaign, not launch the expanded 30-model sweep or change its workload.
 
 1. Preserve the original `ollama-benchmark-overnight` directory and backup ZIP. Do not delete checkpoints or edit state manually.
 2. Confirm the previous benchmark process is stopped; start Ollama Desktop, close other Ollama conversations, and run `ollama ps`. Stop any unrelated cached model manually if needed; do not evict another user's active workload.
@@ -210,9 +210,9 @@ Prefer an openly versioned JSON schema and a GitHub-based workflow (PR submissio
 
 ## 7. Instructions for a successor agent
 
-Read this file, README, actual current branch script/tests, CI logs and archived reviews before making changes. The current work is not on main; follow PR #1 and use exact commit IDs. Check for user-provided newer logs and do not infer that an action completed merely because it was proposed. Keep the user informed, make verifiable changes and cite exact source/CI links. Do not silently restart the legacy campaign or replace its checkpoints. Keep this handoff current with the date, active branch, validated commit, actual user-run status, decisions, known blockers, and the next concrete command/task. Do not commit raw user ZIPs, private machine identifiers, credentials or proprietary code.
+Read this file, README, actual current branch script/tests, CI logs and archived reviews before making changes. V3.7 is integrated into main; PR #1 is merged. Start subsequent development from current main and use exact commit IDs. Check for user-provided newer logs and do not infer that an action completed merely because it was proposed. Keep the user informed, make verifiable changes and cite exact source/CI links. Do not silently restart the legacy campaign or replace its checkpoints. Keep this handoff current with the date, active branch, validated commit, actual user-run status, decisions, known blockers, and the next concrete command/task. Do not commit raw user ZIPs, private machine identifiers, credentials or proprietary code.
 
 Suggested prompt to resume in any new conversation:
 
-> Continue the Ollama Benchmark project from pitinga/ollama-benchmark. Read HANDOFF.md on the active development branch, verify PR #1 and its latest CI, and review the latest available real-run results. Continue from the first unfinished roadmap item without losing the existing campaign or changing approved decisions. Report any deviations or validation gaps.
+> Continue the Ollama Benchmark project from pitinga/ollama-benchmark. Read HANDOFF.md on main, verify the current branch and latest CI, and review the latest available real-run results. Continue from the first unfinished roadmap item without losing the existing campaign or changing approved decisions. Report any deviations or validation gaps.
 
