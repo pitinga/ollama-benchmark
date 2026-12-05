@@ -12,7 +12,8 @@ function Assert-Fails([scriptblock]$Action,[string]$Pattern) {
 }
 # Deterministic resource probes: real Windows resource counters are checked separately.
 function Get-FreeRamGiB { 12.0 }
-function Get-DiskFreeGiB([string]$Path) { 100.0 }
+$script:mockDiskFree=100.0
+function Get-DiskFreeGiB([string]$Path) { $script:mockDiskFree }
 function Measure-Ram([switch]$Force,[switch]$Guard) {
     $script:minimumRam=[math]::Min($script:minimumRam,(Get-FreeRamGiB))
     if ($Guard -and (Get-FreeRamGiB) -lt $AbortFreeRamGiB) { $script:peakPressure=$true;throw 'RAM_HARD: simulated pressure' }
@@ -29,7 +30,8 @@ try {
     if (!(Test-Path $ready)) {throw 'Mock server startup timed out'}
     $base='http://127.0.0.1:'+(Get-Content $ready -Raw).Trim()
     $script:models=[ordered]@{'mock:3b'=2.0}
-    $script:state=[ordered]@{ChargedDownloads=@();DownloadBudgetUsed=0.0}
+    $script:state=[ordered]@{PendingDownload=$null;DownloadBudgetUsed=0.0}
+    $script:RetryDelaySeconds=0
     $script:Model='mock:3b'
     Assert-That ((Invoke-Api '/api/version').version -eq 'mock-1') 'API version and loopback'
     Assert-That (Prepare-Model 'mock:3b') 'Prepare installed model'
@@ -52,20 +54,31 @@ try {
     Assert-That (Test-Path (Join-Path (Join-Path $script:root 'records') "$($row.Key).json")) 'Atomic record persisted'
     Assert-That (!(Test-Path (Join-Path (Join-Path $script:root 'in-progress') "$($row.Key).json"))) 'Partial record removed after commit'
     $script:records.Clear();$script:recordKeys.Clear()
-    foreach ($f in Get-ChildItem (Join-Path $script:root 'records') -Filter '*.json') {
-        $record=Get-Content $f.FullName -Raw|ConvertFrom-Json
-        $script:recordKeys[$record.Key]=$record;$script:records.Add($record)
-    }
+    Set-Content (Join-Path (Join-Path $script:root 'records') 'broken.json') '{"broken":'
+    Set-Content (Join-Path (Join-Path $script:root 'records') 'schema.json') '{"Key":"invalid"}'
+    Import-Records
+    Assert-That (@(Get-ChildItem (Join-Path $script:root 'in-progress/quarantine') -File).Count -eq 2) 'Corrupt and invalid records quarantined'
+    Assert-That ($script:records.Count -eq 1) 'Only valid checkpoint imported'
     $again=Test-Run 'Pilot' -1 8 8192 'smoke' $jobs
     Assert-That ($again.Key -eq $row.Key -and (Invoke-Api '/calls').calls -eq $n) 'Checkpoint reload after restart'
     Save-Reports -Force
     Assert-That (Test-Path (Join-Path $script:root 'report.html')) 'HTML generated'
     Assert-That ((Import-Csv (Join-Path $script:root 'samples.csv')).Count -eq 1) 'CSV sample exported'
+    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.3') 'Dynamic report version'
+    $h=Get-JobHash $jobs
+    $k1=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 64 $h
+    $k2=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 128 $h
+    $k3=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $true 64 $h
+    $h2=Get-JobHash @(New-Job 'review-1k' 'Performance' 1000 128)
+    Assert-That ($k1 -ne $k2 -and $k1 -ne $k3 -and $h -ne $h2) 'Checkpoint distinguishes batch, thinking and workload'
     $case=$script:cases | Where-Object Id -eq 'powershell'
     $qualityJobs=@(New-Job $case.Id 'Quality' 0 256 $case)
     $qualityRow=Test-Run 'Quality' -1 8 8192 'quality-smoke' $qualityJobs
     Assert-That ($qualityRow.Status -eq 'OK' -and $qualityRow.Samples[0].Quality.JsonFormatOk) 'JSON quality response parsed'
     Assert-That ($qualityRow.Samples[0].Quality.PowerShellParseErrors -eq 0) 'Generated PowerShell syntax parsed, never executed'
+    Assert-That (!(Get-QualityResult $case '{"issues":"scalar","patch":"x","tests":["ok"]}').JsonFormatOk) 'Scalar issues rejected'
+    Assert-That (!(Get-QualityResult $case '{"issues":[1],"patch":"x","tests":["ok"]}').JsonFormatOk) 'Non-string array element rejected'
+    Assert-That (!(Get-QualityResult $case '{"issues":[],"patch":" ","tests":[]}').JsonFormatOk) 'Blank patch rejected'
     $contextJobs=@(New-Job 'retrieval' 'Retrieval' 1000 48)
     $contextRow=Test-Run 'Context' -1 8 8192 'retrieval-smoke' $contextJobs
     Assert-That ($contextRow.Status -eq 'OK' -and $contextRow.RetrievalPassed -eq 1) 'Repository retrieval sentinel'
@@ -80,7 +93,25 @@ try {
     $script:models['download:3b']=1.0
     $script:models['missing:3b']=1.0
     Assert-That (Prepare-Model 'download:3b') 'Download and local metadata verification'
-    Assert-That ($script:state.DownloadBudgetUsed -eq 1.0) 'Download budget charged'
+    Assert-That ((Invoke-Api '/calls').pull_attempts -eq 2) 'Transient pull retried successfully'
+    Assert-That ($script:state.DownloadBudgetUsed -eq 0.0) 'No simulated disk growth means no charge'
+    $script:state.PendingDownload=[ordered]@{Model='partial:3b';StartFreeGiB=100.0;ChargedGiB=0.0}
+    $script:mockDiskFree=97.0
+    Update-DownloadUsage -Guard
+    Update-DownloadUsage -Guard
+    Assert-That ($script:state.DownloadBudgetUsed -eq 3.0) 'Actual growth counted once'
+    $script:mockDiskFree=98.0
+    Update-DownloadUsage -Guard
+    Assert-That ($script:state.DownloadBudgetUsed -eq 3.0) 'Released space does not refund budget'
+    $script:mockDiskFree=96.0
+    Complete-DownloadAccounting
+    Assert-That ($script:state.DownloadBudgetUsed -eq 4.0 -and $null -eq $script:state.PendingDownload) 'Interrupted pull reconciled'
+    $script:state.DownloadBudgetUsed=43.0
+    Assert-Fails { Update-DownloadUsage -Guard } 'DOWNLOAD_BUDGET'
+    $script:state.DownloadBudgetUsed=4.0
+    $script:mockDiskFree=14.0
+    Assert-Fails { Update-DownloadUsage -Guard } 'DISK_LIMIT'
+    $script:mockDiskFree=100.0
     Assert-That (!(Prepare-Model 'missing:3b')) 'Missing model skipped without aborting campaign'
     Assert-That ($script:modelNotes['missing:3b'] -match '404|Not Found') 'Failed pull recorded'
     $script:Model='mock:3b'
@@ -88,6 +119,12 @@ try {
     Assert-Fails { Invoke-Stream 'http-error' $opts 'HTTP failure' } 'HTTP 500'
     Assert-Fails { Invoke-Stream 'stream-error' $opts 'Stream failure' } 'simulated stream error'
     Assert-Fails { Invoke-Stream 'missing-done' $opts 'Incomplete stream' } 'without final metrics'
+    Assert-Fails { Invoke-Stream 'malformed-stream' $opts 'Malformed stream' } 'JSON|Unexpected|Invalid'
+    $oldTimeout=$TimeoutSeconds
+    $TimeoutSeconds=1
+    Assert-Fails { Invoke-Stream 'slow-headers' $opts 'Slow headers' } 'cancel|timeout'
+    Assert-Fails { Invoke-Stream 'silent-stream' $opts 'Silent stream' } 'cancel|timeout'
+    $TimeoutSeconds=$oldTimeout
     Clear-Model
     Assert-That (@(Get-Running).Count -eq 0) 'Cleanup after stream failures'
     $script:Deadline=[datetime]::UtcNow.AddSeconds(-1)
@@ -102,6 +139,16 @@ try {
     Assert-That (!$script:peakPressure) 'Emergency floor equality is allowed'
     function Get-FreeRamGiB { 1.4 }
     Assert-Fails { Measure-Ram -Force -Guard } 'RAM_HARD'
+    $OutputDirectory=Join-Path $script:root 'resume-test'
+    $rd=Join-Path $OutputDirectory '20261204-220000-000'
+    $null=New-Item -ItemType Directory -Path (Join-Path $rd 'records') -Force
+    Save-Json @{RunId='20261204-220000-000';Fingerprint='test-fingerprint';Completed=$false;DownloadBudgetUsed=4.0;PendingDownload=$null} (Join-Path $rd 'state.json')
+    Set-Content (Join-Path $OutputDirectory 'current.json') '{"broken":'
+    $resume=Find-ResumeState 'test-fingerprint'
+    Assert-That ($resume.Root -eq $rd -and $resume.State.DownloadBudgetUsed -eq 4) 'Corrupt pointer does not prevent resume'
+    Set-Content (Join-Path $rd 'state.json') '{"broken":'
+    Assert-That ($null -eq (Find-ResumeState 'test-fingerprint')) 'Corrupt state preserved; fresh run required'
+    Assert-That (Test-Path (Join-Path $rd 'state.json')) 'Corrupt state not deleted'
     Write-Host 'All deterministic smoke tests passed.' -ForegroundColor Green
 } finally {
     if ($proc -and !$proc.HasExited) {Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue}
