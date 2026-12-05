@@ -64,7 +64,7 @@ try {
     Save-Reports -Force
     Assert-That (Test-Path (Join-Path $script:root 'report.html')) 'HTML generated'
     Assert-That ((Import-Csv (Join-Path $script:root 'samples.csv')).Count -eq 1) 'CSV sample exported'
-    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.4') 'Dynamic report version'
+    Assert-That ((Get-Content (Join-Path $script:root 'report.html') -Raw) -match 'Ollama Overnight Benchmark 3\.5') 'Dynamic report version'
     $h=Get-JobHash $jobs
     $k1=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 64 $h
     $k2=Get-RecordKey 'Pilot' 'mock:3b' 'mock-digest' -1 8 8192 'same' $false 128 $h
@@ -100,6 +100,16 @@ try {
     $recoveredStream=Test-Run 'Screen' -1 8 8192 'recover-stream' $jobs
     Assert-That ($recoveredStream.Status -eq 'OK') 'Disconnected stream retried after unloading owned model'
     Assert-That (@(Get-ChildItem (Join-Path $script:root 'in-progress/attempts') -File).Count -ge 4) 'Partial attempts preserved separately'
+    $beforeMalformed=$script:recordKeys.Count
+    $null=Invoke-Api '/control' @{malformed_failures=3}
+    Assert-Fails {Test-Run 'Screen' -1 8 8192 'malformed-retry' $jobs} '^TRANSIENT'
+    Assert-That ($script:recordKeys.Count -eq $beforeMalformed -and !$script:ownsModel) 'Malformed stream remains pending after retry exhaustion'
+    $script:records.Clear();$script:recordKeys.Clear()
+    Import-Records
+    Assert-That ($script:recordKeys.Count -eq $beforeMalformed) 'Malformed attempts excluded from resumed terminal records'
+    $null=Invoke-Api '/control' @{malformed_failures=1}
+    $fixedMalformed=Test-Run 'Screen' -1 8 8192 'malformed-retry' $jobs
+    Assert-That ($fixedMalformed.Status -eq 'OK' -and $script:recordKeys.Count -eq ($beforeMalformed+1)) 'Malformed stream recovers and commits once'
     $null=Invoke-Api '/control' @{external_on_inference=$true}
     $countBefore=$script:recordKeys.Count
     Assert-Fails {Test-Run 'Screen' -1 8 8192 'external-during-inference' $jobs} '^CONCURRENT'
@@ -117,7 +127,12 @@ try {
     $null=Invoke-Api '/control' @{bad_ps=$false;short_output=$true}
     $short=Test-Run 'Screen' -1 8 8192 'short-stop' $jobs
     Assert-That ($short.Status -eq 'INVALID' -and !$short.Samples[0].Valid -and $null -eq $short.ScoreSec) 'Short natural stop excluded from speed ranking'
-    $null=Invoke-Api '/control' @{short_output=$false}
+    $null=Invoke-Api '/control' @{short_output=$false;missing_reason=$true}
+    $missingReason=Test-Run 'Screen' -1 8 8192 'missing-reason' $jobs
+    Assert-That ($missingReason.Status -eq 'INVALID' -and $null -eq $missingReason.ScoreSec) 'Absent done reason excludes full-count performance sample'
+    $missingQualityReason=Test-Run 'Quality' -1 8 8192 'missing-quality-reason' $qualityJobs
+    Assert-That (!$missingQualityReason.Samples[0].Valid -and $missingQualityReason.QualityEvidencePct -eq 0) 'Absent done reason excludes quality credit'
+    $null=Invoke-Api '/control' @{missing_reason=$false}
     $invalidCase=[pscustomobject]@{Id='invalid-struct';Technology='Test';Prompt='INVALID_QUALITY';Checks=@('unsafe paths');Output=64}
     $invalid=Test-Run 'Quality' -1 8 8192 'invalid-structure' @(New-Job $invalidCase.Id 'Quality' 0 64 $invalidCase)
     Assert-That (!$invalid.Samples[0].Valid -and $invalid.Samples[0].Quality.EvidencePct -eq 100 -and $invalid.Samples[0].QualityCreditPct -eq 0 -and $invalid.QualityEvidencePct -eq 0) 'Invalid response has raw evidence but no quality credit'
@@ -152,6 +167,23 @@ try {
     $script:mockDiskFree=100.0
     Assert-That (!(Prepare-Model 'missing:3b')) 'Missing model skipped without aborting campaign'
     Assert-That ($script:modelNotes['missing:3b'] -match '404|Not Found') 'Failed pull recorded'
+    $missingCount=(Invoke-Api '/calls').missing_pulls
+    $script:state=Get-Content (Join-Path $script:root 'state.json') -Raw|ConvertFrom-Json -AsHashtable
+    Assert-That ($script:state.MissingModels.Contains('missing:3b')) 'Missing model disposition persisted'
+    Assert-That (!(Prepare-Model 'missing:3b') -and (Invoke-Api '/calls').missing_pulls -eq $missingCount) 'Missing model not pulled again on resume'
+    $oldTimeout=$TimeoutSeconds
+    $TimeoutSeconds=1
+    foreach ($name in @('slow-pull-headers:3b','silent-pull:3b','heartbeat-pull:3b')) {
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        Assert-Fails {Pull-Model $name} '^TRANSIENT: pull inactive'
+        Assert-That ($watch.Elapsed.TotalSeconds -lt 3) "Inactivity guard cancels $name before server finishes"
+    }
+    Pull-Model 'progress-pull:3b'
+    Assert-That ($true) 'Changing progress extends inactivity allowance'
+    $TimeoutSeconds=$oldTimeout
+    Assert-Fails {Convert-ApiLine '[]' '/api/generate'} '^TRANSIENT'
+    Assert-Fails {Convert-ApiLine '404' '/api/generate'} '^TRANSIENT'
+    $null=Invoke-Api '/control' @{tags_failures=0}
     $script:models['outage:3b']=1.0
     $null=Invoke-Api '/control' @{tags_failures=3}
     Assert-Fails {Prepare-Model 'outage:3b'} '^TRANSIENT'
@@ -192,6 +224,21 @@ try {
     Assert-That ($script:state.Sessions[1].Status -eq 'INTERRUPTED' -and $script:session.Number -eq 3) 'Abruptly interrupted session identified'
     Assert-That ((Get-CampaignExitCode 'TRANSIENT: server unavailable') -eq 3 -and (Get-CampaignExitCode 'COMPLETE_WITH_ELIGIBILITY_LIMITS') -eq 0 -and (Get-CampaignExitCode 'CLEANUP: failed') -eq 1) 'Exit status distinguishes completion, transient failure and fatal failure'
     $script:Deadline=[datetime]::UtcNow.AddMinutes(2)
+    $oldCatalog=$script:models
+    $oldMetadata=$script:metadata
+    $script:models=[ordered]@{'missing:3b'=1.0}
+    $script:metadata=@{}
+    $code=Set-ScheduleCompleted
+    Set-CampaignCompletion $code
+    Assert-That ($code -eq 4 -and $script:state.Completed -and $script:state.LastStatus -eq 'COMPLETE_NO_ELIGIBLE_MODELS') 'Zero eligible models terminal with distinct non-success exit'
+    $script:state.LastStatus='TRANSIENT: server unavailable'
+    Set-CampaignCompletion 3
+    Assert-That (!$script:state.Completed) 'Transient failure cannot mark campaign complete'
+    $script:models=$oldCatalog
+    $script:metadata=$oldMetadata
+    $code=Set-ScheduleCompleted
+    Set-CampaignCompletion $code
+    Assert-That ($code -eq 0 -and $script:state.Completed) 'Valid current-model results complete normally'
     Assert-That ($MinFreeRamGiB -eq 2.0 -and $AbortFreeRamGiB -eq 1.5) 'Revised RAM guard defaults'
     function Get-FreeRamGiB { 2.0 }
     Measure-Ram -Force -Guard
