@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -23,7 +23,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/version":
             self.send_json({"version": "mock-1"})
         elif self.path == "/api/tags":
-            self.send_json({"models": [{"name": MODEL, "digest": "mock-digest", "size": 2 * 1024**3, "details": {"parameter_size": "3B"}}]})
+            tags = [{"name": MODEL, "digest": "mock-digest", "size": 2 * 1024**3, "details": {"parameter_size": "3B"}}]
+            if state["downloaded"]:
+                tags.append({"name": "download:3b", "digest": "download-digest", "size": 1024**3, "details": {"parameter_size": "3B"}})
+            self.send_json({"models": tags})
         elif self.path == "/api/ps":
             self.send_json({"models": [{"name": MODEL, "context_length": state["ctx"], "size": 3 * 1024**3, "size_vram": state["gpu"]}] if state["loaded"] else []})
         elif self.path == "/calls":
@@ -33,6 +36,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/pull":
+            if data.get("model") == "missing:3b":
+                self.send_json({"error": "model not found"}, 404)
+            else:
+                state["downloaded"] = True
+                self.send_json({"status": "success"})
+            return
         if self.path == "/api/show":
             self.send_json({"model_info": {"general.architecture": "mock", "mock.block_count": 32, "mock.context_length": 32768}, "capabilities": ["completion", "thinking"]})
             return
@@ -52,10 +62,19 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt:
             self.send_json({"done": True})
             return
-        if prompt == "http-error":
+        if "FAIL_CONFIGURATION" in prompt or prompt == "http-error":
             self.send_json({"error": "simulated failure"}, 500)
             return
-        if prompt == "stream-error":
+        if "policyCode: POLICY-" in prompt:
+            import re
+            policy = re.search(r"policyCode: (POLICY-[a-f0-9]+)", prompt).group(1)
+            last = re.search(r"lastCode: (LAST-[a-f0-9]+)", prompt).group(1)
+            chunks = [{"response": policy + " " + last, "done": False},
+                      {"done": True, "done_reason": "stop", "prompt_eval_count": 1000, "prompt_eval_duration": 2000000000, "eval_count": 20, "eval_duration": 1000000000, "load_duration": 5000000}]
+        elif "Return only a JSON object" in prompt:
+            chunks = [{"response": json.dumps({"issues": ["unsafe paths"], "patch": "Write-Host 'ok'", "tests": ["verify"]}), "done": False},
+                      {"done": True, "done_reason": "stop", "prompt_eval_count": 300, "prompt_eval_duration": 2000000000, "eval_count": 30, "eval_duration": 1000000000, "load_duration": 5000000}]
+        elif prompt == "stream-error":
             chunks = [{"error": "simulated stream error"}]
         elif prompt == "missing-done":
             chunks = [{"response": "incomplete", "done": False}]
