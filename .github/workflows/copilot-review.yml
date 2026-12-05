@@ -5,6 +5,7 @@ on:
     branches: [feature/overnight-benchmark]
     paths:
       - '.github/workflows/copilot-review.yml'
+      - 'docs/review/copilot-static-review.md'
 permissions:
   contents: read
   copilot-requests: write
@@ -21,7 +22,7 @@ jobs:
           node-version: '24'
       - name: Install GitHub Copilot CLI
         run: |
-          npm install --global @github/copilot
+          npm install --global @github/copilot@1.0.121
           copilot --version
       - name: Request independent read-only static review
         shell: bash
