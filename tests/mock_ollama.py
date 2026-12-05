@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False, "malformed_failures": 0, "missing_reason": False, "missing_pulls": 0}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -45,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
                 models.append({"name": "external:3b", "context_length": 8192, "size": 1024**3, "size_vram": 0})
             self.send_json({"models": models})
         elif self.path == "/calls":
-            self.send_json({"calls": state["calls"], "pull_attempts": state["pull_attempts"]})
+            self.send_json({"calls": state["calls"], "pull_attempts": state["pull_attempts"], "missing_pulls": state["missing_pulls"]})
         else:
             self.send_json({"error": "unknown endpoint"}, 404)
 
@@ -60,7 +60,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
             return
         if self.path == "/api/pull":
+            if data.get("model") == "slow-pull-headers:3b":
+                time.sleep(3)
+                try:
+                    self.send_json({"status": "success"})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if data.get("model") in ("silent-pull:3b", "heartbeat-pull:3b", "progress-pull:3b"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                self.wfile.flush()
+                try:
+                    if data["model"] == "silent-pull:3b":
+                        time.sleep(3)
+                    else:
+                        for i in range(5):
+                            completed = i + 1 if data["model"] == "progress-pull:3b" else 1
+                            self.wfile.write((json.dumps({"status": "pulling", "total": 5, "completed": completed}) + "\n").encode())
+                            self.wfile.flush()
+                            time.sleep(0.35)
+                        self.wfile.write(b'{"status":"success"}\n')
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             if data.get("model") == "missing:3b":
+                state["missing_pulls"] += 1
                 self.send_json({"error": "model not found"}, 404)
             else:
                 state["pull_attempts"] += 1
@@ -127,6 +154,15 @@ class Handler(BaseHTTPRequestHandler):
             state["stream_failures"] -= 1
             self.close_connection = True
             return
+        if state["malformed_failures"] > 0:
+            state["malformed_failures"] -= 1
+            raw = b'{"broken":\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if "policyCode: POLICY-" in prompt:
             import re
             policy = re.search(r"policyCode: (POLICY-[a-f0-9]+)", prompt).group(1)
@@ -159,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
             chunks = [{"response": "First ", "done": False},
                       {"response": "text.", "done": False},
                       {"done": True, "done_reason": reason, "prompt_eval_count": 1000, "prompt_eval_duration": 2000000000, "eval_count": count, "eval_duration": 8000000000, "load_duration": 5000000}]
+        if state["missing_reason"]:
+            for chunk in chunks:
+                chunk.pop("done_reason", None)
         raw = ("\n".join(json.dumps(x) for x in chunks) + "\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
