@@ -2,3 +2,7 @@ ollama-benchmark-overnight/
 ollama-benchmark/
 __pycache__/
 *.tmp
+
+quality-data/
+quality-results/
+.quality-venv/
