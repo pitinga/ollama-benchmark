@@ -657,56 +657,77 @@ function Test-Run([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$Varia
     $row
 }
 
+function Test-Retryable([System.Management.Automation.ErrorRecord]$Failure) {
+    $msg=$Failure.Exception.Message
+    if ($msg -match '^(RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)' -or $msg -match '\b(400|401|403|404)\b|not found') {return $false}
+    if ($msg -match '\b(408|429|5\d\d)\b|timeout|timed out|connection|temporar|cancel|stream ended|network|response ended|unexpected end') {return $true}
+    for ($e=$Failure.Exception; $null -ne $e; $e=$e.InnerException) {
+        if ($e -is [Net.Http.HttpRequestException] -or $e -is [OperationCanceledException] -or $e -is [IO.IOException]) {return $true}
+    }
+    return $false
+}
+function Prepare-ModelOnce([string]$Name) {
+    Assert-Time
+    $tags=Invoke-Api '/api/tags'
+    $tag=@($tags.models|Where-Object name -eq $Name)|Select-Object -First 1
+    if (!$tag) {
+        $est=[double]$script:models[$Name]
+        $free=Get-FreeRamGiB
+        # Downloads do not load model weights; only the emergency RAM guard applies here.
+        if ($free -lt $AbortFreeRamGiB) {throw "RAM_HARD: $free GiB available before download."}
+        Complete-DownloadAccounting
+        $disk=Get-DiskFreeGiB $ModelsDirectory
+        $remaining=$DownloadBudgetGiB-[double]$script:state.DownloadBudgetUsed
+        if ($disk -lt ($ReserveDiskGiB+$est+1) -or $remaining -lt $est) {throw "DOWNLOAD_SKIPPED: disk $disk GiB, estimate $est GiB, remaining budget $remaining GiB."}
+        $script:state.PendingDownload=[ordered]@{Model=$Name;StartFreeGiB=$disk;ChargedGiB=0.0}
+        Save-Json $script:state (Join-Path $script:root 'state.json')
+        Log "Downloading $Name (admission estimate $est GiB)" Yellow
+        try {Pull-Model $Name} finally {Complete-DownloadAccounting}
+        $tag=@((Invoke-Api '/api/tags').models|Where-Object name -eq $Name)|Select-Object -First 1
+    }
+    if (!$tag -or !$tag.digest -or !$tag.size) {throw 'Missing local model metadata after pull.'}
+    $weight=[math]::Round([double]$tag.size/1GB,3)
+    $free=Get-FreeRamGiB
+    if ($free -lt ($MinFreeRamGiB+0.75*$weight)) {throw "RAM_PREFLIGHT: $free GiB available for $weight GiB weights."}
+    $show=Invoke-Api '/api/show' @{model=$Name}
+    $arch=$show.model_info.'general.architecture'
+    $blocks=if ($arch) {$show.model_info."$arch.block_count"}
+    if (!$blocks) {$blocks=@($show.model_info.PSObject.Properties|Where-Object Name -like '*.block_count'|ForEach-Object Value|Where-Object {$_ -is [ValueType]})|Select-Object -First 1}
+    $maxCtx=if ($arch) {$show.model_info."$arch.context_length"}
+    if (!$maxCtx) {$maxCtx=@($show.model_info.PSObject.Properties|Where-Object Name -like '*.context_length'|ForEach-Object Value|Where-Object {$_ -is [ValueType]})|Select-Object -First 1}
+    if (!$maxCtx) {$maxCtx=8192}
+    $layers=if ($blocks -gt 0) {@(-1,0)+@(foreach ($fraction in @(0.125,0.25,0.375,0.5,0.625,0.75,0.875)) {[int][math]::Round($blocks*$fraction)})} else {@(-1,0)}
+    $m=[pscustomobject]@{Name=$Name;Digest=$tag.digest;WeightGiB=$weight;Details=$tag.details;Architecture=$arch;Blocks=$blocks;MaxContext=[int]$maxCtx;Thinking=('thinking' -in @($show.capabilities));Capabilities=@($show.capabilities);GpuLayers=@($layers|Select-Object -Unique)}
+    Save-Json $m (Join-Path (Join-Path $script:root 'models') (($Name -replace '[^a-zA-Z0-9._-]','_')+'.json'))
+    $script:modelNotes[$Name]='READY'
+    Save-Json $script:modelNotes (Join-Path $script:root 'model-notes.json')
+    $script:metadata[$Name]=$m
+}
 function Prepare-Model([string]$Name) {
     Assert-Time
     if ($script:metadata.ContainsKey($Name)) {return $true}
     $script:Model=$Name
     $script:peakPressure=$false
-    try {
-        $tags=Invoke-Api '/api/tags'
-        $tag=@($tags.models|Where-Object name -eq $Name)|Select-Object -First 1
-        if (!$tag) {
-            $est=[double]$script:models[$Name]
-            $free=Get-FreeRamGiB
-            if ($free -lt ($MinFreeRamGiB+0.75*$est)) {throw "RAM_PREFLIGHT: $free GiB free; estimated download $est GiB. Model not downloaded."}
-            $disk=Get-DiskFreeGiB $ModelsDirectory
-            if ($disk -lt ($ReserveDiskGiB+$est+1) -or ($Name -notin @($script:state.ChargedDownloads) -and ([double]$script:state.DownloadBudgetUsed+$est) -gt $DownloadBudgetGiB)) {throw "DOWNLOAD_SKIPPED: disk $disk GiB, estimate $est GiB, budget used $($script:state.DownloadBudgetUsed) GiB."}
-            # Charge the estimate once per candidate; failed or interrupted downloads may retain blobs.
-            if ($Name -notin @($script:state.ChargedDownloads)) {
-                $script:state.DownloadBudgetUsed=[double]$script:state.DownloadBudgetUsed+$est
-                $script:state.ChargedDownloads=@($script:state.ChargedDownloads)+$Name
-                Save-Json $script:state (Join-Path $script:root 'state.json')
+    for ($attempt=1;$attempt -le 3;$attempt++) {
+        try {Prepare-ModelOnce $Name;return $true}
+        catch {
+            $failure=$_
+            $msg=$failure.Exception.Message
+            if ($script:peakPressure -or $msg -match '^(TIME_BUDGET|DISK_LIMIT|RAM_HARD)' -or [datetime]::UtcNow -ge $script:Deadline) {throw}
+            if ($attempt -lt 3 -and (Test-Retryable $failure)) {
+                Log "$Name attempt $attempt failed: $msg; retrying." Yellow
+                $delay=[math]::Min($script:RetryDelaySeconds*[math]::Pow(2,$attempt-1),[math]::Max(0,($script:Deadline-[datetime]::UtcNow).TotalSeconds))
+                if ($delay -gt 0) {Start-Sleep -Seconds $delay}
+                Assert-Time
+                continue
             }
-            Log "Downloading $Name (conservative estimate $est GiB)" Yellow
-            Pull-Model $Name
-            $tag=@((Invoke-Api '/api/tags').models|Where-Object name -eq $Name)|Select-Object -First 1
+            $script:modelNotes[$Name]=$msg
+            Save-Json $script:modelNotes (Join-Path $script:root 'model-notes.json')
+            Log "$Name skipped: $msg" Yellow
+            return $false
         }
-        if (!$tag -or !$tag.digest -or !$tag.size) {throw 'Missing local model metadata after pull.'}
-        $weight=[math]::Round([double]$tag.size/1GB,3)
-        $free=Get-FreeRamGiB
-        if ($free -lt ($MinFreeRamGiB+0.75*$weight)) {throw "RAM_PREFLIGHT: $free GiB available for $weight GiB weights."}
-        $show=Invoke-Api '/api/show' @{model=$Name}
-        $arch=$show.model_info.'general.architecture'
-        $blocks=if ($arch) {$show.model_info."$arch.block_count"}
-        if (!$blocks) {$blocks=@($show.model_info.PSObject.Properties|Where-Object Name -like '*.block_count'|ForEach-Object Value|Where-Object {$_ -is [ValueType]})|Select-Object -First 1}
-        $maxCtx=if ($arch) {$show.model_info."$arch.context_length"}
-        if (!$maxCtx) {$maxCtx=@($show.model_info.PSObject.Properties|Where-Object Name -like '*.context_length'|ForEach-Object Value|Where-Object {$_ -is [ValueType]})|Select-Object -First 1}
-        if (!$maxCtx) {$maxCtx=8192}
-        $layers=if ($blocks -gt 0) {@(-1,0)+@(foreach ($fraction in @(0.125,0.25,0.375,0.5,0.625,0.75,0.875)) {[int][math]::Round($blocks*$fraction)})} else {@(-1,0)}
-        $m=[pscustomobject]@{Name=$Name;Digest=$tag.digest;WeightGiB=$weight;Details=$tag.details;Architecture=$arch;Blocks=$blocks;MaxContext=[int]$maxCtx;Thinking=('thinking' -in @($show.capabilities));Capabilities=@($show.capabilities);GpuLayers=@($layers|Select-Object -Unique)}
-        $script:metadata[$Name]=$m
-        Save-Json $m (Join-Path (Join-Path $script:root 'models') (($Name -replace '[^a-zA-Z0-9._-]','_')+'.json'))
-        $script:modelNotes[$Name]='READY'
-        Save-Json $script:modelNotes (Join-Path $script:root 'model-notes.json')
-        return $true
-    } catch {
-        $msg=$_.Exception.Message
-        $script:modelNotes[$Name]=$msg
-        Save-Json $script:modelNotes (Join-Path $script:root 'model-notes.json')
-        Log "$Name skipped: $msg" Yellow
-        if ($script:peakPressure -or $msg -match '^TIME_BUDGET|^DISK_LIMIT|^RAM_HARD' -or [datetime]::UtcNow -ge $script:Deadline) {throw}
-        return $false
     }
+    return $false
 }
 function New-Job([string]$Id,[string]$Kind,[int]$Target,[int]$Output,$Case=$null) {
     [pscustomobject]@{Id=$Id;Kind=$Kind;Target=$Target;Output=$Output;Case=$Case}
@@ -729,31 +750,49 @@ function Get-Best([string]$Name) {
         }
     }
 }
+function Save-CsvAtomic($Rows,[string]$Path) {
+    $tmp="$Path.tmp"
+    if (@($Rows).Count) {
+        $Rows|Export-Csv -LiteralPath $tmp -Encoding utf8BOM
+    } else {
+        [IO.File]::WriteAllText($tmp,'')
+    }
+    [IO.File]::Move($tmp,$Path,$true)
+}
+function Save-TextAtomic([string]$Text,[string]$Path) {
+    $tmp="$Path.tmp"
+    [IO.File]::WriteAllText($tmp,$Text,[Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmp,$Path,$true)
+}
+function Get-PilotBest([string]$Name) {
+    @(Get-CurrentRows $Name|Where-Object {$_.Phase -in @('Pilot','Fallback') -and $_.Status -eq 'OK' -and $null -ne $_.ScoreSec}|Sort-Object @{Expression={$_.Context};Descending=$true},ScoreSec)|Select-Object -First 1
+}
 function Save-Reports([switch]$Force) {
     if (!$script:root) {return}
     if (!$Force -and ([datetime]::UtcNow-$script:lastReport).TotalSeconds -lt 60) {return}
-    $script:lastReport=[datetime]::UtcNow
     $rows=@($script:records.ToArray())
-    $flat=@($rows|Select-Object Key,Model,Digest,Phase,Variant,GpuLayers,Threads,Batch,Context,ActualContext,GpuPct,ModelGiB,GpuGiB,BeforeRamGiB,LoadedFreeRamGiB,MinFreeRamGiB,CpuAveragePct,CpuPeakPct,PagesInputPerSecPeak,LoadSec,ScoreSec,GenerationTokSec,PromptTokSec,QualityEvidencePct,QualityCases,RetrievalPassed,RetrievalTotal,Status,Error)
-    if ($flat.Count) {$flat|Export-Csv (Join-Path $script:root 'configurations.csv') -Encoding utf8BOM}
+    $flat=@($rows|Select-Object Key,Model,Digest,Phase,Variant,GpuLayers,Threads,Batch,Context,ActualContext,GpuPct,ModelGiB,GpuGiB,BeforeRamGiB,LoadedFreeRamGiB,MinFreeRamGiB,CpuAveragePct,CpuPeakPct,PagesInputPerSecPeak,LoadSec,ScoreSec,GenerationTokSec,PromptTokSec,QualityEvidencePct,QualityCases,RetrievalPassed,RetrievalTotal,Status,Error,Version,JobHash,JobCount,Thinking)
+    Save-CsvAtomic $flat (Join-Path $script:root 'configurations.csv')
     $sampleRows=@(foreach ($r in $rows) {foreach ($s in $r.Samples) {
-        [pscustomobject][ordered]@{Model=$r.Model;Digest=$r.Digest;Phase=$r.Phase;Variant=$r.Variant;GpuLayers=$r.GpuLayers;Threads=$r.Threads;Batch=$r.Batch;Context=$r.Context;ConfigurationStatus=$r.Status;Id=$s.Id;Kind=$s.Kind;Technology=$s.Technology;Valid=$s.Valid;TargetInput=$s.TargetInput;PromptTokens=$s.PromptTokens;CachedPromptTokens=$s.CachedPromptTokens;RequestedOutput=$s.RequestedOutput;OutputTokens=$s.OutputTokens;PromptTokSec=$s.PromptTokSec;GenerationTokSec=$s.GenerationTokSec;WallSec=$s.WallSec;FirstTextSec=$s.FirstTextSec;MinFreeRamGiB=$s.MinFreeRamGiB;ThinkingRequested=$s.ThinkingRequested;ThinkingObserved=$s.ThinkingObserved;DoneReason=$s.DoneReason;TruncatedOutput=$s.TruncatedOutput;EvidencePct=$s.Quality.EvidencePct;JsonFormatOk=$s.Quality.JsonFormatOk;PowerShellParseErrors=$s.Quality.PowerShellParseErrors;RetrievalExact=$s.RetrievalExact}
+        [pscustomobject][ordered]@{Model=$r.Model;Digest=$r.Digest;Phase=$r.Phase;Variant=$r.Variant;GpuLayers=$r.GpuLayers;Threads=$r.Threads;Batch=$r.Batch;Context=$r.Context;ConfigurationStatus=$r.Status;Id=$s.Id;Kind=$s.Kind;Technology=$s.Technology;Valid=$s.Valid;TargetInput=$s.TargetInput;PromptTokens=$s.PromptTokens;CachedPromptTokens=$s.CachedPromptTokens;RequestedOutput=$s.RequestedOutput;OutputTokens=$s.OutputTokens;PromptTokSec=$s.PromptTokSec;GenerationTokSec=$s.GenerationTokSec;WallSec=$s.WallSec;FirstTextSec=$s.FirstTextSec;MinFreeRamGiB=$s.MinFreeRamGiB;ThinkingRequested=$s.ThinkingRequested;ThinkingObserved=$s.ThinkingObserved;DoneReason=$s.DoneReason;TruncatedOutput=$s.TruncatedOutput;OutputCapReached=($s.DoneReason -eq 'length' -and $s.OutputTokens -ge $s.RequestedOutput);EvidencePct=$s.Quality.EvidencePct;JsonFormatOk=$s.Quality.JsonFormatOk;PowerShellParseErrors=$s.Quality.PowerShellParseErrors;RetrievalExact=$s.RetrievalExact}
     }})
-    if ($sampleRows.Count) {$sampleRows|Export-Csv (Join-Path $script:root 'samples.csv') -Encoding utf8BOM}
+    Save-CsvAtomic $sampleRows (Join-Path $script:root 'samples.csv')
     $qualityRows=@($sampleRows|Where-Object Kind -eq 'Quality')
-    if ($qualityRows.Count) {$qualityRows|Export-Csv (Join-Path $script:root 'quality.csv') -Encoding utf8BOM}
+    Save-CsvAtomic $qualityRows (Join-Path $script:root 'quality.csv')
     $summary=@(foreach ($name in $script:models.Keys) {
         $current=@(Get-CurrentRows $name)
         $best=Get-Best $name
-        # Only the standardized, non-thinking quality phase, not exploratory reasoning.
-        $q=@(foreach ($r in $current|Where-Object {$_.Phase -eq 'Quality'}) {foreach ($s in $r.Samples|Where-Object Kind -eq 'Quality') {$s}})
+        # Quality uses common 8K context where eligible; fallback results are reported separately.
+        $q=@(foreach ($r in $current|Where-Object {$_.Phase -eq 'Quality' -and $_.Status -notin @('RAM_LIMIT','ERROR')}) {foreach ($s in $r.Samples|Where-Object Kind -eq 'Quality') {$s}})
         $qDistinct=@($q|Group-Object Id|ForEach-Object {$_.Group|Select-Object -Last 1})
         $validQ=@($qDistinct|Where-Object {$_.Valid -and !$_.TruncatedOutput})
+        $qualityContext=@($current|Where-Object Phase -eq 'Quality'|Select-Object -ExpandProperty Context -Unique) -join ','
+        $qualityCohort=if ($qualityContext -eq '8192') {'STANDARD_8K'} elseif ($qualityContext) {'FALLBACK_'+$qualityContext} else {'NOT_TESTED'}
         $evidence=if ($qDistinct.Count) { [math]::Round((($validQ|ForEach-Object {$_.Quality.EvidencePct}|Measure-Object -Sum).Sum / $script:cases.Count),2) }
         $note=if ($script:modelNotes.ContainsKey($name)) {$script:modelNotes[$name]} else {'Not prepared in this invocation'}
-        [pscustomobject][ordered]@{Model=$name;Status=$(if ($best) {'ELIGIBLE'} else {$note});MeasuredConfigs=$current.Count;EligibleConfigs=@($current|Where-Object Status -eq 'OK').Count;BestPhase=$best.Phase;Context=$best.Context;GpuLayers=$best.GpuLayers;Threads=$best.Threads;GpuPct=$best.GpuPct;GenTokSec=$best.GenerationTokSec;PromptTokSec=$best.PromptTokSec;MinFreeRamGiB=$best.MinFreeRamGiB;ModelGiB=$best.ModelGiB;QualityCompleted=$qDistinct.Count;QualityValid=$validQ.Count;QualityExpected=$script:cases.Count;EvidenceCoveragePct=$evidence;JsonValid=@($qDistinct|Where-Object {$_.Quality.JsonFormatOk}).Count;Note=$note}
+        [pscustomobject][ordered]@{Model=$name;Status=$(if ($best) {'ELIGIBLE'} else {$note});MeasuredConfigs=$current.Count;EligibleConfigs=@($current|Where-Object Status -eq 'OK').Count;BestPhase=$best.Phase;Context=$best.Context;GpuLayers=$best.GpuLayers;Threads=$best.Threads;GpuPct=$best.GpuPct;GenTokSec=$best.GenerationTokSec;PromptTokSec=$best.PromptTokSec;MinFreeRamGiB=$best.MinFreeRamGiB;ModelGiB=$best.ModelGiB;QualityContext=$qualityContext;QualityCohort=$qualityCohort;QualityCompleted=$qDistinct.Count;QualityValid=$validQ.Count;QualityExpected=$script:cases.Count;EvidenceCoveragePct=$evidence;JsonValid=@($qDistinct|Where-Object {$_.Quality.JsonFormatOk}).Count;Note=$note}
     })
-    $summary|Export-Csv (Join-Path $script:root 'models-summary.csv') -Encoding utf8BOM
+    Save-CsvAtomic $summary (Join-Path $script:root 'models-summary.csv')
     Save-Json $summary (Join-Path $script:root 'models-summary.json')
     $contextRows=@(foreach ($name in $script:models.Keys) {
         $r=@(Get-CurrentRows $name|Where-Object {$_.Phase -in @('Final','Context','ContextPilot') -and $_.Status -eq 'OK' -and $null -ne $_.ScoreSec -and ($_.Phase -eq 'Final' -or ($_.RetrievalTotal -gt 0 -and $_.RetrievalPassed -eq $_.RetrievalTotal))})
@@ -764,19 +803,19 @@ function Save-Reports([switch]$Force) {
             $null=New-Item -ItemType Directory -Path $dir -Force
             $mf=@("FROM $name","PARAMETER num_ctx $($best.Context)","PARAMETER num_gpu $($best.GpuLayers)")
             if ($best.Threads -gt 0) {$mf+="PARAMETER num_thread $($best.Threads)"}
-            $mf|Set-Content -LiteralPath (Join-Path $dir "Modelfile.context-$($best.Context)") -Encoding utf8
+            Save-TextAtomic (($mf -join "`n")+"`n") (Join-Path $dir "Modelfile.context-$($best.Context)")
         }
     })
-    if ($contextRows.Count) {$contextRows|Export-Csv (Join-Path $script:root 'best-per-context.csv') -Encoding utf8BOM}
+    Save-CsvAtomic $contextRows (Join-Path $script:root 'best-per-context.csv')
     $batchRows=@(foreach ($name in $script:models.Keys) {
         $r=@(Get-CurrentRows $name|Where-Object {$_.Phase -eq 'Batch' -and $_.Status -eq 'OK' -and $null -ne $_.ScoreSec}|Sort-Object ScoreSec)
         if ($r.Count) {$r[0]|Select-Object Model,Context,GpuLayers,Threads,Batch,GenerationTokSec,PromptTokSec,MinFreeRamGiB,ScoreSec}
     })
-    if ($batchRows.Count) {$batchRows|Export-Csv (Join-Path $script:root 'best-batch.csv') -Encoding utf8BOM}
+    Save-CsvAtomic $batchRows (Join-Path $script:root 'best-batch.csv')
     $style=@'
 <style>body{font-family:Segoe UI,Arial,sans-serif;margin:2rem;color:#1f2937;background:#f8fafc}h1,h2{color:#17324d}table{border-collapse:collapse;font-size:12px;background:white;margin-bottom:24px}th,td{padding:7px 9px;border:1px solid #d5dce5;text-align:left;vertical-align:top}th{background:#e3eaf3;position:sticky;top:0}section{overflow:auto;max-width:100%}p{max-width:105ch}.note{background:#fff;border-left:4px solid #b7791f;padding:12px}</style>
 '@
-    $html=@('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ollama Overnight Benchmark</title>',$style,'</head><body><h1>Ollama Overnight Benchmark 3.1</h1>',('<p>Updated: '+[Net.WebUtility]::HtmlEncode((Get-Date).ToString('s'))+'</p>'),'<p class="note">Performance is measured independently of coding quality. Evidence coverage is lexical only, not a correctness score; missing cases count as zero. Generated code was never executed. RAM is sampled; GPU percentage is allocation, not utilization. All context input sizes are estimates; actual token counts are in samples.csv. Context retrieval is a narrow sanity check, not proof of full context reasoning.</p>','<h2>Model summary</h2><section>')
+    $html=@('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ollama Overnight Benchmark</title>',$style,("</head><body><h1>Ollama Overnight Benchmark $script:Version</h1>"),('<p>Updated: '+[Net.WebUtility]::HtmlEncode((Get-Date).ToString('s'))+'</p>'),'<p class="note">Performance is measured independently of coding quality. Evidence coverage is lexical only, not a correctness score; missing cases count as zero. Generated code was never executed. RAM is sampled; GPU percentage is allocation, not utilization. All context input sizes are estimates; actual token counts are in samples.csv. Context retrieval is a narrow sanity check, not proof of full context reasoning.</p>','<h2>Model summary</h2><section>')
     $html+=@($summary|ConvertTo-Html -Fragment)
     $html+=@('</section><h2>Best measured configuration by context</h2><section>')
     if ($contextRows.Count) {$html+=@($contextRows|ConvertTo-Html -Fragment)}
@@ -787,7 +826,8 @@ function Save-Reports([switch]$Force) {
     $html+=@('</section><h2>All measured configurations</h2><section>')
     if ($flat.Count) {$html+=@($flat|ConvertTo-Html -Fragment)}
     $html+=@('</section></body></html>')
-    $html -join "`n"|Set-Content -LiteralPath (Join-Path $script:root 'report.html') -Encoding utf8
+    Save-TextAtomic ($html -join "`n") (Join-Path $script:root 'report.html')
+    $script:lastReport=[datetime]::UtcNow
 }
 function Start-Awake {
     try {
@@ -825,33 +865,28 @@ try {
     $envInfo=@(foreach ($n in @('OLLAMA_VULKAN','OLLAMA_IGPU_ENABLE','OLLAMA_CONTEXT_LENGTH','OLLAMA_NUM_PARALLEL','OLLAMA_FLASH_ATTENTION','OLLAMA_KV_CACHE_TYPE','OLLAMA_MAX_LOADED_MODELS','OLLAMA_MODELS','OLLAMA_KEEP_ALIVE')) {
         [pscustomobject]@{Name=$n;Process=[Environment]::GetEnvironmentVariable($n,'Process');User=[Environment]::GetEnvironmentVariable($n,'User');Machine=[Environment]::GetEnvironmentVariable($n,'Machine')}
     })
-    $fingerprint=Get-Hash (([ordered]@{Version=$script:Version;Ollama=$ver.version;CPU=$cpu;GPU=$gpu;RAM=$ram;Env=$envInfo;ModelPath=$ModelsDirectory}|ConvertTo-Json -Depth 12 -Compress))
+    $fingerprint=Get-Hash (([ordered]@{Version=$script:Version;Ollama=$ver.version;CPU=$cpu;GPU=$gpu;RAM=$ram;Env=$envInfo;ModelPath=$ModelsDirectory;PowerShell=$PSVersionTable.PSVersion.ToString();ScriptHash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash;Reserve=$MinFreeRamGiB;Floor=$AbortFreeRamGiB;Budget=$DownloadBudgetGiB;DiskReserve=$ReserveDiskGiB}|ConvertTo-Json -Depth 12 -Compress))
     $pointer=Join-Path $OutputDirectory 'current.json'
-    if (Test-Path $pointer) {
-        $old=Get-Content -LiteralPath $pointer -Raw|ConvertFrom-Json
-        $oldRoot=Join-Path $OutputDirectory $old.RunId
-        $oldState=Join-Path $oldRoot 'state.json'
-        if ((Test-Path $oldState)) {
-            $s=Get-Content -LiteralPath $oldState -Raw|ConvertFrom-Json -AsHashtable
-            if (!$s.Completed -and $s.Fingerprint -eq $fingerprint) {$script:root=$oldRoot;$script:state=$s}
-        }
-    }
+    $resume=Find-ResumeState $fingerprint
+    if ($resume) {$script:root=$resume.Root;$script:state=$resume.State}
     if (!$script:root) {
         $id=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $script:root=Join-Path $OutputDirectory $id
         $null=New-Item -ItemType Directory -Path $script:root -Force
         foreach ($d in @('records','in-progress','models','recommended')) {$null=New-Item -ItemType Directory -Path (Join-Path $script:root $d) -Force}
-        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;ChargedDownloads=@();Created=(Get-Date).ToString('o');LastStatus='STARTED'}
+        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;Created=(Get-Date).ToString('o');LastStatus='STARTED'}
         Save-Json $script:state (Join-Path $script:root 'state.json')
         Save-Json @{RunId=$id} $pointer
         Save-Json ([ordered]@{Version=$script:Version;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();CPU=$cpu;GPU=$gpu;RamBytes=$ram;ModelsDirectory=$ModelsDirectory;Models=$script:models;Threads=$script:threads;RamReserveGiB=$MinFreeRamGiB;HardRamFloorGiB=$AbortFreeRamGiB;DiskReserveGiB=$ReserveDiskGiB;DownloadBudgetGiB=$DownloadBudgetGiB;Environment=$envInfo;Note='Environment observed in client/session and registry, not guaranteed server configuration.'}) (Join-Path $script:root 'environment.json')
         Save-Json $script:cases (Join-Path $script:root 'quality-rubric.json')
     } else {
-        foreach ($f in Get-ChildItem -LiteralPath (Join-Path $script:root 'records') -Filter '*.json' -File) {
-            $r=Get-Content -LiteralPath $f.FullName -Raw|ConvertFrom-Json
-            if (!$script:recordKeys.ContainsKey($r.Key)) {$script:recordKeys[$r.Key]=$r;$script:records.Add($r)}
+        Import-Records
+        Complete-DownloadAccounting
+        if (Test-Path (Join-Path $script:root 'model-notes.json')) {
+            try {$script:modelNotes=Get-Content -LiteralPath (Join-Path $script:root 'model-notes.json') -Raw|ConvertFrom-Json -AsHashtable;if ($null -eq $script:modelNotes) {throw 'Empty model notes.'}}
+            catch {$script:modelNotes=@{};Write-Warning 'Invalid model notes ignored; they will be rebuilt.'}
         }
-        if (Test-Path (Join-Path $script:root 'model-notes.json')) { $script:modelNotes=Get-Content -LiteralPath (Join-Path $script:root 'model-notes.json') -Raw|ConvertFrom-Json -AsHashtable }
+        Save-Json @{RunId=$script:state.RunId} $pointer
         Log "Resuming $($script:state.RunId): $($script:records.Count) completed configuration records." Cyan
     }
     Start-Awake
@@ -878,23 +913,22 @@ try {
         $upper=if ($meta.Blocks -gt 0) {[int][math]::Round($meta.Blocks*0.75)} else {-1}
         $pilotConfigs=@(@{G=-1;T=0},@{G=-1;T=8},@{G=0;T=8},@{G=$mid;T=8},@{G=$upper;T=4})|Where-Object {$_.T -in $script:threads}
         foreach ($c in $pilotConfigs) {if ($meta.MaxContext -ge 8192) {$null=Test-Run 'Pilot' $c.G $c.T 8192 'v1' $pilotJobs}}
-        if (!(Get-Best $name)) {
+        if (!(Get-PilotBest $name)) {
             foreach ($ctx in @(4096,2048)|Where-Object {$_ -le $meta.MaxContext}) {
                 foreach ($g in @(-1,0,$mid)|Select-Object -Unique) {$null=Test-Run 'Fallback' $g 0 $ctx 'v1' $pilotJobs}
-                if (Get-Best $name) {break}
+                if (Get-PilotBest $name) {break}
             }
         }
         Save-Reports
     }
     Log 'PHASE 2 / 8 — MULTI-LANGUAGE CODE REVIEW (14 fixtures per eligible model)' Cyan
-    foreach ($name in $script:models.Keys) {
-        Assert-Time;$script:Model=$name
-        if (!$script:metadata.ContainsKey($name)) {continue}
-        $best=Get-Best $name;if (!$best) {continue}
-        # Keep identical pilot placement for all quality groups, even when resuming after later phases.
-        $qualityBase=@(Get-CurrentRows $name|Where-Object {$_.Phase -in @('Pilot','Fallback') -and $_.Status -eq 'OK' -and $null -ne $_.ScoreSec}|Sort-Object @{Expression={$_.Context};Descending=$true},ScoreSec)|Select-Object -First 1
-        if (!$qualityBase) {continue}
-        for ($i=0;$i -lt $script:cases.Count;$i+=3) {
+    # Round-robin by fixture group: a deadline cannot starve every later model.
+    for ($i=0;$i -lt $script:cases.Count;$i+=3) {
+        foreach ($name in $script:models.Keys) {
+            Assert-Time;$script:Model=$name
+            if (!$script:metadata.ContainsKey($name)) {continue}
+            $qualityBase=Get-PilotBest $name
+            if (!$qualityBase) {continue}
             $jobs=@(foreach ($case in $script:cases[$i..([math]::Min($i+2,$script:cases.Count-1))]) {New-Job $case.Id 'Quality' 0 $case.Output $case})
             $null=Test-Run 'Quality' $qualityBase.GpuLayers $qualityBase.Threads $qualityBase.Context "group-$i" $jobs
         }
@@ -907,7 +941,7 @@ try {
             if (!$script:metadata.ContainsKey($name)) {continue}
             $meta=$script:metadata[$name]
             if ($ctx -gt $meta.MaxContext) {continue}
-            $pilot=@(Get-CurrentRows $name|Where-Object {$_.Phase -in @('Pilot','Fallback') -and $_.Status -eq 'OK' -and $null -ne $_.ScoreSec}|Sort-Object @{Expression={$_.Context};Descending=$true},ScoreSec)|Select-Object -First 1
+            $pilot=Get-PilotBest $name
             if (!$pilot) {continue}
             $target=[int][math]::Floor($ctx*0.65)
             $jobs=@(New-Job 'long-repository-review' 'Performance' $target 96;New-Job 'long-repository-retrieval' 'Retrieval' $target 48)
@@ -919,7 +953,7 @@ try {
     $queue=[System.Collections.Generic.List[object]]::new()
     foreach ($name in $script:models.Keys) {
         if (!$script:metadata.ContainsKey($name)) {continue}
-        $best=Get-Best $name;if (!$best) {continue}
+        $best=Get-PilotBest $name;if (!$best) {continue}
         $meta=$script:metadata[$name]
         $combos=@(foreach ($g in $meta.GpuLayers) {foreach ($t in $script:threads) {[pscustomobject]@{G=$g;T=$t}}})
         # Deterministic shuffle spreads CPU/GPU tests to reduce ordering bias.
@@ -983,15 +1017,15 @@ try {
     $script:state.Completed=$true;$script:state.LastStatus='COMPLETE_WITH_ELIGIBILITY_LIMITS'
     Log 'All scheduled phases finished for eligible models. Review skipped/invalid configurations in the reports.' Green
 } catch {
-    $exitCode=if ($_.Exception.Message -match 'TIME_BUDGET' -or [datetime]::UtcNow -ge $script:Deadline) {0} else {1}
+    $exitCode=if ($_.Exception.Message -match 'TIME_BUDGET') {0} else {1}
     if ($script:state) {$script:state.LastStatus=$_.Exception.Message}
     Log "Stopped: $($_.Exception.Message)" Yellow
     if ($script:root) {Log 'Completed records are preserved. Run the same script to resume an unfinished campaign.' Yellow}
 } finally {
-    if ($script:ownsModel) {try {Clear-Model;$script:ownsModel=$false} catch {Log "Final cleanup failed: $($_.Exception.Message)" Red}}
+    if ($script:ownsModel) {try {Clear-Model;$script:ownsModel=$false} catch {$exitCode=1;Log "Final cleanup failed: $($_.Exception.Message)" Red}}
     Stop-Awake
     if ($script:root -and $script:state) {
-        try {Save-Reports -Force;$script:state.Updated=(Get-Date).ToString('o');Save-Json $script:state (Join-Path $script:root 'state.json')} catch {Write-Warning "Report generation failed: $_";$exitCode=1}
+        try {$script:state.Updated=(Get-Date).ToString('o');Save-Json $script:state (Join-Path $script:root 'state.json');Save-Reports -Force} catch {Write-Warning "Report generation failed: $_";$exitCode=1}
         Write-Host "`nReports: $script:root" -ForegroundColor Green
         Write-Host 'Send the entire run directory as ZIP; in-progress records help diagnose interruptions.' -ForegroundColor White
     }
