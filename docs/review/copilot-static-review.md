@@ -18,3 +18,10 @@ REVIEW TASKS
 6. Suggest concrete prioritized improvements and minimal regression tests. Focus on reliability rather than stylistic changes.
 
 OUTPUT: Markdown report. Start with GO / CONDITIONAL GO / NO-GO for unattended execution. For every finding provide severity (Critical, High, Medium, Low), exact file and line/function, observed behavior, triggering scenario, minimal proposed fix and regression test. Separate confirmed defects supported by code from hypotheses requiring real hardware/API validation. Include coverage gaps and a prioritized pre-run checklist. Do not claim to have run tests; do not rewrite files. If you cannot read a referenced file, disclose it.
+
+FOLLOW-UP REVIEW (V3.3)
+- Read the archived V3.2 report at @docs/review/2026-12-04-v3.2-copilot.md. Verify every prior finding against the current code rather than repeating the old report.
+- The intended methodology is identical quality prompts, deterministic generation settings and 8192-token context where feasible, but independently optimized GPU placement and threads. Smaller-context models must be labeled separate cohorts. Do not require identical GPU placement merely for uniformity unless you can show a concrete reproducible quality bias.
+- Intentional output caps are acceptable for performance measurements if the full requested count was generated. Incomplete or malformed quality responses must not receive quality credit. Distinguish output caps from unexpectedly short length stops.
+- Download accounting measures sampled free-space high-water consumption rather than hard-coded estimates; note the limits of volume-level attribution and independent reserve guard. Look for actual remaining correctness/safety defects.
+- State explicitly which previous findings are resolved, partially resolved, or still open. Prioritize confirmed blockers to the unattended run; list real hardware hypotheses separately. Inspect new regression tests and any newly introduced defects. Preserve the GO/CONDITIONAL GO/NO-GO conclusion.
