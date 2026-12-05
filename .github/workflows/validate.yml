@@ -1,0 +1,52 @@
+name: Validate PowerShell
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Parse every PowerShell script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSVersionTable
+          $files = @(Get-ChildItem -Recurse -File -Filter '*.ps1')
+          if (!$files.Count) { throw 'No PowerShell scripts found' }
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) {
+              $errors | Format-List | Out-String | Write-Host
+              throw "Syntax errors in $($file.FullName)"
+            }
+            Write-Host "Parsed: $($file.Name)"
+          }
+      - name: Verify Windows resource APIs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5
+          if ($os.FreePhysicalMemory -le 0) { throw 'Physical RAM probe failed' }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+      - name: Run deterministic behavioral tests
+        shell: pwsh
+        run: |
+          python --version
+          & pwsh -NoProfile -File tests/Smoke.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Smoke tests failed: $LASTEXITCODE" }
+      - name: Static analysis (errors are blocking)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -RequiredVersion 1.24.0
+          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error)
+          if ($findings.Count) { $findings | Format-Table -AutoSize | Out-String | Write-Host; throw 'PSScriptAnalyzer errors' }
