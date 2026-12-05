@@ -48,6 +48,21 @@ $script:models = [ordered]@{
     'qwen3.5:9b-q4_K_M' = 6.7
     'mimo-v2.6:9b-q4_K_M' = 6.7
 }
+# Expanded catalog is used only for new campaigns, never for V3.4 recovery.
+# Estimates are deliberately conservative GiB admission values, not measured RAM.
+$script:catalog = [ordered]@{}
+foreach ($name in $script:models.Keys) {$script:catalog[$name]=$script:models[$name]}
+$additionalModels=[ordered]@{
+    'qwen2.5-coder:0.5b'=0.4; 'qwen2.5-coder:1.5b'=1.0
+    'qwen2.5-coder:14b'=9.0; 'qwen2.5-coder:32b'=20.0
+    'qwen3:0.6b'=0.6; 'qwen3:1.7b'=1.4; 'qwen3:4b'=2.5; 'qwen3:8b'=5.2
+    'qwen3:14b'=9.3; 'qwen3:30b'=19.0; 'qwen3:32b'=20.0
+    'gemma3:1b'=0.9; 'gemma3:4b'=3.4; 'gemma3:12b'=8.2; 'gemma3:27b'=17.0
+    'deepseek-r1:1.5b'=1.1; 'deepseek-r1:7b'=4.7; 'deepseek-r1:14b'=9.0; 'deepseek-r1:32b'=20.0
+}
+foreach ($name in $additionalModels.Keys) {$script:catalog[$name]=$additionalModels[$name]}
+$script:dedicatedFreeGiB=0.0
+$script:hardware=$null
 $script:metadata = @{}
 $script:modelNotes = @{}
 $script:threads = @(0,2,4,6,8,10,12)
@@ -314,6 +329,72 @@ function Find-ResumeState([string]$Fingerprint) {
         } catch {Write-Warning "Cannot resume $($dir.Name): $($_.Exception.Message). Preserving files and starting a fresh campaign.";return $null}
     }
     return $null
+}
+function Get-NvidiaMemory {
+    # WMI AdapterRAM is not reliable for modern GPUs; only use dedicated
+    # capacity reported by NVIDIA's own tool. Never count shared iGPU RAM twice.
+    $command=Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue|Select-Object -First 1
+    if (!$command) {return}
+    $process=$null
+    try {
+        $info=[Diagnostics.ProcessStartInfo]::new()
+        $info.FileName=$command.Source
+        $info.Arguments='--query-gpu=name,memory.total,memory.free,driver_version --format=csv,noheader,nounits'
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true
+        $info.RedirectStandardError=$true
+        $process=[Diagnostics.Process]::Start($info)
+        $output=$process.StandardOutput.ReadToEndAsync()
+        $errors=$process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(5000)) {$process.Kill();return}
+        if ($process.ExitCode -ne 0) {return}
+        foreach ($line in ($output.GetAwaiter().GetResult() -split '\r?\n')) {
+            $parts=$line -split ',\s*'
+            if ($parts.Count -ne 4) {continue}
+            $total=0.0;$free=0.0
+            if (![double]::TryParse($parts[1],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$total) -or
+                ![double]::TryParse($parts[2],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$free)) {continue}
+            if ($total -le 0 -or $free -lt 0 -or $free -gt $total) {continue}
+            [pscustomobject]@{Name=$parts[0].Trim();DedicatedGiB=[math]::Round($total/1024,3);FreeGiB=[math]::Round($free/1024,3);DriverVersion=$parts[3].Trim();Source='nvidia-smi'}
+        }
+    } catch {Write-Warning 'Optional dedicated NVIDIA memory probe unavailable.'}
+    finally {if ($process) {$process.Dispose()}}
+}
+function Get-CandidatePlan([double]$RamGiB,[double]$DedicatedGiB,$Catalog,$Installed=@()) {
+    # Conservative screening only: loading and inference remain measured.
+    $ramCapacity=[math]::Max(0,$RamGiB-[math]::Max(2,$RamGiB*0.25))
+    $gpuCapacity=[math]::Max(0,$DedicatedGiB-[math]::Max(1,$DedicatedGiB*0.10))
+    $capacity=$ramCapacity+$gpuCapacity
+    foreach ($name in $Catalog.Keys) {
+        $tag=@($Installed|Where-Object name -eq $name)|Select-Object -First 1
+        $size=if ($tag -and $tag.size -gt 0) {[double]$tag.size/1GB} else {[double]$Catalog[$name]}
+        $required=[math]::Round(1.25*$size+1,3)
+        [pscustomobject]@{Model=$name;EstimatedWeightsGiB=[math]::Round($size,3);EstimateSource=$(if ($tag -and $tag.size -gt 0) {'Installed tag bytes'} else {'Catalog'});EstimatedRuntimeGiB=$required;EstimatedCapacityGiB=[math]::Round($capacity,3);Candidate=($required -le $capacity);Reason=$(if ($required -le $capacity) {'POTENTIAL_FIT'} else {'ESTIMATED_MEMORY_LIMIT'})}
+    }
+}
+function Get-RequiredRam([double]$WeightGiB,[int]$Gpu=-1,[int]$Blocks=0) {
+    # Keep the original memory admission rule for a migrated V3.4 protocol.
+    $offload=0.0
+    if ($script:protocolVersion -ne '3.4' -and $Gpu -ne 0 -and $script:dedicatedFreeGiB -gt 1) {
+        $fraction=if ($Gpu -gt 0 -and $Blocks -gt 0) {[math]::Min(1,$Gpu/[double]$Blocks)} else {1.0}
+        $offload=[math]::Min($WeightGiB*$fraction,[math]::Max(0,$script:dedicatedFreeGiB-1))
+    }
+    $MinFreeRamGiB+0.75*[math]::Max(0,$WeightGiB-$offload)
+}
+function Save-PublicResults($Rows,$Summary) {
+    if (!$script:hardware) {return}
+    # Explicit allowlist: never export machine names, local paths, prompts,
+    # raw model responses, error messages, environment variables or serials.
+    $hardware=[ordered]@{
+        CPU=$script:hardware.CPU;GPU=$script:hardware.GPU;RamBytes=$script:hardware.RamBytes;OS=$script:hardware.OS
+        DedicatedGPU=@($script:hardware.DedicatedGPU|Select-Object Name,DedicatedGiB,DriverVersion,Source)
+    }
+    $hardwareId=Get-Hash (ConvertTo-Json -InputObject $hardware -Depth 12 -Compress)
+    $safeRows=@($Rows|Select-Object Model,Digest,Phase,Variant,GpuLayers,Threads,Batch,Context,ActualContext,GpuPct,ModelGiB,GpuGiB,BeforeRamGiB,LoadedFreeRamGiB,MinFreeRamGiB,CpuAveragePct,CpuPeakPct,PagesInputPerSecPeak,LoadSec,ScoreSec,GenerationTokSec,PromptTokSec,QualityEvidencePct,QualityCases,RetrievalPassed,RetrievalTotal,Status,Version,EngineVersion,RequestTimeoutSeconds,JobHash,JobCount,Thinking)
+    $safeSummary=@($Summary|Select-Object Model,MeasuredConfigs,EligibleConfigs,BestPhase,Context,GpuLayers,Threads,GpuPct,GenTokSec,PromptTokSec,MinFreeRamGiB,ModelGiB,QualityContext,QualityCohort,QualityCompleted,QualityValid,QualityExpected,EvidenceCoveragePct,JsonValid)
+    $export=[ordered]@{SchemaVersion=1;HardwareId=$hardwareId;Hardware=$hardware;OllamaVersion=$script:hardware.OllamaVersion;PowerShell=$script:hardware.PowerShell;RuntimeOptions=$script:hardware.RuntimeOptions;BenchmarkVersion=$script:Version;ProtocolVersion=$script:protocolVersion;CampaignStatus=$script:state.LastStatus;QualityMethod='Lexical evidence only; generated code not executed';Models=$safeSummary;Configurations=$safeRows}
+    Save-Json $export (Join-Path $script:root 'public-results.json')
 }
 function Find-LegacyCampaign([string]$Pointer,$Observed) {
     if (!(Test-Path -LiteralPath $Pointer -PathType Leaf)) {return $null}
@@ -895,7 +976,7 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
         if (@(Get-Running).Count) {throw 'CONCURRENT: another model is loaded; close other chats.'}
         $before=Get-FreeRamGiB
         # Weight-based preflight is deliberately conservative on an integrated GPU.
-        if ($before -lt ($MinFreeRamGiB + 0.75*$meta.WeightGiB)) {throw "RAM_PREFLIGHT: $before GiB available; estimated weights $($meta.WeightGiB) GiB."}
+        if ($before -lt (Get-RequiredRam $meta.WeightGiB $Gpu $meta.Blocks)) {throw "RAM_PREFLIGHT: $before GiB available; estimated weights $($meta.WeightGiB) GiB."}
         Measure-Ram -Force -Guard
         $script:state.OwnedModel=$script:Model
         Save-CampaignState
@@ -1047,7 +1128,7 @@ function Prepare-ModelOnce([string]$Name) {
     if (!$tag -or !$tag.digest -or !$tag.size) {throw 'TRANSIENT: missing local model metadata after pull.'}
     $weight=[math]::Round([double]$tag.size/1GB,3)
     $free=Get-FreeRamGiB
-    if ($free -lt ($MinFreeRamGiB+0.75*$weight)) {throw "RAM_PREFLIGHT: $free GiB available for $weight GiB weights."}
+    if ($free -lt (Get-RequiredRam $weight)) {throw "RAM_PREFLIGHT: $free GiB available for $weight GiB weights."}
     $show=Invoke-Api '/api/show' @{model=$Name}
     $arch=$show.model_info.'general.architecture'
     $blocks=if ($arch) {$show.model_info."$arch.block_count"}
@@ -1164,6 +1245,7 @@ function Save-Reports([switch]$Force) {
     })
     Save-CsvAtomic $summary (Join-Path $script:root 'models-summary.csv')
     Save-Json $summary (Join-Path $script:root 'models-summary.json')
+    Save-PublicResults $flat $summary
     $contextRows=@(foreach ($name in $script:models.Keys) {
         $r=@(Get-CurrentRows $name|Where-Object {$_.Phase -in @('Final','Context','ContextPilot') -and $_.Status -eq 'OK' -and $null -ne $_.ScoreSec -and ($_.Phase -eq 'Final' -or ($_.RetrievalTotal -gt 0 -and $_.RetrievalPassed -eq $_.RetrievalTotal))})
         foreach ($group in $r|Group-Object Context) {
@@ -1236,6 +1318,11 @@ try {
         [pscustomobject]@{Name=$n;Process=[Environment]::GetEnvironmentVariable($n,'Process');User=[Environment]::GetEnvironmentVariable($n,'User');Machine=[Environment]::GetEnvironmentVariable($n,'Machine')}
     })
     $fingerprint=Get-Hash (([ordered]@{Version=$script:Version;Ollama=$ver.version;CPU=$cpu;GPU=$gpu;RAM=$ram;Env=$envInfo;ModelPath=$ModelsDirectory;PowerShell=$PSVersionTable.PSVersion.ToString();ScriptHash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash;Reserve=$MinFreeRamGiB;Floor=$AbortFreeRamGiB;Budget=$DownloadBudgetGiB;DiskReserve=$ReserveDiskGiB}|ConvertTo-Json -Depth 12 -Compress))
+    $dedicated=@(Get-NvidiaMemory)
+    $maxDedicated=if ($dedicated.Count) {[double]($dedicated|Measure-Object DedicatedGiB -Maximum).Maximum} else {0.0}
+    $script:dedicatedFreeGiB=if ($dedicated.Count) {[double]($dedicated|Measure-Object FreeGiB -Maximum).Maximum} else {0.0}
+    $osDetails=Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5|Select-Object Caption,Version,BuildNumber,OSArchitecture
+    $script:hardware=[ordered]@{CPU=$cpu;GPU=$gpu;RamBytes=$ram;OS=$osDetails;DedicatedGPU=$dedicated;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();RuntimeOptions=@($envInfo|Where-Object Name -ne 'OLLAMA_MODELS')}
     $pointer=Join-Path $OutputDirectory 'current.json'
     $observed=[ordered]@{Version=$script:Version;ProtocolVersion=$script:protocolVersion;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();CPU=$cpu;GPU=$gpu;RamBytes=$ram;ModelsDirectory=$ModelsDirectory;Models=$script:models;Threads=$script:threads;RamReserveGiB=$MinFreeRamGiB;HardRamFloorGiB=$AbortFreeRamGiB;DiskReserveGiB=$ReserveDiskGiB;DownloadBudgetGiB=$DownloadBudgetGiB;Environment=$envInfo;Note='Environment observed in client/session and registry, not guaranteed server configuration.'}
     $resume=Find-ResumeState $fingerprint
@@ -1246,16 +1333,24 @@ try {
     if ($resume) {
         $script:root=$resume.Root;$script:state=$resume.State
         if ($script:state.ProtocolVersion -eq '3.4') {$script:protocolVersion='3.4'}
+        elseif ($script:state.SelectedModels) {$script:models=$script:state.SelectedModels}
     }
     if (!$script:root) {
+        $tags=Invoke-Api '/api/tags'
+        if ($tags.models -isnot [array]) {throw 'TRANSIENT: invalid model catalog response.'}
+        $plan=@(Get-CandidatePlan ($ram/1GB) $maxDedicated $script:catalog $tags.models)
+        $script:models=[ordered]@{}
+        foreach ($candidate in $plan|Where-Object Candidate) {$script:models[$candidate.Model]=$candidate.EstimatedWeightsGiB}
+        $observed.Models=$script:models
         $id=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $script:root=Join-Path $OutputDirectory $id
         $null=New-Item -ItemType Directory -Path $script:root -Force
         foreach ($d in @('records','in-progress','models','recommended')) {$null=New-Item -ItemType Directory -Path (Join-Path $script:root $d) -Force}
-        $script:state=[ordered]@{RunId=$id;Version=$script:Version;ProtocolVersion=$script:protocolVersion;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();MissingModels=@{};Created=(Get-Date).ToString('o');LastStatus='STARTED'}
+        $script:state=[ordered]@{RunId=$id;Version=$script:Version;ProtocolVersion=$script:protocolVersion;SelectedModels=$script:models;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();MissingModels=@{};Created=(Get-Date).ToString('o');LastStatus='STARTED'}
         Save-Json $script:state (Join-Path $script:root 'state.json')
         Save-Json @{RunId=$id} $pointer
         Save-Json $observed (Join-Path $script:root 'environment.json')
+        Save-Json $plan (Join-Path $script:root 'candidate-plan.json')
         Save-Json $script:cases (Join-Path $script:root 'quality-rubric.json')
     } else {
         Import-Records
@@ -1267,8 +1362,10 @@ try {
         Save-Json @{RunId=$script:state.RunId} $pointer
         Log "Resuming $($script:state.RunId): $($script:records.Count) completed configuration records." Cyan
     }
+    Save-Json $script:hardware (Join-Path $script:root 'hardware.json')
     Start-CampaignSession
     Start-Awake
+    if ($script:state.LegacySourceRunId) {Log "Migrated $($script:state.ImportedRecords) checkpoints from V3.4 campaign $($script:state.LegacySourceRunId); legacy 11-model protocol retained." Cyan}
     Log "Session $($script:session.Number) | $($script:recordKeys.Count) terminal configuration records already saved" Cyan
     Log "Ollama $($ver.version) | $($script:models.Count) models | 12-hour invocation budget | deadline local $($script:Deadline.ToLocalTime())" Cyan
     Log "Model disk free: $(Get-DiskFreeGiB $ModelsDirectory) GiB | available RAM: $(Get-FreeRamGiB) GiB | reserve $MinFreeRamGiB GiB RAM / $ReserveDiskGiB GiB disk" Cyan
