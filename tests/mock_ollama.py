@@ -64,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(3)
                 try:
                     self.send_json({"status": "success"})
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
                     pass
                 return
             if data.get("model") in ("silent-pull:3b", "heartbeat-pull:3b", "progress-pull:3b"):
@@ -83,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
                             time.sleep(0.35)
                         self.wfile.write(b'{"status":"success"}\n')
                         self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
                     pass
                 return
             if data.get("model") == "missing:3b":
@@ -128,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(3)
             try:
                 self.send_json({"done": True})
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 pass
             return
         if prompt == "silent-stream":
