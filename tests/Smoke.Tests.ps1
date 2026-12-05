@@ -61,6 +61,29 @@ try {
     Save-Reports -Force
     Assert-That (Test-Path (Join-Path $script:root 'report.html')) 'HTML generated'
     Assert-That ((Import-Csv (Join-Path $script:root 'samples.csv')).Count -eq 1) 'CSV sample exported'
+    $case=$script:cases | Where-Object Id -eq 'powershell'
+    $qualityJobs=@(New-Job $case.Id 'Quality' 0 256 $case)
+    $qualityRow=Test-Run 'Quality' -1 8 8192 'quality-smoke' $qualityJobs
+    Assert-That ($qualityRow.Status -eq 'OK' -and $qualityRow.Samples[0].Quality.JsonFormatOk) 'JSON quality response parsed'
+    Assert-That ($qualityRow.Samples[0].Quality.PowerShellParseErrors -eq 0) 'Generated PowerShell syntax parsed, never executed'
+    $contextJobs=@(New-Job 'retrieval' 'Retrieval' 1000 48)
+    $contextRow=Test-Run 'Context' -1 8 8192 'retrieval-smoke' $contextJobs
+    Assert-That ($contextRow.Status -eq 'OK' -and $contextRow.RetrievalPassed -eq 1) 'Repository retrieval sentinel'
+    $badCase=[pscustomobject]@{Id='failure';Technology='Test';Prompt='FAIL_CONFIGURATION';Checks=@('never');Output=64}
+    $badRow=Test-Run 'Quality' -1 8 8192 'failure-smoke' @(New-Job 'failure' 'Quality' 0 64 $badCase)
+    Assert-That ($badRow.Status -eq 'ERROR' -and $badRow.Error -match 'HTTP 500') 'Failed configuration captured without stopping campaign'
+    Assert-That (@(Get-Running).Count -eq 0) 'Model unloaded after failed configuration'
+    $next=Test-Run 'Screen' 0 4 8192 'after-failure' $jobs
+    Assert-That ($next.Status -eq 'OK' -and $next.GpuPct -eq 0) 'Next configuration succeeds after failure'
+    Save-Reports -Force
+    Assert-That (Test-Path (Join-Path $script:root 'quality.csv')) 'Quality report generated'
+    $script:models['download:3b']=1.0
+    $script:models['missing:3b']=1.0
+    Assert-That (Prepare-Model 'download:3b') 'Download and local metadata verification'
+    Assert-That ($script:state.DownloadBudgetUsed -eq 1.0) 'Download budget charged'
+    Assert-That (!(Prepare-Model 'missing:3b')) 'Missing model skipped without aborting campaign'
+    Assert-That ($script:modelNotes['missing:3b'] -match '404|Not Found') 'Failed pull recorded'
+    $script:Model='mock:3b'
     $opts=Get-Options -1 8 8192 64
     Assert-Fails { Invoke-Stream 'http-error' $opts 'HTTP failure' } 'HTTP 500'
     Assert-Fails { Invoke-Stream 'stream-error' $opts 'Stream failure' } 'simulated stream error'
