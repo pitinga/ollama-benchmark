@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0, "delay_inference": 0, "bad_ps": False}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -33,6 +33,9 @@ class Handler(BaseHTTPRequestHandler):
                 tags.append({"name": "download:3b", "digest": "download-digest", "size": 1024**3, "details": {"parameter_size": "3B"}})
             self.send_json({"models": tags})
         elif self.path == "/api/ps":
+            if state["bad_ps"]:
+                self.send_json({"unexpected": []})
+                return
             if state["ps_failures"] > 0:
                 state["ps_failures"] -= 1
                 self.send_json({"error": "temporary outage"}, 503)
@@ -115,6 +118,8 @@ class Handler(BaseHTTPRequestHandler):
         if prompt == "http-error":
             self.send_json({"error": "simulated failure"}, 500)
             return
+        if state["delay_inference"] > 0:
+            time.sleep(state["delay_inference"])
         if state["external_on_inference"]:
             state["external"] = True
             state["external_on_inference"] = False
