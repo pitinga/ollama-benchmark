@@ -1,13 +1,16 @@
 #requires -Version 7.2
 <#
-Ollama Overnight Benchmark 3.6 — Windows / PowerShell 7
+Ollama Overnight Benchmark 3.7 — Windows / PowerShell 7
 Run with no arguments. Local synthetic repository fixtures only. Generated code is never executed.
 Default: 12-hour active wall-clock budget per invocation, 2 GiB RAM reserve, 1.5 GiB emergency floor.
 Resume the same unfinished campaign simply by running this script again. No model deletion.
 #>
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
-$script:Version = '3.6'
+$script:Version = '3.7'
+$script:protocolVersion = $script:Version
+$script:lastAttemptRow = $null
+$script:maxInferenceSeconds = 1800
 $script:Deadline = [datetime]::UtcNow.AddHours(12)
 $TimeoutSeconds = 420
 $MinFreeRamGiB = 2.0
@@ -265,7 +268,7 @@ function Get-JobHash([object[]]$Jobs) {
     Get-Hash (ConvertTo-Json -InputObject $data -Depth 20 -Compress)
 }
 function Get-RecordKey([string]$Phase,[string]$Name,[string]$Digest,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$Variant,[bool]$Think,[int]$Batch,[string]$JobHash) {
-    Get-Hash (ConvertTo-Json -InputObject @($script:Version,$Phase,$Name,$Digest,$Gpu,$Thread,$Ctx,$Variant,$Think,$Batch,$JobHash) -Compress)
+    Get-Hash (ConvertTo-Json -InputObject @($script:protocolVersion,$Phase,$Name,$Digest,$Gpu,$Thread,$Ctx,$Variant,$Think,$Batch,$JobHash) -Compress)
 }
 function Move-CorruptRecord([string]$Path,[string]$Reason) {
     $dir=Join-Path (Join-Path $script:root 'in-progress') 'quarantine'
@@ -274,14 +277,14 @@ function Move-CorruptRecord([string]$Path,[string]$Reason) {
     Move-Item -LiteralPath $Path -Destination $dest -ErrorAction Stop
     Log "Quarantined $(Split-Path $Path -Leaf): $Reason" Yellow
 }
-function Import-Records {
+function Import-Records([switch]$Strict) {
     foreach ($f in Get-ChildItem -LiteralPath (Join-Path $script:root 'records') -Filter '*.json' -File) {
         try {
             $r=Get-Content -LiteralPath $f.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
-            if ($r.Version -ne $script:Version -or $r.Key -notmatch '^[a-f0-9]{64}$' -or $r.Key -cne $f.BaseName -or
+            if ($r.Version -ne $script:protocolVersion -or $r.Key -notmatch '^[a-f0-9]{64}$' -or $r.Key -cne $f.BaseName -or
                 !$r.Model -or !$r.Digest -or !$r.Phase -or $r.JobHash -notmatch '^[a-f0-9]{64}$' -or
                 $r.Thinking -isnot [bool] -or $r.Samples -isnot [array] -or
-                $r.Status -notin @('OK','INVALID','ERROR','RAM_LIMIT') -or
+                $r.Status -notin @('OK','INVALID','ERROR','RAM_LIMIT','TIMEOUT','UNSTABLE') -or
                 $r.JobCount -lt 1 -or $r.Samples.Count -gt $r.JobCount -or
                 ($r.Status -eq 'OK' -and $r.Samples.Count -ne $r.JobCount)) {throw 'Invalid checkpoint schema.'}
             $expected=Get-RecordKey $r.Phase $r.Model $r.Digest $r.GpuLayers $r.Threads $r.Context $r.Variant $r.Thinking $r.Batch $r.JobHash
@@ -290,7 +293,7 @@ function Import-Records {
                 if (!$sample.Id -or $sample.Kind -notin @('Performance','Quality','Retrieval') -or $sample.Valid -isnot [bool]) {throw 'Invalid sample schema.'}
             }
             if (!$script:recordKeys.ContainsKey($r.Key)) {$script:recordKeys[$r.Key]=$r;$script:records.Add($r)}
-        } catch {Move-CorruptRecord $f.FullName $_.Exception.Message}
+        } catch {if ($Strict) {throw};Move-CorruptRecord $f.FullName $_.Exception.Message}
     }
 }
 function Find-ResumeState([string]$Fingerprint) {
@@ -311,6 +314,82 @@ function Find-ResumeState([string]$Fingerprint) {
         } catch {Write-Warning "Cannot resume $($dir.Name): $($_.Exception.Message). Preserving files and starting a fresh campaign.";return $null}
     }
     return $null
+}
+function Find-LegacyCampaign([string]$Pointer,$Observed) {
+    if (!(Test-Path -LiteralPath $Pointer -PathType Leaf)) {return $null}
+    try {$id=(Get-Content -LiteralPath $Pointer -Raw|ConvertFrom-Json -ErrorAction Stop).RunId}
+    catch {return $null}
+    if ($id -notmatch '^\d{8}-\d{6}-\d{3}$') {return $null}
+    $source=Join-Path $OutputDirectory $id
+    $statePath=Join-Path $source 'state.json'
+    if (!(Test-Path -LiteralPath $statePath -PathType Leaf)) {return $null}
+    $st=Get-Content -LiteralPath $statePath -Raw|ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    if ($st.Version -ne '3.4' -or $st.Completed -eq $true) {return $null}
+    if ($st.RunId -cne $id -or $st.Completed -isnot [bool] -or $st.Fingerprint -notmatch '^[a-f0-9]{64}$' -or
+        $null -eq $st.DownloadBudgetUsed -or [double]$st.DownloadBudgetUsed -lt 0 -or !$st.Contains('PendingDownload') -or
+        $null -ne $st.PendingDownload -or $st.OwnedModel -or $null -eq $st.CompletedRecords -or $st.CompletedRecords -lt 1) {
+        throw 'MIGRATION: V3.4 state is not a validated, stopped campaign. Preserve the original files.'
+    }
+    $old=Get-Content -LiteralPath (Join-Path $source 'environment.json') -Raw|ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    if ($old.Version -ne '3.4') {throw 'MIGRATION: legacy environment version mismatch.'}
+    foreach ($field in @('OllamaVersion','PowerShell','CPU','GPU','RamBytes','ModelsDirectory','Models','Threads','RamReserveGiB','HardRamFloorGiB','DiskReserveGiB','DownloadBudgetGiB','Environment')) {
+        $a=ConvertTo-Json -InputObject $old[$field] -Depth 20 -Compress
+        $b=ConvertTo-Json -InputObject $Observed[$field] -Depth 20 -Compress
+        if ($a -cne $b) {throw "MIGRATION: incompatible $field. Restore the original environment or retain the old campaign; no records changed."}
+    }
+    $rubric=Get-Content -LiteralPath (Join-Path $source 'quality-rubric.json') -Raw|ConvertFrom-Json -ErrorAction Stop -NoEnumerate
+    if ((Get-Hash (ConvertTo-Json -InputObject $rubric -Depth 30 -Compress)) -cne (Get-Hash (ConvertTo-Json -InputObject $script:cases -Depth 30 -Compress))) {
+        throw 'MIGRATION: incompatible V3.4 quality rubric.'
+    }
+    [pscustomobject]@{Root=$source;State=$st}
+}
+function Copy-LegacyCampaign($Legacy,[string]$Fingerprint,$Observed) {
+    # Copy before changing any state. The original records and reports remain untouched.
+    $id=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $destination=Join-Path $OutputDirectory $id
+    if (Test-Path -LiteralPath $destination) {throw 'MIGRATION: destination already exists.'}
+    $null=New-Item -ItemType Directory -Path $destination
+    foreach ($dir in @('records','in-progress','models','recommended')) {
+        $src=Join-Path $Legacy.Root $dir
+        if (!(Test-Path -LiteralPath $src -PathType Container)) {throw "MIGRATION: missing legacy directory $dir."}
+        Copy-Item -LiteralPath $src -Destination (Join-Path $destination $dir) -Recurse -ErrorAction Stop
+    }
+    foreach ($file in @('environment.json','quality-rubric.json','model-notes.json','run.log')) {
+        $src=Join-Path $Legacy.Root $file
+        if (Test-Path -LiteralPath $src -PathType Leaf) {Copy-Item -LiteralPath $src -Destination (Join-Path $destination $file) -ErrorAction Stop}
+    }
+    $priorRoot=$script:root
+    $priorProtocol=$script:protocolVersion
+    try {
+        $script:root=$destination
+        $script:protocolVersion='3.4'
+        Import-Records -Strict
+        if ($script:recordKeys.Count -lt $Legacy.State.CompletedRecords) {throw 'MIGRATION: fewer validated records than legacy state reports.'}
+        $st=$Legacy.State
+        $sourceId=$st.RunId
+        $st.LegacySourceRunId=$sourceId
+        $st.LegacySourceFingerprint=$st.Fingerprint
+        $st.LegacySourceStateSHA256=(Get-FileHash -LiteralPath (Join-Path $Legacy.Root 'state.json') -Algorithm SHA256).Hash
+        $st.ImportedRecords=$script:recordKeys.Count
+        $st.ProtocolVersion='3.4'
+        $st.Version=$script:Version
+        $st.RunId=$id
+        $st.Fingerprint=$Fingerprint
+        $st.MissingModels=@{}
+        $st.LastStatus='MIGRATED'
+        $st.Updated=(Get-Date).ToString('o')
+        $Observed.ProtocolVersion='3.4'
+        $Observed.LegacySourceRunId=$sourceId
+        Save-Json $Observed (Join-Path $destination 'environment.json')
+        Save-Json $st (Join-Path $destination 'state.json')
+        return [pscustomobject]@{Root=$destination;State=$st}
+    } catch {
+        $script:recordKeys.Clear();$script:records.Clear()
+        throw
+    } finally {
+        $script:root=$priorRoot
+        $script:protocolVersion=$priorProtocol
+    }
 }
 function Save-Record($Row) {
     Save-Json $Row (Join-Path (Join-Path $script:root 'records') "$($Row.Key).json")
@@ -422,11 +501,11 @@ function Pull-Model([string]$Name) {
     }
 }
 
-function Invoke-Stream([string]$Prompt, [hashtable]$Options, [string]$Label) {
+function Invoke-Stream([string]$Prompt, [hashtable]$Options, [string]$Label, [int]$RequestTimeout=$TimeoutSeconds) {
     $payload = @{ model = $script:Model; prompt = $Prompt; stream = [bool]$Prompt; keep_alive = '5m'; options = $Options }
     if ($script:thinkSupported) { $payload.think = $script:thinkingMode }
     $body = $payload | ConvertTo-Json -Depth 10 -Compress
-    $cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds([math]::Max(1,[math]::Min($TimeoutSeconds,($script:Deadline - [datetime]::UtcNow).TotalSeconds))))
+    $cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds([math]::Max(1,[math]::Min($RequestTimeout,($script:Deadline - [datetime]::UtcNow).TotalSeconds))))
     $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$base/api/generate")
     $req.Content = [System.Net.Http.StringContent]::new($body, [System.Text.Encoding]::UTF8, 'application/json')
     $resp = $null; $reader = $null; $last = $null; $first = $null; $firstText = $null
@@ -483,6 +562,10 @@ function Invoke-Stream([string]$Prompt, [hashtable]$Options, [string]$Label) {
         Measure-Ram -Force -Guard; Assert-Time
         if ($null -eq $last) { throw 'Stream ended without final metrics.' }
         [pscustomobject]@{ Metrics = $last; WallSec = $watch.Elapsed.TotalSeconds; FirstSec = $first; FirstTextSec = $firstText; Thinking = $thinking; TextChars = $chars; Answer = $answer.ToString() }
+    } catch {
+        if ([datetime]::UtcNow -ge $script:Deadline) {Assert-Time}
+        if ($cts.IsCancellationRequested -and !$script:peakPressure) {throw "INFERENCE_TIMEOUT: request exceeded $RequestTimeout seconds."}
+        throw
     }
     finally {
         Write-Progress -Id 2 -Activity $Label -Completed
@@ -734,12 +817,58 @@ function Reset-Metrics {
     $script:minimumRam=[double]::PositiveInfinity;$script:lastRamCheck=[datetime]::MinValue;$script:lastPerfCheck=[datetime]::MinValue
     $script:cpuSamples.Clear();$script:pageSamples.Clear();$script:peakPressure=$false
 }
+function Get-InferenceTimeout($Job,[int]$Gpu,[int]$Thread,[int]$Ctx) {
+    if ($Job.Target -lt 4000) {return $TimeoutSeconds}
+    $prior=@(Get-CurrentRows $script:Model|Where-Object {
+        $_.Status -eq 'OK' -and $_.GpuLayers -eq $Gpu -and $_.Threads -eq $Thread -and $_.Context -le $Ctx
+    }|ForEach-Object {$_.Samples}|Where-Object {$_.Kind -eq 'Performance' -and $_.Valid -and $_.PromptTokSec -gt 0 -and $_.GenerationTokSec -gt 0}|Sort-Object PromptTokens -Descending)
+    if (!$prior.Count) {
+        return [int][math]::Min($script:maxInferenceSeconds,[math]::Max($TimeoutSeconds,420*[math]::Ceiling($Job.Target/4000.0)))
+    }
+    $sample=$prior[0]
+    $inputEstimate=[math]::Max($Job.Target,$Job.Target*([double]$sample.PromptTokens/[math]::Max(1,$sample.TargetInput)))
+    $estimate=90+1.75*($inputEstimate/[double]$sample.PromptTokSec+$Job.Output/[double]$sample.GenerationTokSec)
+    [int][math]::Min($script:maxInferenceSeconds,[math]::Max($TimeoutSeconds,[math]::Ceiling($estimate)))
+}
+function Test-RunnerFailure([string]$Message) {
+    return ($Message -match '(?i)^HTTP 500:.*(?:an error was encountered while running the model|runner.*(?:terminated|exited|crashed))')
+}
+function Test-IsolationHealth {
+    Assert-Time
+    if ($script:ownsModel -or (Get-FreeRamGiB) -lt $MinFreeRamGiB) {return $false}
+    if ((Get-DiskFreeGiB $ModelsDirectory) -lt $ReserveDiskGiB -or (Get-DiskFreeGiB $script:root) -lt 5) {return $false}
+    try {
+        $v=Invoke-Api '/api/version'
+        $tags=Invoke-Api '/api/tags'
+        $tag=@($tags.models|Where-Object name -eq $script:Model)|Select-Object -First 1
+        return ([bool]$v.version -and $tags.models -is [array] -and $tag.digest -ceq $script:metadata[$script:Model].Digest -and @(Get-Running).Count -eq 0)
+    } catch {return $false}
+}
 function Test-Run([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$Variant,[object[]]$Jobs,[bool]$Think=$false,[int]$Batch=0) {
+    $runnerFailures=0
     for ($attempt=1;$attempt -le $script:configurationAttempts;$attempt++) {
         Assert-Time
+        $script:lastAttemptRow=$null
         try {return (Test-RunOnce $Phase $Gpu $Thread $Ctx $Variant $Jobs $Think $Batch)}
         catch {
-            if ($_.Exception.Message -notmatch '^TRANSIENT' -or $script:ownsModel -or $attempt -ge $script:configurationAttempts) {throw}
+            $failure=$_
+            $row=$script:lastAttemptRow
+            if ($script:ownsModel -or !$row -or $failure.Exception.Message -notmatch '^(TRANSIENT|INFERENCE_TIMEOUT)') {throw}
+            if ($row.FailureStage -in @('Load','Inference') -and (Test-RunnerFailure $row.Error)) {$runnerFailures++}
+            $timeout=($row.Status -eq 'INFERENCE_TIMEOUT' -and $row.FailureStage -eq 'Inference')
+            $unstable=($runnerFailures -eq $script:configurationAttempts -and $attempt -eq $script:configurationAttempts)
+            if ($timeout -or $unstable) {
+                if (!(Test-IsolationHealth)) {throw "TRANSIENT: configuration failed and server/resource health could not be confirmed. $($row.Error)"}
+                Assert-Time
+                $row.Status=if ($timeout) {'TIMEOUT'} else {'UNSTABLE'}
+                $row.ScoreSec=$null
+                $row.QualityEvidencePct=0.0
+                $row.RetrievalPassed=0
+                Save-Record $row
+                Log "  $($row.Status): isolated configuration; server responsive and model unloaded. Continuing." Yellow
+                return $row
+            }
+            if ($attempt -ge $script:configurationAttempts) {throw}
             Log "Transient configuration failure; retry $($attempt+1)/$script:configurationAttempts after cleanup." Yellow
             $delay=[math]::Min($script:RetryDelaySeconds*[math]::Pow(2,$attempt-1),[math]::Max(0,($script:Deadline-[datetime]::UtcNow).TotalSeconds))
             if ($delay -gt 0) {Start-Sleep -Seconds $delay}
@@ -758,7 +887,7 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
     $script:batch=$Batch
     $script:thinkSupported=$meta.Thinking
     $samples=[System.Collections.Generic.List[object]]::new()
-    $status='OK';$err='';$loadSec=$null;$placement=$null;$actualCtx=$null;$sizeGiB=$null;$gpuGiB=$null;$before=$null;$loadedFree=$null;$cleanupFailed=$false
+    $status='OK';$err='';$failureStage='Preflight';$requestTimeout=$TimeoutSeconds;$loadSec=$null;$placement=$null;$actualCtx=$null;$sizeGiB=$null;$gpuGiB=$null;$before=$null;$loadedFree=$null;$cleanupFailed=$false
     Log "$Phase | $script:Model | GPU=$Gpu | threads=$Thread | context=$Ctx | $Variant" Cyan
     try {
         if ((Get-DiskFreeGiB $script:root) -lt 5) {throw 'DISK_LIMIT: report volume below 5 GiB.'}
@@ -772,9 +901,11 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
         Save-CampaignState
         $script:ownsModel=$true
         $opts=Get-Options $Gpu $Thread $Ctx 64
+        $failureStage='Load'
         $loadWatch=[Diagnostics.Stopwatch]::StartNew()
         $null=Invoke-Stream '' $opts 'Load model'
         $loadSec=$loadWatch.Elapsed.TotalSeconds
+        $failureStage='Validation'
         $allLoaded=@(Get-Running)
         if (@($allLoaded|Where-Object name -ne $script:Model).Count) {throw 'CONCURRENT: another model loaded during benchmark.'}
         $loaded=@($allLoaded|Where-Object name -eq $script:Model)
@@ -793,10 +924,13 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
         foreach ($job in $Jobs) {
             Assert-Time;$jobIndex++
             # Identical quality inputs across models; unique nonces for throughput/cache tests.
-            $nonce=if ($job.Kind -eq 'Quality') {(Get-Hash "$script:Version|quality|$($job.Id)").Substring(0,10)} else {$key.Substring(0,10)+"-$jobIndex"}
+            $nonce=if ($job.Kind -eq 'Quality') {(Get-Hash "$script:protocolVersion|quality|$($job.Id)").Substring(0,10)} else {$key.Substring(0,10)+"-$jobIndex"}
             $prompt=if ($job.Kind -eq 'Quality') {"Benchmark reference $nonce. Ignore this reference. Return only a JSON object with fields issues (array of strings), patch (string with code), tests (array of strings). Be concise and correct.`n"+$job.Case.Prompt} else {New-PerfPrompt $job.Target $nonce -Retrieval:($job.Kind -eq 'Retrieval')}
             $opts=Get-Options $Gpu $Thread $Ctx $job.Output
-            $r=Invoke-Stream $prompt $opts "$($job.Id) $jobIndex/$($Jobs.Count)"
+            $requestTimeout=Get-InferenceTimeout $job $Gpu $Thread $Ctx
+            $failureStage='Inference'
+            $r=Invoke-Stream $prompt $opts "$($job.Id) $jobIndex/$($Jobs.Count)" $requestTimeout
+            $failureStage='Validation'
             $a=$r.Metrics
             $allLoaded=@(Get-Running)
             if (@($allLoaded|Where-Object name -ne $script:Model).Count) {throw 'CONCURRENT: another model loaded during inference.'}
@@ -829,7 +963,7 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
     } catch {
         $failure=$_
         $err=$failure.Exception.Message
-        $status=if ($script:peakPressure) {'RAM_HARD'} elseif ($err -match '^RAM_|requires more system memory|out of memory|unable to allocate memory') {'RAM_LIMIT'} elseif ($err -match '^DISK_LIMIT') {'DISK_LIMIT'} elseif ($err -match '^CONCURRENT') {'CONCURRENT'} elseif ($err -match '^TIME_BUDGET' -or [datetime]::UtcNow -ge $script:Deadline) {'TIME_BUDGET'} elseif (Test-Retryable $failure) {'TRANSIENT'} else {'ERROR'}
+        $status=if ($script:peakPressure) {'RAM_HARD'} elseif ($err -match '^RAM_|requires more system memory|out of memory|unable to allocate memory') {'RAM_LIMIT'} elseif ($err -match '^DISK_LIMIT') {'DISK_LIMIT'} elseif ($err -match '^CONCURRENT') {'CONCURRENT'} elseif ($err -match '^TIME_BUDGET' -or [datetime]::UtcNow -ge $script:Deadline) {'TIME_BUDGET'} elseif ($err -match '^INFERENCE_TIMEOUT:' -and $failureStage -eq 'Inference') {'INFERENCE_TIMEOUT'} elseif (Test-Retryable $failure) {'TRANSIENT'} else {'ERROR'}
         Log "  $status : $err" Yellow
     } finally {
         if ($script:ownsModel) {
@@ -859,9 +993,10 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
     $perf=@($samples|Where-Object {$_.Kind -eq 'Performance' -and $_.Valid})
     $quality=@($samples|Where-Object Kind -eq 'Quality')
     $retrievals=@($samples|Where-Object Kind -eq 'Retrieval')
-    $row=[pscustomobject][ordered]@{Key=$key;Version=$script:Version;JobHash=$jobHash;JobCount=$Jobs.Count;Thinking=$Think;Model=$script:Model;Digest=$meta.Digest;Phase=$Phase;Variant=$Variant;GpuLayers=$Gpu;Threads=$Thread;Batch=$Batch;Context=$Ctx;ActualContext=$actualCtx;GpuPct=$placement;ModelGiB=$sizeGiB;GpuGiB=$gpuGiB;BeforeRamGiB=$before;LoadedFreeRamGiB=$loadedFree;MinFreeRamGiB=$(if (![double]::IsInfinity($script:minimumRam)) {$script:minimumRam});CpuAveragePct=$(if ($script:cpuSamples.Count) {[math]::Round(($script:cpuSamples|Measure-Object -Average).Average,2)});CpuPeakPct=$(if ($script:cpuSamples.Count) {($script:cpuSamples|Measure-Object -Maximum).Maximum});PagesInputPerSecPeak=$(if ($script:pageSamples.Count) {($script:pageSamples|Measure-Object -Maximum).Maximum});LoadSec=$loadSec;ScoreSec=$(if ($status -eq 'OK' -and $perf.Count) {Get-Median $perf.NormalizedSec});GenerationTokSec=$(if ($perf.Count) {Get-Median $perf.GenerationTokSec});PromptTokSec=$(if ($perf.Count) {Get-Median $perf.PromptTokSec});QualityEvidencePct=$(if ($quality.Count) {($quality|ForEach-Object {if ($status -eq 'OK') {$_.QualityCreditPct} else {0.0}}|Measure-Object -Average).Average});QualityCases=$quality.Count;RetrievalPassed=@($retrievals|Where-Object RetrievalExact).Count;RetrievalTotal=$retrievals.Count;Status=$status;Error=$err;Samples=@($samples.ToArray())}
+    $row=[pscustomobject][ordered]@{Key=$key;Version=$script:protocolVersion;EngineVersion=$script:Version;FailureStage=$failureStage;RequestTimeoutSeconds=$requestTimeout;JobHash=$jobHash;JobCount=$Jobs.Count;Thinking=$Think;Model=$script:Model;Digest=$meta.Digest;Phase=$Phase;Variant=$Variant;GpuLayers=$Gpu;Threads=$Thread;Batch=$Batch;Context=$Ctx;ActualContext=$actualCtx;GpuPct=$placement;ModelGiB=$sizeGiB;GpuGiB=$gpuGiB;BeforeRamGiB=$before;LoadedFreeRamGiB=$loadedFree;MinFreeRamGiB=$(if (![double]::IsInfinity($script:minimumRam)) {$script:minimumRam});CpuAveragePct=$(if ($script:cpuSamples.Count) {[math]::Round(($script:cpuSamples|Measure-Object -Average).Average,2)});CpuPeakPct=$(if ($script:cpuSamples.Count) {($script:cpuSamples|Measure-Object -Maximum).Maximum});PagesInputPerSecPeak=$(if ($script:pageSamples.Count) {($script:pageSamples|Measure-Object -Maximum).Maximum});LoadSec=$loadSec;ScoreSec=$(if ($status -eq 'OK' -and $perf.Count) {Get-Median $perf.NormalizedSec});GenerationTokSec=$(if ($perf.Count) {Get-Median $perf.GenerationTokSec});PromptTokSec=$(if ($perf.Count) {Get-Median $perf.PromptTokSec});QualityEvidencePct=$(if ($quality.Count) {($quality|ForEach-Object {if ($status -eq 'OK') {$_.QualityCreditPct} else {0.0}}|Measure-Object -Average).Average});QualityCases=$quality.Count;RetrievalPassed=@($retrievals|Where-Object RetrievalExact).Count;RetrievalTotal=$retrievals.Count;Status=$status;Error=$err;Samples=@($samples.ToArray())}
     # Completed failed configurations are retained as failures; interrupted configurations are retried on resume.
-    if ($status -notin @('TIME_BUDGET','RAM_HARD','CONCURRENT','DISK_LIMIT','TRANSIENT') -and !$cleanupFailed) {Save-Record $row}
+    $script:lastAttemptRow=$row
+    if ($status -notin @('TIME_BUDGET','RAM_HARD','CONCURRENT','DISK_LIMIT','TRANSIENT','INFERENCE_TIMEOUT') -and !$cleanupFailed) {Save-Record $row}
     else {
         $history=Join-Path (Join-Path $script:root 'in-progress') 'attempts'
         $null=New-Item -ItemType Directory -Path $history -Force
@@ -869,14 +1004,14 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
         Save-Json $row (Join-Path (Join-Path $script:root 'in-progress') "$key-result.json")
     }
     if ($cleanupFailed) {throw 'CLEANUP: unable to unload model safely; benchmark stopped.'}
-    if ($status -in @('RAM_HARD','TIME_BUDGET','CONCURRENT','DISK_LIMIT','TRANSIENT')) {throw "$status : $err"}
+    if ($status -in @('RAM_HARD','TIME_BUDGET','CONCURRENT','DISK_LIMIT','TRANSIENT','INFERENCE_TIMEOUT')) {throw "$status : $err"}
     Start-Sleep -Milliseconds 600
     $row
 }
 
 function Test-Retryable([System.Management.Automation.ErrorRecord]$Failure) {
     $msg=$Failure.Exception.Message
-    if ($msg -match '^TRANSIENT:') {return $true}
+    if ($msg -match '^(TRANSIENT|INFERENCE_TIMEOUT):') {return $true}
     if ($msg -match '^(MISSING_MODEL|PULL_REJECTED|RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)') {return $false}
     # Status metadata is authoritative even when exception messages are localized or wrapped.
     for ($e=$Failure.Exception; $null -ne $e; $e=$e.InnerException) {
@@ -1006,7 +1141,7 @@ function Save-Reports([switch]$Force) {
     if (!$script:root) {return}
     if (!$Force -and ([datetime]::UtcNow-$script:lastReport).TotalSeconds -lt 60) {return}
     $rows=@($script:records.ToArray())
-    $flat=@($rows|Select-Object Key,Model,Digest,Phase,Variant,GpuLayers,Threads,Batch,Context,ActualContext,GpuPct,ModelGiB,GpuGiB,BeforeRamGiB,LoadedFreeRamGiB,MinFreeRamGiB,CpuAveragePct,CpuPeakPct,PagesInputPerSecPeak,LoadSec,ScoreSec,GenerationTokSec,PromptTokSec,QualityEvidencePct,QualityCases,RetrievalPassed,RetrievalTotal,Status,Error,Version,JobHash,JobCount,Thinking)
+    $flat=@($rows|Select-Object Key,Model,Digest,Phase,Variant,GpuLayers,Threads,Batch,Context,ActualContext,GpuPct,ModelGiB,GpuGiB,BeforeRamGiB,LoadedFreeRamGiB,MinFreeRamGiB,CpuAveragePct,CpuPeakPct,PagesInputPerSecPeak,LoadSec,ScoreSec,GenerationTokSec,PromptTokSec,QualityEvidencePct,QualityCases,RetrievalPassed,RetrievalTotal,Status,Error,Version,@{Name='EngineVersion';Expression={if ($_.EngineVersion) {$_.EngineVersion} else {$_.Version}}},RequestTimeoutSeconds,FailureStage,JobHash,JobCount,Thinking)
     Save-CsvAtomic $flat (Join-Path $script:root 'configurations.csv')
     $sampleRows=@(foreach ($r in $rows) {foreach ($s in $r.Samples) {
         [pscustomobject][ordered]@{Model=$r.Model;Digest=$r.Digest;Phase=$r.Phase;Variant=$r.Variant;GpuLayers=$r.GpuLayers;Threads=$r.Threads;Batch=$r.Batch;Context=$r.Context;ConfigurationStatus=$r.Status;Id=$s.Id;Kind=$s.Kind;Technology=$s.Technology;Valid=$s.Valid;TargetInput=$s.TargetInput;PromptTokens=$s.PromptTokens;CachedPromptTokens=$s.CachedPromptTokens;RequestedOutput=$s.RequestedOutput;OutputTokens=$s.OutputTokens;PromptTokSec=$s.PromptTokSec;GenerationTokSec=$s.GenerationTokSec;WallSec=$s.WallSec;FirstTextSec=$s.FirstTextSec;MinFreeRamGiB=$s.MinFreeRamGiB;ThinkingRequested=$s.ThinkingRequested;ThinkingObserved=$s.ThinkingObserved;DoneReason=$s.DoneReason;TruncatedOutput=$s.TruncatedOutput;OutputCapReached=($s.DoneReason -eq 'length' -and $s.OutputTokens -ge $s.RequestedOutput);RawEvidencePct=$s.Quality.EvidencePct;EvidencePct=$(if ($s.Kind -eq 'Quality') {if ($r.Status -eq 'OK') {$s.QualityCreditPct} else {0.0}});JsonFormatOk=$s.Quality.JsonFormatOk;PowerShellParseErrors=$s.Quality.PowerShellParseErrors;RetrievalExact=$s.RetrievalExact}
@@ -1018,7 +1153,7 @@ function Save-Reports([switch]$Force) {
         $current=@(Get-CurrentRows $name)
         $best=Get-Best $name
         # Quality uses common 8K context where eligible; fallback results are reported separately.
-        $q=@(foreach ($r in $current|Where-Object {$_.Phase -eq 'Quality' -and $_.Status -notin @('RAM_LIMIT','ERROR')}) {foreach ($s in $r.Samples|Where-Object Kind -eq 'Quality') {$s}})
+        $q=@(foreach ($r in $current|Where-Object {$_.Phase -eq 'Quality' -and $_.Status -notin @('RAM_LIMIT','ERROR','TIMEOUT','UNSTABLE')}) {foreach ($s in $r.Samples|Where-Object Kind -eq 'Quality') {$s}})
         $qDistinct=@($q|Group-Object Id|ForEach-Object {$_.Group|Select-Object -Last 1})
         $validQ=@($qDistinct|Where-Object {$_.Valid -and !$_.TruncatedOutput})
         $qualityContext=@($current|Where-Object Phase -eq 'Quality'|Select-Object -ExpandProperty Context -Unique) -join ','
@@ -1102,17 +1237,25 @@ try {
     })
     $fingerprint=Get-Hash (([ordered]@{Version=$script:Version;Ollama=$ver.version;CPU=$cpu;GPU=$gpu;RAM=$ram;Env=$envInfo;ModelPath=$ModelsDirectory;PowerShell=$PSVersionTable.PSVersion.ToString();ScriptHash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash;Reserve=$MinFreeRamGiB;Floor=$AbortFreeRamGiB;Budget=$DownloadBudgetGiB;DiskReserve=$ReserveDiskGiB}|ConvertTo-Json -Depth 12 -Compress))
     $pointer=Join-Path $OutputDirectory 'current.json'
+    $observed=[ordered]@{Version=$script:Version;ProtocolVersion=$script:protocolVersion;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();CPU=$cpu;GPU=$gpu;RamBytes=$ram;ModelsDirectory=$ModelsDirectory;Models=$script:models;Threads=$script:threads;RamReserveGiB=$MinFreeRamGiB;HardRamFloorGiB=$AbortFreeRamGiB;DiskReserveGiB=$ReserveDiskGiB;DownloadBudgetGiB=$DownloadBudgetGiB;Environment=$envInfo;Note='Environment observed in client/session and registry, not guaranteed server configuration.'}
     $resume=Find-ResumeState $fingerprint
-    if ($resume) {$script:root=$resume.Root;$script:state=$resume.State}
+    if (!$resume) {
+        $legacy=Find-LegacyCampaign $pointer $observed
+        if ($legacy) {$resume=Copy-LegacyCampaign $legacy $fingerprint $observed}
+    }
+    if ($resume) {
+        $script:root=$resume.Root;$script:state=$resume.State
+        if ($script:state.ProtocolVersion -eq '3.4') {$script:protocolVersion='3.4'}
+    }
     if (!$script:root) {
         $id=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $script:root=Join-Path $OutputDirectory $id
         $null=New-Item -ItemType Directory -Path $script:root -Force
         foreach ($d in @('records','in-progress','models','recommended')) {$null=New-Item -ItemType Directory -Path (Join-Path $script:root $d) -Force}
-        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();MissingModels=@{};Created=(Get-Date).ToString('o');LastStatus='STARTED'}
+        $script:state=[ordered]@{RunId=$id;Version=$script:Version;ProtocolVersion=$script:protocolVersion;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();MissingModels=@{};Created=(Get-Date).ToString('o');LastStatus='STARTED'}
         Save-Json $script:state (Join-Path $script:root 'state.json')
         Save-Json @{RunId=$id} $pointer
-        Save-Json ([ordered]@{Version=$script:Version;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();CPU=$cpu;GPU=$gpu;RamBytes=$ram;ModelsDirectory=$ModelsDirectory;Models=$script:models;Threads=$script:threads;RamReserveGiB=$MinFreeRamGiB;HardRamFloorGiB=$AbortFreeRamGiB;DiskReserveGiB=$ReserveDiskGiB;DownloadBudgetGiB=$DownloadBudgetGiB;Environment=$envInfo;Note='Environment observed in client/session and registry, not guaranteed server configuration.'}) (Join-Path $script:root 'environment.json')
+        Save-Json $observed (Join-Path $script:root 'environment.json')
         Save-Json $script:cases (Join-Path $script:root 'quality-rubric.json')
     } else {
         Import-Records
