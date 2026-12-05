@@ -1,0 +1,4 @@
+ollama-benchmark-overnight/
+ollama-benchmark/
+__pycache__/
+*.tmp
