@@ -1,13 +1,13 @@
 #requires -Version 7.2
 <#
-Ollama Overnight Benchmark 3.5 — Windows / PowerShell 7
+Ollama Overnight Benchmark 3.6 — Windows / PowerShell 7
 Run with no arguments. Local synthetic repository fixtures only. Generated code is never executed.
 Default: 12-hour active wall-clock budget per invocation, 2 GiB RAM reserve, 1.5 GiB emergency floor.
 Resume the same unfinished campaign simply by running this script again. No model deletion.
 #>
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
-$script:Version = '3.5'
+$script:Version = '3.6'
 $script:Deadline = [datetime]::UtcNow.AddHours(12)
 $TimeoutSeconds = 420
 $MinFreeRamGiB = 2.0
@@ -334,6 +334,19 @@ function Convert-ApiLine([string]$Line,[string]$Endpoint) {
         throw "TRANSIENT: malformed JSON object received from $Endpoint."
     }
 }
+function Test-RetryableHttpStatus([int]$Status) {
+    return ($Status -in @(408,429) -or ($Status -ge 500 -and $Status -le 599))
+}
+function Test-MissingPullManifest([string]$Name,[string]$Message) {
+    # Only explicit model/manifest errors establish that a catalog entry is missing.
+    # A missing local blob, DNS host, or other file is not a missing model.
+    $msg=$Message.Trim()
+    if ($msg -match '(?i)^pull model manifest:\s*(?:file does not exist|not found|manifest unknown(?:\s*:\s*.+)?)\s*[.]?$') {return $true}
+    if ($msg -match '(?i)^manifest unknown(?:\s*:\s*.+)?\s*[.]?$') {return $true}
+    if ($msg -match '(?i)^model\s+not found\s*[.]?$') {return $true}
+    $escaped=[regex]::Escape($Name)
+    return ($msg -match ('(?i)^model\s+(?:''{0}''|"{0}"|{0})\s+(?:not found|does not exist)\s*[.]?$' -f $escaped))
+}
 function Pull-Model([string]$Name) {
     # API streams progress. Cancel if disk falls below reserve; downloaded blobs are not deleted.
     $cts=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds([math]::Max(1,[math]::Min(3600,($script:Deadline-[datetime]::UtcNow).TotalSeconds))))
@@ -347,8 +360,12 @@ function Pull-Model([string]$Name) {
         while (!$task.IsCompleted) { Assert-Time;$idle.Token.ThrowIfCancellationRequested();if (([datetime]::UtcNow-$lastCheck).TotalSeconds -ge 2) {$lastCheck=[datetime]::UtcNow;Update-DownloadUsage -Guard};Start-Sleep -Milliseconds 250 }
         $response=$task.GetAwaiter().GetResult()
         Assert-Time;$idle.Token.ThrowIfCancellationRequested()
-        if ([int]$response.StatusCode -eq 404) {throw 'MISSING_MODEL: Ollama pull returned HTTP 404.'}
-        $null=$response.EnsureSuccessStatusCode()
+        $httpStatus=[int]$response.StatusCode
+        if ($httpStatus -eq 404) {throw 'MISSING_MODEL: Ollama pull returned HTTP 404.'}
+        if (!$response.IsSuccessStatusCode) {
+            if (Test-RetryableHttpStatus $httpStatus) {throw "TRANSIENT: Ollama pull returned HTTP $httpStatus."}
+            throw "PULL_REJECTED: Ollama pull returned HTTP $httpStatus."
+        }
         $idle.CancelAfter([TimeSpan]::FromSeconds($TimeoutSeconds))
         Update-DownloadUsage -Guard
         $reader=[IO.StreamReader]::new($response.Content.ReadAsStreamAsync($idle.Token).GetAwaiter().GetResult())
@@ -368,8 +385,14 @@ function Pull-Model([string]$Name) {
             if (!$line.Trim()) {Update-DownloadUsage -Guard;continue}
             $part=Convert-ApiLine $line '/api/pull'
             if ($part.error) {
-                if ([string]$part.error -match '(?i)pull model manifest: (file does not exist|manifest unknown|not found)') {throw 'MISSING_MODEL: model manifest does not exist.'}
-                throw [string]$part.error
+                if ($part.error -isnot [string]) {throw 'TRANSIENT: pull response has an invalid error field.'}
+                $message=$part.error.Trim()
+                if (Test-MissingPullManifest $Name $message) {throw "MISSING_MODEL: $message"}
+                # Preserve diagnostic text, but do not trust server text as a local status prefix.
+                if ($message -match '(?i)\b(408|429|5\d\d)\b|timeout|timed out|connection|temporar|network|unexpected end|broken pipe|try again|unavailable|rate limit|too many requests') {
+                    throw "TRANSIENT: Ollama pull error: $message"
+                }
+                throw "PULL_REJECTED: Ollama pull error: $message"
             }
             if ($part.status -isnot [string] -or [string]::IsNullOrWhiteSpace($part.status)) {throw 'TRANSIENT: pull response has no valid status.'}
             # Repeated identical heartbeats do not extend the inactivity budget.
@@ -854,7 +877,12 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
 function Test-Retryable([System.Management.Automation.ErrorRecord]$Failure) {
     $msg=$Failure.Exception.Message
     if ($msg -match '^TRANSIENT:') {return $true}
-    if ($msg -match '^(MISSING_MODEL|RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)' -or $msg -match '\b(400|401|403|404)\b|not found') {return $false}
+    if ($msg -match '^(MISSING_MODEL|PULL_REJECTED|RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)') {return $false}
+    # Status metadata is authoritative even when exception messages are localized or wrapped.
+    for ($e=$Failure.Exception; $null -ne $e; $e=$e.InnerException) {
+        if ($e -is [Net.Http.HttpRequestException] -and $null -ne $e.StatusCode) {return (Test-RetryableHttpStatus ([int]$e.StatusCode))}
+    }
+    if ($msg -match '\b(400|401|403|404)\b|not found') {return $false}
     if ($msg -match '^TRANSIENT|\b(408|429|5\d\d)\b|timeout|timed out|connection|temporar|cancel|stream ended|without final metrics|network|response ended|unexpected end|forcibly closed|broken pipe') {return $true}
     for ($e=$Failure.Exception; $null -ne $e; $e=$e.InnerException) {
         if ($e -is [Net.Http.HttpRequestException] -or $e -is [OperationCanceledException] -or $e -is [IO.IOException]) {return $true}
