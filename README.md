@@ -4,7 +4,7 @@ A reproducible, unattended Windows / PowerShell 7 benchmark for local Ollama mod
 
 ## Run
 
-1. Start Ollama Desktop and close other Ollama conversations.
+1. Start Ollama Desktop, close other Ollama conversations, and check `ollama ps`. If an unrelated or previously cached model is loaded, stop it explicitly with `ollama stop <model>` before starting. The benchmark will not evict unowned models.
 2. Keep the computer plugged in, with at least 2 GiB of available physical RAM and 15 GiB free on the model drive after downloads.
 3. From a PowerShell 7 session run:
 
@@ -14,6 +14,19 @@ A reproducible, unattended Windows / PowerShell 7 benchmark for local Ollama mod
 
 No command-line parameters are needed. The default active wall-clock budget is 12 hours per invocation, including downloads; cleanup and report generation may finish after that deadline. Rerun the same command to resume an incomplete campaign on the same machine, with the same benchmark version and observed environment. Do not run multiple instances.
 
+### Resume and exit status
+
+Each invocation has a fresh 12-hour budget. The same command automatically resumes the latest compatible unfinished campaign. Completed terminal configuration records are reused; incomplete groups are repeated as a whole to preserve comparable load/inference measurements. Partial attempts remain in `in-progress/attempts/`. Session history, phase, completed record count, owned model identity and the last exit status are stored in `state.json`. Abruptly interrupted sessions are marked `INTERRUPTED` on recovery. A completed campaign starts a new run next time; different hardware or script SHA256 creates a separate campaign. Do not change the script between sessions if you intend to resume.
+
+| Exit code | Meaning |
+|---:|---|
+| 0 | Campaign complete, subject to documented eligibility limits |
+| 1 | Operational or safety failure; inspect logs before resuming |
+| 2 | Normal 12-hour deadline; resume by rerunning the same script |
+| 3 | Persistent transient Ollama/API failure; restore availability and rerun |
+
+There is no automatic second 12-hour invocation: the user decides when to launch the next session.
+
 ## Scope and methodology
 
 - Eleven selected models from 2B to 9B. Missing models are downloaded only when resource preflight permits.
@@ -21,12 +34,12 @@ No command-line parameters are needed. The default active wall-clock budget is 1
 - Threads: auto, 2, 4, 6, 8, 10, 12, with larger counts automatically added on more powerful hosts. Unsupported counts are omitted.
 - 2K fallback; 4K, 8K, 16K and 32K contexts subject to model limits and memory. Batch tests: auto, 64, 128, 256, 512, 1024.
 - Eight phases: model preparation/pilot, 14 coding fixtures (round-robin groups across eligible models), early repository context checks, hardware matrix (round-robin), finalist repetition, context stress, batch and thinking.
-- Performance score estimates time for 512 input + 256 output tokens using measured rates. Lower is better. Reaching the intentional output cap is valid for performance; a premature length stop is not. Model quality is separate: the same fixtures, generation options and 8K context where feasible, with each model's own pilot-winning placement/threads. Smaller contexts are labeled fallback cohorts and are not equivalent. Malformed JSON, truncated quality responses and syntactically invalid PowerShell patches receive no quality credit. Lexical evidence is heuristic, not proof of correctness. Generated code is never executed.
+- Performance score estimates time for 512 input + 256 output tokens using measured rates. Lower is better. Performance samples require the full requested output token count, even if the stop reason is natural; intentional full-count output caps are valid. Short responses are reported but excluded from speed rankings. Model quality is separate: the same fixtures, generation options and 8K context where feasible, with each model's own pilot-winning placement/threads. Smaller contexts are labeled fallback cohorts and are not equivalent. Malformed JSON, truncated quality responses and syntactically invalid PowerShell patches receive no quality credit. Lexical evidence is heuristic, not proof of correctness. Generated code is never executed.
 - Input lengths are estimated; actual prompt and output token counts are recorded. Context retrieval uses two sentinel values. GPU allocation is not live GPU utilization.
 - Model digests, hardware, settings, script SHA256 and PowerShell/Ollama versions are saved for comparison. Different machines or script versions create different campaigns. Configuration identity includes the ordered jobs, fixture/rubric contents, thinking and batch. Change the internal model catalog and limits for future hardware if desired; there is no mandatory CLI argument.
 - Disk/RAM guards are sampled, not OS-enforced quotas. The target reserve is 2 GiB and the emergency floor is 1.5 GiB. Critical memory pressure stops the current configuration; it can continue only after unloading and confirming recovery. Unrecoverable resource or cleanup problems stop safely and preserve results.
-- Download admission uses conservative size estimates; ongoing accounting measures model-volume free-space high-water consumption and reconciles interrupted pulls. The 43 GiB budget is cumulative, including retained partial downloads. Other writes on the same volume can be charged, concurrent releases can mask growth, and sampling is not an exact per-blob attribution. Transient download/metadata failures retry up to three attempts; explicit missing models are skipped. The 15 GiB disk reserve remains independently guarded.
-- No installed models are deleted and no persistent Ollama settings are changed. An existing cached model may be unloaded at startup; avoid concurrent requests. The benchmark cannot distinguish another request to the same model.
+- Download admission uses conservative size estimates; ongoing accounting measures model-volume free-space high-water consumption and reconciles interrupted pulls. The 43 GiB budget is cumulative, including retained partial downloads. Other writes on the same volume can be charged, concurrent releases can mask growth, and sampling is not an exact per-blob attribution. Transient download/metadata and inference failures retry up to three attempts, provided cleanup succeeded. Exhausted transient failures remain pending and stop the invocation with resumable status; explicit missing models and deterministic ineligible configurations are recorded separately. The 15 GiB disk reserve remains independently guarded.
+- No installed models are deleted and no persistent Ollama settings are changed. Only a benchmark-owned model may be unloaded during execution or recovered on restart. An external loaded model stops the campaign and remains untouched. Ownership is tracked by model name; another client using the same model cannot be distinguished, so do not use other Ollama clients during execution.
 - The tests use synthetic source files; no private repositories are read. The run directory is ignored by Git because metadata may contain local paths. Review/redact output before publishing historical results.
 
 ## Results
@@ -37,7 +50,7 @@ Historical measurements: [Intel Core i7-1265U baseline](docs/results/2026-12-04-
 
 ## CI and development
 
-CI parses all PowerShell scripts and runs static analysis and deterministic tests on Windows. The mock HTTP fixture covers streaming, successful load/unload, checkpoint identity/reuse and corruption, report creation, structural quality validation, malformed/incomplete responses, HTTP errors and cancellation, retries, download-budget accounting, deadline and resource guards. CI tests both its default PowerShell version and the exact 7.7.0 target. These checks use no Ollama installation or model downloads. They do not establish performance or driver compatibility on the target computer.
+CI parses all PowerShell scripts and runs static analysis and deterministic tests on Windows. The mock HTTP fixture covers streaming, successful load/unload, checkpoint identity/reuse and corruption, report creation, structural quality validation, malformed/incomplete responses, HTTP errors and cancellation, retries, download-budget accounting, deadline during HTTP inference, multi-session resume, server outages, concurrent external model cleanup, strict speed/quality scoring and resource guards. CI tests both its default PowerShell version and the exact 7.7.0 target. These checks use no Ollama installation or model downloads. They do not establish performance or driver compatibility on the target computer.
 
 To run the smoke tests locally (requires Python and PowerShell 7):
 
