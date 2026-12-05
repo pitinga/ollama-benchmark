@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "mock:3b"
-state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0}
+state = {"loaded": False, "ctx": 8192, "gpu": 0, "calls": 0, "downloaded": False, "pull_attempts": 0, "ps_failures": 0, "stream_failures": 0, "external": False, "external_on_inference": False, "short_output": False, "tags_failures": 0}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -24,12 +24,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/version":
             self.send_json({"version": "mock-1"})
         elif self.path == "/api/tags":
+            if state["tags_failures"] > 0:
+                state["tags_failures"] -= 1
+                self.send_json({"error": "temporary outage"}, 503)
+                return
             tags = [{"name": MODEL, "digest": "mock-digest", "size": 2 * 1024**3, "details": {"parameter_size": "3B"}}]
             if state["downloaded"]:
                 tags.append({"name": "download:3b", "digest": "download-digest", "size": 1024**3, "details": {"parameter_size": "3B"}})
             self.send_json({"models": tags})
         elif self.path == "/api/ps":
-            self.send_json({"models": [{"name": MODEL, "context_length": state["ctx"], "size": 3 * 1024**3, "size_vram": state["gpu"]}] if state["loaded"] else []})
+            if state["ps_failures"] > 0:
+                state["ps_failures"] -= 1
+                self.send_json({"error": "temporary outage"}, 503)
+                return
+            models = [{"name": MODEL, "context_length": state["ctx"], "size": 3 * 1024**3, "size_vram": state["gpu"]}] if state["loaded"] else []
+            if state["external"]:
+                models.append({"name": "external:3b", "context_length": 8192, "size": 1024**3, "size_vram": 0})
+            self.send_json({"models": models})
         elif self.path == "/calls":
             self.send_json({"calls": state["calls"], "pull_attempts": state["pull_attempts"]})
         else:
@@ -37,6 +48,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/control":
+            for key, value in data.items():
+                if key not in state:
+                    self.send_json({"error": "unknown control"}, 400)
+                    return
+                state[key] = value
+            self.send_json({"ok": True})
+            return
         if self.path == "/api/pull":
             if data.get("model") == "missing:3b":
                 self.send_json({"error": "model not found"}, 404)
@@ -61,7 +80,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         state["calls"] += 1
         if data.get("keep_alive") == 0:
-            state["loaded"] = False
+            if data.get("model") == MODEL:
+                state["loaded"] = False
+            elif data.get("model") == "external:3b":
+                state["external"] = False
             self.send_json({"done": True})
             return
         opts = data.get("options", {})
@@ -87,8 +109,18 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             time.sleep(3)
             return
-        if "FAIL_CONFIGURATION" in prompt or prompt == "http-error":
+        if "FAIL_CONFIGURATION" in prompt:
+            self.send_json({"error": "unsupported configuration"}, 400)
+            return
+        if prompt == "http-error":
             self.send_json({"error": "simulated failure"}, 500)
+            return
+        if state["external_on_inference"]:
+            state["external"] = True
+            state["external_on_inference"] = False
+        if state["stream_failures"] > 0:
+            state["stream_failures"] -= 1
+            self.close_connection = True
             return
         if "policyCode: POLICY-" in prompt:
             import re
@@ -96,6 +128,9 @@ class Handler(BaseHTTPRequestHandler):
             last = re.search(r"lastCode: (LAST-[a-f0-9]+)", prompt).group(1)
             chunks = [{"response": policy + " " + last, "done": False},
                       {"done": True, "done_reason": "stop", "prompt_eval_count": 1000, "prompt_eval_duration": 2000000000, "eval_count": 20, "eval_duration": 1000000000, "load_duration": 5000000}]
+        elif "INVALID_QUALITY" in prompt:
+            chunks = [{"response": '{"issues":"unsafe paths","patch":"unsafe paths","tests":[]}', "done": False},
+                      {"done": True, "done_reason": "stop", "prompt_eval_count": 300, "prompt_eval_duration": 2000000000, "eval_count": 30, "eval_duration": 1000000000, "load_duration": 5000000}]
         elif "Return only a JSON object" in prompt:
             chunks = [{"response": json.dumps({"issues": ["unsafe paths"], "patch": "Write-Host 'ok'", "tests": ["verify"]}), "done": False},
                       {"done": True, "done_reason": "stop", "prompt_eval_count": 300, "prompt_eval_duration": 2000000000, "eval_count": 30, "eval_duration": 1000000000, "load_duration": 5000000}]
@@ -112,9 +147,13 @@ class Handler(BaseHTTPRequestHandler):
             chunks = [{"response": "incomplete", "done": False}]
         else:
             count = opts.get("num_predict", 96)
+            reason = "length"
+            if state["short_output"]:
+                count = max(1, count - 1)
+                reason = "stop"
             chunks = [{"response": "First ", "done": False},
                       {"response": "text.", "done": False},
-                      {"done": True, "done_reason": "length", "prompt_eval_count": 1000, "prompt_eval_duration": 2000000000, "eval_count": count, "eval_duration": 8000000000, "load_duration": 5000000}]
+                      {"done": True, "done_reason": reason, "prompt_eval_count": 1000, "prompt_eval_duration": 2000000000, "eval_count": count, "eval_duration": 8000000000, "load_duration": 5000000}]
         raw = ("\n".join(json.dumps(x) for x in chunks) + "\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
