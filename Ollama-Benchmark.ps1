@@ -136,7 +136,13 @@ function Invoke-Api {
     else { $p.Method='Get' }
     Invoke-RestMethod @p
 }
-function Get-Running { @((Invoke-Api '/api/ps').models | Where-Object { $null -ne $_ }) }
+function Get-Running {
+    $result=Invoke-Api '/api/ps'
+    if ($null -eq $result -or $result.models -isnot [array] -or @($result.models|Where-Object {!$_.name}).Count) {
+        throw 'TRANSIENT: invalid /api/ps response; cannot safely determine loaded models.'
+    }
+    @($result.models)
+}
 function Clear-Model {
     # Only unload the model selected by this benchmark. An unrelated loaded
     # model is a concurrency violation, not a reason to abandon our cleanup.
@@ -154,7 +160,21 @@ function Clear-Model {
         if (@($running | Where-Object name -eq $script:Model).Count) {throw 'CLEANUP: benchmark model did not unload.'}
     }
     $script:ownsModel=$false
+    if ($script:state) {$script:state.OwnedModel=$null;Save-CampaignState}
     if ($externalSeen) {throw 'CONCURRENT: external model observed during cleanup; benchmark model unloaded, external model untouched.'}
+}
+function Initialize-ModelSession {
+    # An interrupted session may have left its own runner resident. Reclaim
+    # that name only; an unknown loaded model may belong to another client.
+    if ($script:state.OwnedModel) {
+        $script:Model=[string]$script:state.OwnedModel
+        $script:ownsModel=$true
+        Log "Recovering previously owned model $script:Model" Yellow
+        Clear-Model
+    }
+    if (@(Get-Running).Count) {
+        throw 'CONCURRENT: existing model(s) loaded. Close Ollama chats and use ollama stop for cached models before resuming.'
+    }
 }
 function Get-CampaignExitCode([string]$Status) {
     if ($Status -eq 'COMPLETE_WITH_ELIGIBILITY_LIMITS') {return 0}
@@ -667,6 +687,8 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
         # Weight-based preflight is deliberately conservative on an integrated GPU.
         if ($before -lt ($MinFreeRamGiB + 0.75*$meta.WeightGiB)) {throw "RAM_PREFLIGHT: $before GiB available; estimated weights $($meta.WeightGiB) GiB."}
         Measure-Ram -Force -Guard
+        $script:state.OwnedModel=$script:Model
+        Save-CampaignState
         $script:ownsModel=$true
         $opts=Get-Options $Gpu $Thread $Ctx 64
         $loadWatch=[Diagnostics.Stopwatch]::StartNew()
@@ -726,7 +748,7 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
     } catch {
         $failure=$_
         $err=$failure.Exception.Message
-        $status=if ($script:peakPressure) {'RAM_HARD'} elseif ($err -match '^RAM_') {'RAM_LIMIT'} elseif ($err -match '^DISK_LIMIT') {'DISK_LIMIT'} elseif ($err -match '^CONCURRENT') {'CONCURRENT'} elseif ($err -match '^TIME_BUDGET' -or [datetime]::UtcNow -ge $script:Deadline) {'TIME_BUDGET'} elseif (Test-Retryable $failure) {'TRANSIENT'} else {'ERROR'}
+        $status=if ($script:peakPressure) {'RAM_HARD'} elseif ($err -match '^RAM_|requires more system memory|out of memory|unable to allocate memory') {'RAM_LIMIT'} elseif ($err -match '^DISK_LIMIT') {'DISK_LIMIT'} elseif ($err -match '^CONCURRENT') {'CONCURRENT'} elseif ($err -match '^TIME_BUDGET' -or [datetime]::UtcNow -ge $script:Deadline) {'TIME_BUDGET'} elseif (Test-Retryable $failure) {'TRANSIENT'} else {'ERROR'}
         Log "  $status : $err" Yellow
     } finally {
         if ($script:ownsModel) {
@@ -774,7 +796,7 @@ function Test-RunOnce([string]$Phase,[int]$Gpu,[int]$Thread,[int]$Ctx,[string]$V
 function Test-Retryable([System.Management.Automation.ErrorRecord]$Failure) {
     $msg=$Failure.Exception.Message
     if ($msg -match '^(RAM_|DISK_LIMIT|DOWNLOAD_BUDGET|DOWNLOAD_SKIPPED|TIME_BUDGET|CONCURRENT|CLEANUP)' -or $msg -match '\b(400|401|403|404)\b|not found') {return $false}
-    if ($msg -match '^TRANSIENT|\b(408|429|5\d\d)\b|timeout|timed out|connection|temporar|cancel|stream ended|network|response ended|unexpected end|forcibly closed|broken pipe') {return $true}
+    if ($msg -match '^TRANSIENT|\b(408|429|5\d\d)\b|timeout|timed out|connection|temporar|cancel|stream ended|without final metrics|network|response ended|unexpected end|forcibly closed|broken pipe') {return $true}
     for ($e=$Failure.Exception; $null -ne $e; $e=$e.InnerException) {
         if ($e -is [Net.Http.HttpRequestException] -or $e -is [OperationCanceledException] -or $e -is [IO.IOException]) {return $true}
     }
@@ -783,6 +805,7 @@ function Test-Retryable([System.Management.Automation.ErrorRecord]$Failure) {
 function Prepare-ModelOnce([string]$Name) {
     Assert-Time
     $tags=Invoke-Api '/api/tags'
+    if ($null -eq $tags -or $tags.models -isnot [array]) {throw 'TRANSIENT: invalid /api/tags response.'}
     $tag=@($tags.models|Where-Object name -eq $Name)|Select-Object -First 1
     if (!$tag) {
         $est=[double]$script:models[$Name]
@@ -989,7 +1012,7 @@ try {
         $script:root=Join-Path $OutputDirectory $id
         $null=New-Item -ItemType Directory -Path $script:root -Force
         foreach ($d in @('records','in-progress','models','recommended')) {$null=New-Item -ItemType Directory -Path (Join-Path $script:root $d) -Force}
-        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;Created=(Get-Date).ToString('o');LastStatus='STARTED'}
+        $script:state=[ordered]@{RunId=$id;Version=$script:Version;Fingerprint=$fingerprint;Completed=$false;DownloadBudgetUsed=0.0;PendingDownload=$null;OwnedModel=$null;Sessions=@();Created=(Get-Date).ToString('o');LastStatus='STARTED'}
         Save-Json $script:state (Join-Path $script:root 'state.json')
         Save-Json @{RunId=$id} $pointer
         Save-Json ([ordered]@{Version=$script:Version;OllamaVersion=$ver.version;PowerShell=$PSVersionTable.PSVersion.ToString();CPU=$cpu;GPU=$gpu;RamBytes=$ram;ModelsDirectory=$ModelsDirectory;Models=$script:models;Threads=$script:threads;RamReserveGiB=$MinFreeRamGiB;HardRamFloorGiB=$AbortFreeRamGiB;DiskReserveGiB=$ReserveDiskGiB;DownloadBudgetGiB=$DownloadBudgetGiB;Environment=$envInfo;Note='Environment observed in client/session and registry, not guaranteed server configuration.'}) (Join-Path $script:root 'environment.json')
@@ -1010,12 +1033,7 @@ try {
     Log "Ollama $($ver.version) | $($script:models.Count) models | 12-hour invocation budget | deadline local $($script:Deadline.ToLocalTime())" Cyan
     Log "Model disk free: $(Get-DiskFreeGiB $ModelsDirectory) GiB | available RAM: $(Get-FreeRamGiB) GiB | reserve $MinFreeRamGiB GiB RAM / $ReserveDiskGiB GiB disk" Cyan
     Log 'Do not send requests from other Ollama clients during this run. Generated code will not be executed.' Yellow
-    # Unload already-cached models at launch; never delete them. Close other chats before launching.
-    foreach ($m in @(Get-Running)) {
-        Log "Unloading previously cached model $($m.name)" Yellow
-        $null=Invoke-Api '/api/generate' @{model=$m.name;prompt='';keep_alive=0;stream=$false} 60
-    }
-    if (@(Get-Running).Count) {throw 'CONCURRENT: unable to unload previously loaded models.'}
+    Initialize-ModelSession
     $pilotJobs=@(New-Job 'review-1k' 'Performance' 1000 96)
     $screenJobs=@(New-Job 'review-1k' 'Performance' 1000 64)
     # Pilot and quality run first for every eligible model; exhaustive testing follows.
@@ -1131,6 +1149,7 @@ try {
         $null=Test-Run 'Thinking' $best.GpuLayers $best.Threads $best.Context 'on' $jobs $true
         Save-Reports
     }
+    if (!@($script:records|Where-Object {$_.Status -eq 'OK' -and $null -ne $_.ScoreSec}).Count) {throw 'NO_ELIGIBLE_MODELS: no valid performance results; campaign remains incomplete.'}
     $script:state.LastStatus='COMPLETE_WITH_ELIGIBILITY_LIMITS'
     # Publish the completed flag only after final reports have been generated.
     Log 'All scheduled phases finished for eligible models. Review skipped/invalid configurations in the reports.' Green
