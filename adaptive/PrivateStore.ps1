@@ -73,7 +73,8 @@ function Invoke-AdaptivePrivateStorePromotion {
         $p=Get-AdaptivePolicy
         $guard={
             if ($DeadlineUtc -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt $p.ReserveRamBytes) {throw 'STORE: deadline or RAM reserve reached.'}
-            if ((& $AssertOffline $layout.ModelsDirectory) -cne $true) {throw 'STORE: offline state not confirmed.'}
+            $offlineEvidence=& $AssertOffline $layout.ModelsDirectory
+            if ($offlineEvidence -isnot [bool] -or !$offlineEvidence) {throw 'STORE: offline state not confirmed.'}
         }
         & $guard
         $manifest=Get-AdaptiveStageOwnership $source $digest
@@ -84,6 +85,8 @@ function Invoke-AdaptivePrivateStorePromotion {
         if ($receipt.Schema -ne 1 -or $receipt.ManifestDigest -cne $digest -or $receipt.Bytes -ne $manifest.SizeBytes -or
             $receipt.Status -cnotin @('STAGED_NOT_INSTALLED','PROMOTION_PENDING','PROMOTED')) {throw 'STORE: invalid stage receipt.'}
         $journalPath=Assert-AdaptiveStagePath (Join-Path $source 'promotion.json') -MayNotExist
+        $privateEvictionPath=Assert-AdaptiveStagePath (Join-Path $source 'private-eviction.json') -MayNotExist
+        if ([IO.File]::Exists($privateEvictionPath)) {throw 'STORE: private eviction lifecycle must be resolved before promotion.'}
         $evictionPath=Assert-AdaptiveStagePath (Join-Path $source 'eviction.json') -MayNotExist
         if ([IO.File]::Exists($evictionPath) -and (Read-AdaptiveStageJson $evictionPath).State -cne 'DONE') {throw 'STORE: unresolved eviction.'}
         $decision=Get-AdaptiveStageRetentionDecision $stage $digest
@@ -161,5 +164,112 @@ function Invoke-AdaptivePrivateStorePromotion {
         }
         [ordered]@{Status='PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED';ManifestDigest=$digest;ModelName=$layout.ModelName
             ModelsDirectory=$layout.ModelsDirectory;TransactionId=$journal.TransactionId;WeightCopyBytes=0L}
+    } finally {$lock.Dispose()}
+}
+
+
+function Invoke-AdaptivePrivateStoreEviction {
+    param([Parameter(Mandatory)][string]$BenchmarkRoot,[Parameter(Mandatory)][string]$ManifestDigest,
+        [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [Parameter(Mandatory)][scriptblock]$AssertOffline,[long]$AdditionalBytes=0,
+        [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace},
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
+        [scriptblock]$RemoveFile={param($path) [IO.File]::Delete($path)})
+    # The caller must hold the campaign locks and keep the owned server
+    # stopped throughout. This is not wired to the live pilot yet.
+    $digest=ConvertTo-AdaptiveDigest $ManifestDigest
+    if (!$digest -or $AdditionalBytes -lt 0) {throw 'STORE: invalid eviction identity or required bytes.'}
+    $root=Assert-AdaptiveSeparateStorePath $BenchmarkRoot $ProtectedModelsDirectory
+    $stage=Assert-AdaptiveStagePath (Join-Path $root 'download-staging')
+    $source=Assert-AdaptiveStagePath (Join-Path $stage $digest)
+    $layout=Get-AdaptivePrivateStoreLayout $root $digest
+    $null=Assert-AdaptiveSeparateStorePath $layout.Directory $ProtectedModelsDirectory
+    $lockPath=Assert-AdaptiveStagePath (Join-Path $stage 'staging.lock') -MayNotExist
+    $lock=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        $p=Get-AdaptivePolicy
+        $guard={
+            if ($DeadlineUtc -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt $p.ReserveRamBytes) {throw 'STORE: deadline or RAM reserve reached.'}
+            $offlineEvidence=& $AssertOffline $layout.ModelsDirectory
+            if ($offlineEvidence -isnot [bool] -or !$offlineEvidence) {throw 'STORE: offline state not confirmed.'}
+        }
+        & $guard
+        $manifest=Get-AdaptiveStageOwnership $source $digest
+        if (!$manifest) {throw 'STORE: staging ownership missing.'}
+        $promotion=Read-AdaptiveStageJson (Join-Path $source 'promotion.json')
+        $owner=Read-AdaptiveStageJson $layout.Owner
+        if ($promotion.Schema -ne 1 -or $promotion.ManifestDigest -cne $digest -or $promotion.State -cne 'DONE' -or
+            $promotion.ModelName -cne $layout.ModelName -or $promotion.TransactionId -cnotmatch '^[a-f0-9]{32}$' -or
+            $owner.Schema -ne 1 -or $owner.Storage -cne 'PRIVATE_SINGLE_DIGEST' -or $owner.ManifestDigest -cne $digest -or
+            $owner.TransactionId -cne $promotion.TransactionId -or $owner.ModelName -cne $layout.ModelName) {throw 'STORE: ownership mismatch.'}
+        Assert-AdaptivePrivateStoreTree $layout $manifest
+        $receiptPath=Assert-AdaptiveStagePath (Join-Path $source 'staged.json')
+        $receipt=Read-AdaptiveStageJson $receiptPath
+        if ($receipt.ManifestDigest -cne $digest -or $receipt.Bytes -ne $manifest.SizeBytes -or
+            $receipt.Status -cnotin @('PROMOTED','PRIVATE_EVICTION_PENDING','EVICTED_PRIVATE_STORE')) {throw 'STORE: invalid private-store receipt.'}
+        $journalPath=Assert-AdaptiveStagePath (Join-Path $source 'private-eviction.json') -MayNotExist
+        $journal=$null
+        if ([IO.File]::Exists($journalPath)) {
+            $journal=Read-AdaptiveStageJson $journalPath
+            if ($journal.Schema -ne 1 -or $journal.ManifestDigest -cne $digest -or
+                $journal.TransactionId -cne $promotion.TransactionId -or $journal.State -cnotin @('INTENT','DONE')) {throw 'STORE: invalid private eviction journal.'}
+            if ($journal.State -ceq 'DONE') {
+                if ($receipt.Status -cne 'EVICTED_PRIVATE_STORE' -or [IO.File]::Exists($layout.Manifest) -or
+                    @([IO.Directory]::EnumerateFiles($layout.Blobs)).Count) {throw 'STORE: evicted store unexpectedly contains model files.'}
+                return $journal
+            }
+        }
+        $decision=Get-AdaptiveStageRetentionDecision $stage $digest
+        if (!$decision) {
+            if ($journal) {throw 'STORE: interrupted eviction lacks a safe current decision.'}
+            return @{Status='PRIVATE_STORE_PROTECTED';ManifestDigest=$digest}
+        }
+        if ($journal -and $journal.DecisionHash -cne $decision.DecisionHash) {throw 'STORE: interrupted eviction decision changed.'}
+        $before=[long](& $DiskFreeBytes $root)
+        $floor=[math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)
+        if (!$journal -and $decision.Priority -ge 2 -and $before -ge $floor -and $AdditionalBytes -le $before-$floor) {
+            return @{Status='PRIVATE_STORE_RETAINED';ManifestDigest=$digest}
+        }
+        # Verify all exact files before the first unlink. No alias, shared
+        # reference or extra file is permitted in a single-digest store.
+        $descriptors=@($manifest.Descriptors|Group-Object {$_.Digest}|ForEach-Object {$_.Group[0]}|Sort-Object {$_.Digest})
+        $paths=[Collections.Generic.List[object]]::new()
+        $manifestPath=Assert-AdaptiveStagePath $layout.Manifest -MayNotExist
+        if ([IO.File]::Exists($manifestPath)) {
+            if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ine $digest) {throw 'STORE: named manifest identity changed.'}
+            $paths.Add([ordered]@{Path=$manifestPath;Digest=$digest;Bytes=[IO.FileInfo]::new($manifestPath).Length})
+        } elseif (!$journal) {throw 'STORE: missing named manifest before eviction.'}
+        foreach($desc in $descriptors) {
+            & $guard
+            $path=Assert-AdaptiveStagePath (Join-Path $layout.Blobs "sha256-$($desc.Digest)") -MayNotExist
+            if ([IO.File]::Exists($path)) {
+                if ((Get-AdaptiveStagedBlobHash $path $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: blob digest changed.'}
+                $paths.Add([ordered]@{Path=$path;Digest=$desc.Digest;Bytes=[long]$desc.Bytes})
+            } elseif (!$journal) {throw 'STORE: missing blob before eviction.'}
+        }
+        if (!$journal) {
+            $journal=[ordered]@{Schema=1;ManifestDigest=$digest;TransactionId=$promotion.TransactionId;State='INTENT'
+                DecisionHash=$decision.DecisionHash;CheckpointSha256=$decision.Decision.CheckpointSha256;Reason=$decision.Decision.State
+                PendingWork=$decision.Decision.PendingWork;BeforeFreeBytes=$before
+                PlannedBytes=[long](($paths.ToArray()|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum);StartedUtc=[datetime]::UtcNow.ToString('o')}
+            Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal)
+        }
+        $receipt.Status='PRIVATE_EVICTION_PENDING'
+        Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+        # Named manifest goes first, so a crash cannot leave an advertised
+        # model pointing to removed weights. Resume only the exact digest.
+        foreach($file in $paths) {
+            & $guard
+            $path=Assert-AdaptiveStagePath $file.Path
+            & $RemoveFile $path
+            if ([IO.File]::Exists($path)) {throw 'STORE: removal not confirmed.'}
+        }
+        Assert-AdaptivePrivateStoreTree $layout $manifest
+        $receipt.Status='EVICTED_PRIVATE_STORE'
+        Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+        $journal.State='DONE';$journal.Status='PRIVATE_STORE_EVICTED';$journal.FinishedUtc=[datetime]::UtcNow.ToString('o')
+        $journal.AfterFreeBytes=[long](& $DiskFreeBytes $root);$journal.ObservedFreeDeltaBytes=$journal.AfterFreeBytes-$journal.BeforeFreeBytes
+        Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal) -Replace
+        $journal
     } finally {$lock.Dispose()}
 }

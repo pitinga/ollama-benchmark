@@ -66,6 +66,32 @@ try {
     $null=[IO.Directory]::CreateDirectory($cl.Directory)
     Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $c.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free} 'preexisting destination never claimed'
     Assert-Equal @(Get-ChildItem -LiteralPath $c.Directory -Filter 'sha256-*' -File).Count 3 'staging preserved on foreign destination'
+    # Private eviction requires actual checkpoint-bound decisions.
+    $decisionRoot=Join-Path $root 'download-staging/retention-decisions'
+    $null=[IO.Directory]::CreateDirectory($decisionRoot)
+    $evidenceRoot=Join-Path $root 'checkpoints'
+    $null=[IO.Directory]::CreateDirectory($evidenceRoot)
+    $evidencePath=Join-Path $evidenceRoot 'b.json'
+    Write-AdaptiveAtomicBytes $evidencePath (Get-AdaptiveJsonBytes @{Digest=$b.Digest;Fixture=$true})
+    $retentionDecision=@{Schema=1;ManifestDigest=$b.Digest;Storage='PRIVATE_STAGING_ONLY';State='COMPLETED';Protected=$false
+        PendingWork=$false;Resumable=$false;Noncompetitive=$true;LastUsedUtc=[datetime]::UtcNow.ToString('o')
+        CheckpointPath='checkpoints/b.json';CheckpointSha256=(Get-FileHash -LiteralPath $evidencePath -Algorithm SHA256).Hash.ToLowerInvariant()}
+    $decisionPath=Join-Path $decisionRoot "$($b.Digest).json"
+    Write-AdaptiveAtomicBytes $decisionPath (Get-AdaptiveJsonBytes $retentionDecision)
+    $out=Invoke-AdaptivePrivateStoreEviction $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $out.Status 'PRIVATE_STORE_RETAINED' 'completed model retained without pressure'
+    Assert-Throws {Invoke-AdaptivePrivateStoreEviction $root $b.Digest $protected $deadline {param($models) $false} -AdditionalBytes 2GB -DiskFreeBytes $disk -FreeBytes $free} 'active server blocks eviction'
+    Assert-Equal @(Get-ChildItem -LiteralPath $bl.Blobs -File).Count 3 'active guard preserves blobs'
+    Assert-Throws {Invoke-AdaptivePrivateStoreEviction $root $b.Digest $protected $deadline $offline -AdditionalBytes 2GB -DiskFreeBytes $disk -FreeBytes $free -RemoveFile {param($path) [IO.File]::Delete($path);throw 'interrupted eviction'}} 'crash after manifest removal'
+    Assert-Equal ([IO.File]::Exists($bl.Manifest)) $false 'manifest removed before weights'
+    Assert-Equal @(Get-ChildItem -LiteralPath $bl.Blobs -File).Count 3 'weights survive first interrupted unlink'
+    $out=Invoke-AdaptivePrivateStoreEviction $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $out.Status 'PRIVATE_STORE_EVICTED' 'interrupted eviction completed without current pressure'
+    Assert-Equal @(Get-ChildItem -LiteralPath $bl.Blobs -File).Count 0 'only owned weights removed'
+    Assert-Equal ([IO.File]::Exists($evidencePath)) $true 'checkpoint preserved'
+    Assert-Equal (Read-AdaptiveStageJson (Join-Path $b.Directory 'staged.json')).Status 'EVICTED_PRIVATE_STORE' 'eviction receipt'
+    $out=Invoke-AdaptivePrivateStoreEviction $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $out.Status 'PRIVATE_STORE_EVICTED' 'idempotent eviction'
     Assert-Equal ([IO.File]::Exists((Join-Path $protected 'foreign'))) $true 'user data untouched'
 } finally {
     $testRoot=[IO.Path]::GetDirectoryName($root)
