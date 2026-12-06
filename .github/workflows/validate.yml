@@ -98,6 +98,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive advanced profile tests failed' }
+      - name: Run V3.8 original heuristic tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Heuristic.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive heuristic tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -142,3 +147,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version campaign tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version advanced profile tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Heuristic.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version heuristic tests failed' }

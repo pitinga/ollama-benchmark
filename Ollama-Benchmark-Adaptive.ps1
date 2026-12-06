@@ -1,6 +1,6 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([switch]$PilotInstalledOnly,[switch]$ExclusiveOllama,[switch]$EnableFunctionalPilot,
+param([switch]$PilotInstalledOnly,[switch]$ExclusiveOllama,[switch]$EnableFunctionalPilot,[switch]$EnableHeuristicPilot,
     [ValidateRange(0.1,12)][double]$Hours=12,[string]$ModelsDirectory,[string]$Python='python',[string]$ControlledServerManifest)
 $ErrorActionPreference='Stop'
 if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
@@ -8,7 +8,7 @@ if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
 }
 if (!$IsWindows) {throw 'Development pilot requires Windows.'}
 if ($ControlledServerManifest -and $EnableFunctionalPilot) {throw 'PROFILE: functional replay of controlled profiles is not yet validated.'}
-foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional')) {
+foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 $deadline=[datetime]::UtcNow.AddHours($Hours)
@@ -81,6 +81,15 @@ try {
         } else {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal}
     }
     $performance=Invoke-AdaptivePerformanceCampaign $catalog $store $hardware $deadline $measure
+    if (($EnableHeuristicPilot -or $EnableFunctionalPilot) -and $performance.TraversalFinished) {
+        $reviewMeasure={
+            param($candidate,$probe,$case)
+            if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptivePilotServerIdentity))) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $serverProcessIdentity))) {throw 'PROFILE: server changed before review.'}
+            if ($controlled) {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal -ProfileStart $profileStart -ProfileVerify $profileVerify -ReviewCase $case}
+            else {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal -ReviewCase $case}
+        }
+        Invoke-AdaptiveHeuristicReviews $performance.Qualifications $catalog $store $version $deadline $reviewMeasure
+    }
 } finally {
     foreach ($lock in $locks) {$lock.Dispose()}
 }

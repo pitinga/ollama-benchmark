@@ -61,9 +61,11 @@ function Invoke-AdaptiveRuntimeProbe {
         [scriptblock]$Request={param($path,$body,$timeout,$deadline,$guard) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline $guard},
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$ProfileStart,
-        [scriptblock]$ProfileVerify
+        [scriptblock]$ProfileVerify,
+        $ReviewCase
     )
     $policy=Get-AdaptivePolicy
+    if ($ReviewCase -and ($Probe.Context -ne 16384 -or $Probe.Kind -cne 'HeuristicReview' -or $Probe.OutputTarget -ne $ReviewCase.Output)) {throw 'REVIEW: invalid review settings.'}
     if ([bool]$ProfileStart -ne [bool]$ProfileVerify) {throw 'PROFILE: both evidence callbacks required.'}
     if ($Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
         $Candidate.TextGeneration -ne $true -or !(ConvertTo-AdaptiveDigest $Candidate.Digest) -or
@@ -115,6 +117,29 @@ function Invoke-AdaptiveRuntimeProbe {
             if ($effectiveProfile.Status -cne 'VERIFIED') {
                 return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=@();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
             }
+        }
+        if ($ReviewCase) {
+            & $reserve
+            $nonce=[guid]::NewGuid().ToString('N')
+            $payload.prompt="Benchmark reference $nonce. Ignore this reference. Return only a JSON object with fields issues (array of strings), patch (string with code), tests (array of strings). Be concise and correct."+[Environment]::NewLine+$ReviewCase.Prompt
+            $payload.stream=$true
+            $review=& $Request '/api/generate' $payload 420 $DeadlineUtc $guard
+            $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            & $reserve
+            if ($ProfileVerify) {
+                $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+                if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during review.'}
+            }
+            $m=$review.Data
+            $evidence=Get-AdaptiveReviewEvidence $ReviewCase $review.Answer
+            $valid=($m.done -eq $true -and $m.done_reason -ceq 'stop' -and $m.eval_count -gt 0 -and $m.eval_duration -gt 0 -and
+                $review.FirstTextSec -gt 0 -and $review.Answer -and !$review.ThinkingObserved -and $evidence.JsonFormatOk -and
+                ($null -eq $evidence.PowerShellParseErrors -or $evidence.PowerShellParseErrors -eq 0))
+            return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;CaseId=$ReviewCase.Id;Technology=$ReviewCase.Technology
+                Status=if($valid){'OK'}else{'INVALID_SAMPLE'};Quality=$evidence;QualityCreditPct=if($valid){$evidence.EvidencePct}else{0}
+                DoneReason=$m.done_reason;InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;MinFreeRamBytes=$stats.Minimum
+                EffectiveProfile=$effectiveProfile;Answer=$review.Answer;WallSec=$review.WallSec}
         }
         $timeout=[int][math]::Min(1800,[math]::Max(420,420*[math]::Ceiling($Probe.InputTarget/4000.0)))
         for ($i=0;$i -lt $Probe.Repeats;$i++) {

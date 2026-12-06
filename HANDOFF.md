@@ -303,3 +303,5 @@ Suggested prompt to resume in any new conversation:
 ### Expanded adapter increment
 
 Advanced profile CI passed (47674071006, 47674199665). Added opt-in expanded bundle (six cohorts, 90 tasks) with MBPP+ pinned upstream raw inputs/deserialization/special oracles, MultiPL-E Java compilation + enabled assertions, TypeScript compilation + Node 24. Isolated image recipes and positive/negative Docker controls added. CI pending; real pinned datasets, license checks and image reproducibility remain pending. 16 additional cohorts and 14 heuristics still pending; not ready for Copilot final review.
+
+Original heuristic pilot integrated: all 14 exact original cases and rubric extracted from unchanged V3.7, independent 16K review checkpoints and heuristic summary, no generated-code execution. Explicit EnableHeuristicPilot or EnableFunctionalPilot, same runtime guards and controlled-profile revalidation. Per-case load/unload initially; actual notebook and CI pending.
