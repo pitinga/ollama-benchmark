@@ -11,6 +11,8 @@ function Get-AdaptivePolicy {
         QuickOutputTokens = 64
         ContextSteps = @(2048,4096,8192,16384,32768,65536)
         FunctionalMinContext = 16384
+        CompressionComparisonQuantizations = @('Q3_K_M','Q2_K')
+        ReferenceWeightQuantization = 'Q4_K_M'
         RungTuningMaxAlternatives = 8
         BelowFloorConfirmationMaxAlternatives = 2
         OutputRoot = 'ollama-benchmark-adaptive'
