@@ -43,6 +43,28 @@ def java(root, sources):
     return "PASS" if tests>0 and not skipped and not failures else "FAIL"
 
 
+def groovy(root, sources):
+    deps=Path("/opt/quality/lib")
+    if not list(deps.glob("spock-core-*.jar")) or not list(deps.glob("groovy-*.jar")):
+        raise RuntimeError("Trusted Groovy dependencies unavailable.")
+    cp=str(deps)+"/*"
+    classes=root/"classes"
+    classes.mkdir()
+    if command(["java","-Xmx256m","-cp",cp,"org.codehaus.groovy.tools.FileSystemCompiler",
+                "-d",str(classes),*sources],root):
+        return "FAIL"
+    reports=root/"reports"
+    if command(["java","-ea","-Xmx256m","-cp",str(classes)+":"+cp,
+                "org.junit.platform.console.ConsoleLauncher","execute",
+                "--scan-class-path="+str(classes),"--include-classname=.*(Spec|Test)",
+                "--fail-if-no-tests","--reports-dir",str(reports)],root):
+        return "FAIL"
+    counts=[ET.parse(p).getroot() for p in reports.glob("TEST-*.xml")]
+    tests=sum(int(x.get("tests","0")) for x in counts)
+    failures=sum(int(x.get("failures","0"))+int(x.get("errors","0"))+int(x.get("skipped","0")) for x in counts)
+    return "PASS" if tests>0 and not failures else "FAIL"
+
+
 def node(root, sources, lang):
     deps=Path("/opt/quality/node_modules")
     if not (deps/"jest/bin/jest.js").is_file():
@@ -72,7 +94,7 @@ def node(root, sources, lang):
 def evaluate(payload):
     task, solution=payload["task"],payload["solution"]
     lang=task["language"]
-    if lang not in ("java","javascript","typescript") or not isinstance(solution,str):
+    if lang not in ("java","javascript","typescript","groovy") or not isinstance(solution,str):
         raise ValueError("Unsupported exercise.")
     with tempfile.TemporaryDirectory(dir="/tmp") as folder:
         root=Path(folder)
@@ -85,7 +107,11 @@ def evaluate(payload):
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_text(code,encoding="utf-8")
         sources=list(files)
-        return java(root,sources) if lang=="java" else node(root,sources,lang)
+        if lang=="java":
+            return java(root,sources)
+        if lang=="groovy":
+            return groovy(root,sources)
+        return node(root,sources,lang)
 
 
 try:

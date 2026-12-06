@@ -30,8 +30,9 @@ HERE = Path(__file__).resolve().parent
 SUITES = ("evalplus", "aider-polyglot", "multipl-e")
 EXPANDED_SUITES = SUITES + ("evalplus-mbpp", "multipl-e-java", "multipl-e-typescript")
 EXERCISE_SUITES = tuple(exercise.SUITES)
-EXERCISE_PROFILE_SUITES = EXPANDED_SUITES + EXERCISE_SUITES
-ALL_SUITES = EXERCISE_PROFILE_SUITES + godot.SUITES
+EXERCISE_PROFILE_SUITES = EXPANDED_SUITES + tuple(s for s in EXERCISE_SUITES if s != "exercism-groovy")
+GODOT_PROFILE_SUITES = EXERCISE_PROFILE_SUITES + godot.SUITES
+ALL_SUITES = GODOT_PROFILE_SUITES + ("exercism-groovy",)
 EVALPLUS_SUITES = ("evalplus", "evalplus-mbpp")
 MULTIPLE_SUITES = ("multipl-e", "multipl-e-java", "multipl-e-typescript")
 TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
@@ -142,7 +143,7 @@ def extract_code(task, answer):
     if not isinstance(answer, str) or not answer.strip() or len(answer.encode()) > 256 * 1024:
         return None
     # Only strip a single surrounding fenced block. Never extract arbitrary code from prose.
-    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts|gdscript|gd)?[ \t]*\r?\n(.*?)\r?\n" +
+    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts|gdscript|gd|groovy)?[ \t]*\r?\n(.*?)\r?\n" +
                           chr(96)*3 + r"\s*", answer, re.S)
     code = fenced.group(1) if fenced else answer
     if task["suite"] in MULTIPLE_SUITES:
@@ -665,7 +666,7 @@ def run(args):
     if adaptive and (args.limit != 15 or args.suite):
         raise InfrastructureError("V3.8 initial cohort requires exactly 15 tasks per supported suite.")
     profile = bundle.get("cohort_profile", "initial")
-    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": EXERCISE_PROFILE_SUITES, "expanded-v3": ALL_SUITES}
+    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": EXERCISE_PROFILE_SUITES, "expanded-v3": GODOT_PROFILE_SUITES, "expanded-v4": ALL_SUITES}
     if profile not in profiles:
         raise InfrastructureError("Unknown cohort profile.")
     required = profiles[profile]
@@ -692,6 +693,8 @@ def run(args):
                      "multipl-e-typescript": getattr(args, "ts_image", "ollama-quality-typescript:24")}.get(suite, args.python_image)
             if suite in EXERCISE_SUITES:
                 image = getattr(args, "java_image", "ollama-quality-java:25") if exercise.SUITES[suite] == "java" else getattr(args, "exercise_node_image", "ollama-quality-exercise-node:24")
+            if suite == "exercism-groovy":
+                image = getattr(args,"groovy_image","ollama-quality-groovy:4.0.24")
             if suite in godot.SUITES:
                 image = getattr(args,"godot_image","ollama-quality-godot:4.7.2")
             images[suite] = image_id(image)
@@ -807,6 +810,7 @@ def main():
     p.add_argument("--java-image", default="ollama-quality-java:25")
     p.add_argument("--ts-image", default="ollama-quality-typescript:24")
     p.add_argument("--exercise-node-image", default="ollama-quality-exercise-node:24")
+    p.add_argument("--groovy-image", default="ollama-quality-groovy:4.0.24")
     p.add_argument("--godot-image", default="ollama-quality-godot:4.7.2")
     p.add_argument("--ctx", type=int)
     p.add_argument("--gpu", type=int)

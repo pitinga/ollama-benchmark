@@ -12,12 +12,13 @@ REVISIONS = {
     "javascript": "ed04d5958be1d57da167bd978e271ed5895e89d5",
     "typescript": "73ab2c1b210431092f5a45683a96e2d3fb3012d1",
 }
+GROOVY_REVISION = "7ca9fa68fa02aa27aee182836308dd51baa386e9"
 SUITES = {
     "aider-java": "java", "aider-javascript": "javascript",
     "exercism-java": "java", "exercism-javascript": "javascript",
-    "exercism-typescript": "typescript",
+    "exercism-typescript": "typescript", "exercism-groovy": "groovy",
 }
-EXTENSIONS = {"java": ".java", "javascript": ".js", "typescript": ".ts"}
+EXTENSIONS = {"java": ".java", "javascript": ".js", "typescript": ".ts", "groovy": ".groovy"}
 
 
 def safe_relative(name):
@@ -45,6 +46,8 @@ def enabled_tests(text, lang):
         # Only remove the upstream learning-mode annotation, not arbitrary
         # disabled tests with known incompatibilities.
         return re.sub(r'(?m)^[ \t]*@Disabled\("Remove to run test"\)[ \t]*\r?\n', '', text)
+    if lang == "groovy":
+        return re.sub(r'(?m)^[ \t]*@Ignore[ \t]*\r?\n', '', text)
     return re.sub(r'\b(?:xtest|xit|xdescribe)\s*\(', lambda m: m[0][1:], text)
 
 
@@ -82,9 +85,11 @@ def exercise_tasks(root, revision, suite, git_text, excluded=()):
         source_path = solutions[0]
         # Standard runtime-only test subsets. Do not pretend that omitted
         # type-level or multi-file tasks are part of this protocol.
-        if lang != "java" and ("/" in source_path or any("/" in p for p in tests)):
+        if lang in ("javascript", "typescript") and ("/" in source_path or any("/" in p for p in tests)):
             continue
         if lang == "java" and not all(p.startswith("src/test/java/") for p in tests):
+            continue
+        if lang == "groovy" and not all(p.startswith("src/test/groovy/") for p in tests):
             continue
         prompt = git_text(root, "show", revision+":"+base+".docs/instructions.md")
         if base+".docs/instructions.append.md" in tree:
@@ -94,6 +99,11 @@ def exercise_tasks(root, revision, suite, git_text, excluded=()):
             if not all("@Test" in v or "@ParameterizedTest" in v for v in test_files.values()):
                 continue
             if any(re.search(r"(?m)^\s*@Disabled\b", v) for v in test_files.values()):
+                continue
+        elif lang == "groovy":
+            if not all("Specification" in v for v in test_files.values()):
+                continue
+            if any(re.search(r"(?m)^\s*@(?:Ignore\w*|PendingFeature\w*)\b", v) for v in test_files.values()):
                 continue
         elif any(re.search(r"\b(?:test|it|describe)\.skip\s*\(",v) for v in test_files.values()):
             continue

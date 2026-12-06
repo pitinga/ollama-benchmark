@@ -35,6 +35,7 @@ jobs:
       - run: docker build -f quality/Dockerfile.java -t ollama-quality-java:25 quality
       - run: docker build -f quality/Dockerfile.typescript -t ollama-quality-typescript:24 quality
       - run: docker build -f quality/Dockerfile.exercise-node -t ollama-quality-exercise-node:24 quality
+      - run: docker build -f quality/Dockerfile.groovy -t ollama-quality-groovy:4.0.24 quality
       - name: Build Godot evaluator with official asset digest
         env:
           GH_TOKEN: ${{ github.token }}

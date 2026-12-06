@@ -125,6 +125,7 @@ def main():
     p.add_argument("--exercism-java", type=Path)
     p.add_argument("--exercism-javascript", type=Path)
     p.add_argument("--exercism-typescript", type=Path)
+    p.add_argument("--exercism-groovy", type=Path)
     p.add_argument("--godot", action="store_true", help="Include both 15-task Godot cohorts")
     p.add_argument("--output", type=Path, default=Path("quality-data/tasks.json"))
     args = p.parse_args()
@@ -150,6 +151,11 @@ def main():
             p.error("Godot profile requires preceding expanded-v2 cohorts.")
         tasks.extend(godot.all_tasks())
         bundle["cohort_profile"] = "expanded-v3"
+    if args.exercism_groovy:
+        if bundle.get("cohort_profile") != "expanded-v3":
+            p.error("Groovy profile requires preceding expanded-v3 cohorts.")
+        tasks.extend(exercise.exercise_tasks(args.exercism_groovy, exercise.GROOVY_REVISION, "exercism-groovy", git_text))
+        bundle["cohort_profile"] = "expanded-v4"
     bundle["sha256"] = digest(bundle)
     write_json(args.output, bundle)
     print(f"Prepared {len(tasks)} upstream tasks; SHA256 {bundle['sha256']}")
