@@ -202,8 +202,14 @@ try {
     $evidence=@{Key=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pair));Identity=$pair;Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'}
     $ref=@{Name='one:4b-instruct-q4_K_M';Family='one';Tag='4b-instruct-q4_K_M';Digest=$digest;ParametersB=4;SizeBytes=2GB;Quantization='Q4_K_M';InitialStatus='PENDING';Status='QUALITY_PENDING'
         Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=$digest;PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}};Profiles=@()}
-    $q5=@{Name='one:4b-instruct-q5_K_M';Family='one';Tag='4b-instruct-q5_K_M';Digest=('b'*64);ParametersB=4;SizeBytes=3GB;Quantization='Q5_K_M';InitialStatus='WAITING_Q4_EVIDENCE';Status='WAITING_Q4_EVIDENCE'
-        Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=('b'*64);PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}};Profiles=@()}
+    $manifest=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
+        config=@{digest=('sha256:'+('1'*64));size=128;mediaType='application/vnd.docker.container.image.v1+json'}
+        layers=@(@{digest=('sha256:'+('2'*64));size=3GB;mediaType='application/vnd.ollama.image.model'},
+            @{digest=('sha256:'+('3'*64));size=128;mediaType='application/vnd.ollama.image.license'})}
+    $parsed=ConvertFrom-AdaptiveRegistryManifest $manifest
+    $q5=@{Name='one:4b-instruct-q5_K_M';Family='one';Tag='4b-instruct-q5_K_M';Digest=$parsed.Digest;ParametersB=4;SizeBytes=$parsed.SizeBytes;Quantization='Q5_K_M';InitialStatus='WAITING_Q4_EVIDENCE';Status='WAITING_Q4_EVIDENCE'
+        Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=$parsed.Digest;PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}
+            LocalUseApproved=$true;LicenseDigests=$parsed.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB};Profiles=@()}
     $rows=@($ref,$q5)
     Assert-Equal @(Get-AdaptivePrivateWeightComparisons $rows).Count 1 'one structural pair'
     Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'no Q4 evidence'
@@ -229,7 +235,11 @@ try {
     Resolve-AdaptivePrivateQ5Admissions $root $rows $queueId
     Assert-Equal $q5.Status 'WAITING_Q4_EVIDENCE' 'single completed profile does not authorize Q5'
     $ref.Profiles+=@((New-Q5ReferenceProfile 'q4_0' 3GB))
-    $q5.Candidate=@{Name=$q5.Name;Digest=$q5.Digest;SizeBytes=$q5.SizeBytes}
+    $q5.Candidate=@{Name=$q5.Name;Family=$q5.Family;Tag=$q5.Tag;Digest=$q5.Digest;SizeBytes=$q5.SizeBytes;Quantization='Q5_K_M'
+        Status='REMOTE_REVIEW_REQUIRED';Installed=$false;Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';TextGeneration=$true;ModelFormat='gguf'}
+    . (Join-Path $PSScriptRoot '../adaptive/Hardware.ps1')
+    $hw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedVerified=$false;SharedDiskVolume=$true}
+    Assert-Equal (New-AdaptiveStagingPlan $q5.Candidate $manifest $q5.Review $hw 1GB).Status 'WAITING_Q4_EVIDENCE' 'generic review cannot stage Q5'
     $context=@{Root=$root;Nodes=$rows;QueueIdentity=$queueId}
     Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review)) $true 'no durable permission'
     Assert-Equal $ref.Profiles.Count 2 'two Q4 profile fixtures'
@@ -245,6 +255,9 @@ try {
     Assert-Equal $auth.Sha256 $q5.Q5AuthorizationSha256 'same durable permission'
     $again=Get-AdaptivePrivateQ5Authorization $root $rows $queueId $q5 -Create
     Assert-Equal $again.Sha256 $auth.Sha256 'idempotent resume'
+    Assert-Equal (New-AdaptiveStagingPlan $q5.Candidate $manifest $q5.Review $hw 1GB -ConditionalQ5 $context).Status 'STAGING_ADMITTED' 'durable Q4 evidence authorizes exact Q5 staging plan'
+    $lowRam=@{};foreach($field in $hw.Keys){$lowRam[$field]=$hw[$field]};$lowRam.AvailableRamBytes=2GB
+    Assert-Equal (New-AdaptiveStagingPlan $q5.Candidate $manifest $q5.Review $lowRam 1GB -ConditionalQ5 $context).Status 'RAM_ADMISSION_DEFERRED' 'authorization does not bypass actual RAM guard'
     $wrong=@{Name=$q5.Name;Digest=$q5.Digest;SizeBytes=4GB}
     Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $wrong $q5.Review)) $true 'changed candidate size refused'
     $receipt=Join-Path $root "private-queues/$queueId/q5-authorizations/$($auth.Record.PairKey).json"

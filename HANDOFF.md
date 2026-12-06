@@ -474,3 +474,6 @@ Q5 authorization diagnostic CI 47717087834 still failed constructing the positiv
 
 
 MTP integration CI 47717396749 failed because ordinary mocked runtime tests did not load Advanced.ps1 and the draft-evidence helper was called even for probes without DraftNumPredict. Corrected all new calls to preserve compatibility for non-draft probes; draft probes still require effective evidence. Python unit tests on Windows/Linux in 47717396782 passed. New CI pending.
+
+
+Q5 root cause confirmed in CI 47717579020: headroom was eligible but the structural group Key was empty because Group-Object Key did not resolve the OrderedDictionary entry. Replaced with explicit ordinal dictionary, deterministic key order and explicit duplicate quantization/digest sets. Test now creates a real synthetic manifest digest and verifies generic staging remains blocked, authorized staging succeeds, and actual RAM guard still blocks. New CI pending.

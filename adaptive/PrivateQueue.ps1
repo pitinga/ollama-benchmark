@@ -316,18 +316,24 @@ function Invoke-AdaptivePrivateQueueReclamation {
 
 function Get-AdaptivePrivateWeightComparisons {
     param($Nodes)
-    $eligible=@(foreach($node in $Nodes){
-        $key=Get-AdaptiveReviewedPairKey $node
-        if($key -and $node.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')){
-            [ordered]@{Key=$key;Node=$node}
-        }
-    })
-    foreach($group in @($eligible|Group-Object Key|Sort-Object Name)){
-        $members=@($group.Group|ForEach-Object {$_.Node}|Sort-Object Quantization,Name)
+    # Group-Object Key on an OrderedDictionary does not reliably resolve
+    # the stored Key property. Use an explicit ordinal map.
+    $byPair=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach($memberNode in $Nodes){
+        $pairKey=Get-AdaptiveReviewedPairKey $memberNode
+        if (!$pairKey -or $memberNode.InitialStatus -cnotin @('PENDING','WAITING_Q4_EVIDENCE')){continue}
+        if (!$byPair.ContainsKey($pairKey)){$byPair.Add($pairKey,[Collections.Generic.List[object]]::new())}
+        $byPair[$pairKey].Add($memberNode)
+    }
+    foreach($pairKey in @($byPair.Keys|Sort-Object)){
+        $members=@($byPair[$pairKey].ToArray()|Sort-Object Quantization,Name)
         $refs=@($members|Where-Object {$_.Quantization -ceq 'Q4_K_M'})
-        if ($refs.Count -ne 1 -or @($members|Group-Object Quantization|Where-Object Count -gt 1).Count){continue}
-        if ($members.Count -lt 2 -or @($members|Group-Object Digest|Where-Object Count -gt 1).Count){continue}
-        [ordered]@{Key=$group.Name;Method='GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1';Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'
+        $quantizations=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $digests=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $ambiguous=$false
+        foreach($m in $members){if(!$quantizations.Add($m.Quantization) -or !$digests.Add($m.Digest)){$ambiguous=$true;break}}
+        if ($refs.Count -ne 1 -or $members.Count -lt 2 -or $ambiguous){continue}
+        [ordered]@{Key=$pairKey;Method='GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1';Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'
             ReferenceDigest=$refs[0].Digest;ReferenceName=$refs[0].Name
             Variants=@(foreach($m in $members){[ordered]@{Name=$m.Name;Digest=$m.Digest;Quantization=$m.Quantization;SizeBytes=$m.SizeBytes;Status=$m.Status}})
             IndependentQualificationRequired=$true}
