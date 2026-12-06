@@ -58,7 +58,7 @@ function Invoke-AdaptiveRuntimeProbe {
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [Parameter(Mandatory)][scriptblock]$Admit,
         [Parameter(Mandatory)][scriptblock]$Journal,
-        [scriptblock]$Request={param($path,$body,$timeout,$deadline,$guard) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline $guard},
+        [scriptblock]$Request={param($path,$body,$timeout,$deadline,$guard,$wallBudget=0) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline $guard -GenerationWallBudgetSec $wallBudget},
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$ProfileStart,
         [scriptblock]$ProfileVerify,
@@ -148,7 +148,20 @@ function Invoke-AdaptiveRuntimeProbe {
             $nonce=[guid]::NewGuid().ToString('N')
             $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce
             $payload.stream=$true
-            $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
+            $wallBudget=Get-AdaptiveGenerationWallBudget $Probe.OutputTarget
+            $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard $wallBudget
+            if ($r.Cancelled -eq $true) {
+                if ($r.CancellationReason -cne 'GENERATION_WALL_BUDGET' -or $r.GenerationWallBudgetSec -ne $wallBudget -or
+                    !(Test-AdaptiveGenerationWallBudgetExceeded $r.FirstTextSec $r.WallSec $wallBudget $false) -or $r.Data) {
+                    throw 'WALL_BUDGET: invalid cancellation receipt.'
+                }
+                # Returning inside try still runs the owned-runner cleanup.
+                # If idle or RAM recovery cannot be confirmed, cleanup throws.
+                return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='EARLY_GENERATION_CANCELLED'
+                    Samples=$samples.ToArray();Stable=$false;RetrievalPassed=$false;MinFreeRamBytes=$stats.Minimum
+                    CancellationReason=$r.CancellationReason;CancelledSample=$i+1;CancelledWallSec=$r.WallSec
+                    GenerationWallBudgetSec=$wallBudget;EffectiveProfile=$effectiveProfile}
+            }
             $m=$r.Data
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
             Assert-AdaptiveRunnerProfile $current $Probe $allocation

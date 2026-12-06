@@ -10,9 +10,9 @@ $script:Checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
 $c=@{Name='example:2b';Digest=('a'*64);Installed=$true;Locality='LOCAL_VERIFIED';TextGeneration=$true}
 $p=New-AdaptiveProbe 'probe' 0 8 4096
-$script:loaded=$false;$script:events=[Collections.Generic.List[string]]::new();$script:fail=$false
+$script:loaded=$false;$script:events=[Collections.Generic.List[string]]::new();$script:fail=$false;$script:cancelGeneration=$false
 $request={
-    param($path,$body,$timeout,$deadline,$guard)
+    param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
     if ($guard) {& $guard}
     switch ($path) {
         '/api/tags' {@{Data=@{models=@(@{name=$c.Name;digest=$c.Digest})}}}
@@ -23,6 +23,9 @@ $request={
             if (!$body.prompt) {$script:loaded=$true;$script:events.Add('load');return @{Data=@{done=$true};WallSec=1}}
             if ($script:fail) {throw 'mock transport failure'}
             $script:events.Add('generate')
+            if ($script:cancelGeneration) {
+                return @{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=1;WallSec=2+$wallBudget;GenerationWallBudgetSec=$wallBudget}
+            }
             $answer='valid output';$output=$p.OutputTarget
             if ($p.Kind -eq 'HeuristicReview') {$answer='{"issues":["one"],"patch":"Write-Host 1","tests":["verify"]}'}
             if ($body.prompt -match 'policyCode: POLICY-([a-f0-9]+)') {$answer="POLICY-$($Matches[1]) LAST-$($Matches[1])";$output=24}
@@ -60,6 +63,21 @@ $script:events.Clear()
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true}}
 Assert-Equal $d.EffectiveProfile.EffectiveKvCache 'q8_0' 'verified profile recorded'
 Assert-Equal $d.Status 'OK' 'verified profile measurement'
+Assert-Equal (Get-AdaptiveGenerationWallBudget 64) 40.6 '64-token operational wall budget'
+Assert-Equal (Get-AdaptiveGenerationWallBudget 192) 91.8 '192-token operational wall budget'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded $null 500 40.6 $false) $false 'no prefill cancellation from decode budget'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 41 40.6 $false) $false 'before cap'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 42 40.6 $false) $true 'over cap'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 42 40.6 $true) $false 'completed stream not cancelled'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 100 0 $false) $false 'disabled for other workloads'
+$script:events.Clear();$script:cancelGeneration=$true
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'EARLY_GENERATION_CANCELLED' 'operational cancellation'
+Assert-Equal $d.Samples.Count 0 'no invented samples'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).Prune $false 'cancelled sample never prunes'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).QualityEligible $false 'cancelled sample never qualifies'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,unload,CLEARED' 'owned runner cleaned before continuation'
+$script:cancelGeneration=$false
 $case=Get-AdaptiveReviewCases|Where-Object Id -eq 'powershell'
 $p=New-AdaptiveProbe 'review-powershell' 0 8 16384
 $p.Kind='HeuristicReview';$p.OutputTarget=$case.Output

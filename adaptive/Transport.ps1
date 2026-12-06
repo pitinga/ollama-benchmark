@@ -1,10 +1,17 @@
 #requires -Version 7.2
+function Test-AdaptiveGenerationWallBudgetExceeded {
+    param($FirstTextSec,[double]$ElapsedSec,[double]$BudgetSec,[bool]$FinalReceived)
+    if ($FinalReceived -or $BudgetSec -le 0 -or $null -eq $FirstTextSec -or $FirstTextSec -lt 0 -or $ElapsedSec -lt $FirstTextSec) {return $false}
+    if (![double]::IsFinite([double]$FirstTextSec) -or ![double]::IsFinite($ElapsedSec) -or ![double]::IsFinite($BudgetSec)) {return $false}
+    ($ElapsedSec-$FirstTextSec -gt $BudgetSec)
+}
 # Bounded local-only transport, with no proxy or redirects.
 function Wait-AdaptiveHttpTask {
-    param([System.Threading.Tasks.Task]$Task,[System.Threading.CancellationTokenSource]$Cancellation,[scriptblock]$Guard)
+    param([System.Threading.Tasks.Task]$Task,[System.Threading.CancellationTokenSource]$Cancellation,[scriptblock]$Guard,[scriptblock]$DuringWait)
     while (!$Task.IsCompleted) {
         $Cancellation.Token.ThrowIfCancellationRequested()
         if ($Guard) {& $Guard}
+        if ($DuringWait) {& $DuringWait}
         Start-Sleep -Milliseconds 100
     }
     $Cancellation.Token.ThrowIfCancellationRequested()
@@ -17,7 +24,8 @@ function Invoke-AdaptiveLocalRequest {
         [hashtable]$Body,
         [Parameter(Mandatory)][int]$TimeoutSeconds,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
-        [scriptblock]$Guard
+        [scriptblock]$Guard,
+        [ValidateRange(0,1800)][double]$GenerationWallBudgetSec=0
     )
     $seconds=[math]::Min($TimeoutSeconds,($DeadlineUtc-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0) {throw 'TIME_BUDGET: no request time remaining.'}
@@ -32,6 +40,15 @@ function Invoke-AdaptiveLocalRequest {
     $answer=[Text.StringBuilder]::new();$line=[Text.StringBuilder]::new()
     $first=$null;$thinking=$false;$final=$null;$total=0
     $streaming=($null -ne $Body -and $Body.stream -eq $true)
+    if ($GenerationWallBudgetSec -gt 0 -and (!$streaming -or $Path -cne '/api/generate')) {
+        $req.Dispose();$client.Dispose();$cts.Dispose()
+        throw 'WALL_BUDGET: permitted only for streamed generation.'
+    }
+    $budgetGuard={
+        if (Test-AdaptiveGenerationWallBudgetExceeded $first $watch.Elapsed.TotalSeconds $GenerationWallBudgetSec ($null -ne $final)) {
+            throw [System.OperationCanceledException]::new('ADAPTIVE_GENERATION_WALL_BUDGET')
+        }
+    }
     try {
         if ($null -ne $Body) {$req.Content=[Net.Http.StringContent]::new((ConvertTo-Json -InputObject $Body -Depth 16 -Compress),[Text.Encoding]::UTF8,'application/json')}
         $resp=Wait-AdaptiveHttpTask ($client.SendAsync($req,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token)) $cts $Guard
@@ -40,7 +57,7 @@ function Invoke-AdaptiveLocalRequest {
         $reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true))
         $buffer=[char[]]::new(4096)
         while ($true) {
-            $count=Wait-AdaptiveHttpTask ($reader.ReadAsync($buffer,0,$buffer.Length)) $cts $Guard
+            $count=Wait-AdaptiveHttpTask ($reader.ReadAsync($buffer,0,$buffer.Length)) $cts $Guard $budgetGuard
             if (!$count) {break}
             $total+=$count
             if ($total -gt 4MB) {throw 'HTTP_ERROR: response exceeds character limit.'}
@@ -62,6 +79,7 @@ function Invoke-AdaptiveLocalRequest {
                 }
                 if ($part.done) {$final=$part}
             }
+            & $budgetGuard
         }
         if (!$streaming) {
             $final=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop
@@ -76,6 +94,13 @@ function Invoke-AdaptiveLocalRequest {
         }
         if ($null -eq $final -or ($streaming -and $final.done -ne $true)) {throw 'HTTP_ERROR: missing final metrics.'}
         [pscustomobject]@{Data=$final;Answer=$answer.ToString();ThinkingObserved=$thinking;FirstTextSec=$first;WallSec=$watch.Elapsed.TotalSeconds}
+    } catch {
+        if ($_.Exception -is [System.OperationCanceledException] -and $_.Exception.Message -ceq 'ADAPTIVE_GENERATION_WALL_BUDGET') {
+            # No partial token count, speed or answer is returned as evidence.
+            return [pscustomobject]@{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=$first
+                WallSec=$watch.Elapsed.TotalSeconds;GenerationWallBudgetSec=$GenerationWallBudgetSec}
+        }
+        throw
     } finally {
         $cts.Cancel()
         if ($reader) {$reader.Dispose()} elseif ($stream) {$stream.Dispose()}

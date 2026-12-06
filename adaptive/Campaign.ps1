@@ -146,7 +146,7 @@ function Invoke-AdaptivePerformanceCampaign {
         $candidate.QualityEligible=$qualification.QualityEligible
         $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext
         $candidate.StopReason=$qualification.StopReason
-        $candidate.DeferredProbes=@($qualification.Measurements|Where-Object {$_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED'}).Count
+        $candidate.DeferredProbes=@($qualification.Measurements|Where-Object {$_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED|EARLY_GENERATION_CANCELLED'}).Count
         $results.Add($qualification);$history.Add($candidate.Family)
         foreach ($skipped in @(Get-AdaptivePrunedDescendants $candidate $qualification $queue)) {
             $descendant=$queue|Where-Object {$_.Name -ceq $skipped.Name}|Select-Object -First 1

@@ -12,6 +12,8 @@ function Get-AdaptivePolicy {
         QualityMinTokensPerSecond = 10.0
         MinimumConfirmationSamples = 2
         QuickOutputTokens = 64
+        GenerationWallBudgetMultiplier = 2.0
+        GenerationWallBudgetGraceSec = 15.0
         ContextSteps = @(2048,4096,8192,16384,32768,65536)
         FunctionalMinContext = 16384
         CompressionComparisonQuantizations = @('Q3_K_M','Q2_K')
@@ -124,4 +126,12 @@ function Get-AdaptivePrunedDescendants {
             Quality = $null
         }
     }
+}
+
+function Get-AdaptiveGenerationWallBudget {
+    param([int]$OutputTokens)
+    $p=Get-AdaptivePolicy
+    if ($OutputTokens -notin @(64,192)) {throw 'WALL_BUDGET: unsupported performance workload.'}
+    # Operational wall budget, NOT a proof of API eval_count/eval_duration.
+    [double]($p.GenerationWallBudgetMultiplier*$OutputTokens/$p.PruneBelowTokensPerSecond+$p.GenerationWallBudgetGraceSec)
 }
