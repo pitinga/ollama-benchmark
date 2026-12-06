@@ -132,7 +132,7 @@ function Invoke-AdaptiveRuntimeProbe {
                 $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
                 if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during review.'}
             }
-            if ($ProfileVerify -and !(Test-AdaptiveDraftEvidence $Probe $effectiveProfile 1)){
+            if ($ProfileVerify -and $null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $effectiveProfile 1)){
                 return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=@();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
             }
             $m=$review.Data
@@ -181,7 +181,7 @@ function Invoke-AdaptiveRuntimeProbe {
             $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
             if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during generation.'}
         }
-        if ($ProfileVerify -and !(Test-AdaptiveDraftEvidence $Probe $effectiveProfile $Probe.Repeats)) {
+        if ($ProfileVerify -and $null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $effectiveProfile $Probe.Repeats)) {
             return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=$samples.ToArray();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
         }
         $stable=$true

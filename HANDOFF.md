@@ -471,3 +471,6 @@ Speculative decoding integration (embedded MTP): verified Ollama v0.40.21 llm/ll
 
 
 Q5 authorization diagnostic CI 47717087834 still failed constructing the positive receipt after confirmed headroom. Materialized all downstream evidence before filtering, used distinct candidate/reference variable names and explicit loops to prevent nested PowerShell pipeline dynamic-scope collisions. Added exact key/digest assertions and verbose gate diagnostics. CI pending.
+
+
+MTP integration CI 47717396749 failed because ordinary mocked runtime tests did not load Advanced.ps1 and the draft-evidence helper was called even for probes without DraftNumPredict. Corrected all new calls to preserve compatibility for non-draft probes; draft probes still require effective evidence. Python unit tests on Windows/Linux in 47717396782 passed. New CI pending.

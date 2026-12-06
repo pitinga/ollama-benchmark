@@ -68,7 +68,7 @@ function Get-AdaptivePrivateHeuristicReceipt {
         if ($row.Status -cin @('OK','INVALID_SAMPLE')) {
             if ($row.CaseId -cne $id -or $row.EffectiveProfile.Status -cne 'VERIFIED' -or
                 $row.EffectiveProfile.EffectiveKvCache -cne $Plan.Replay.Cache -or $row.EffectiveProfile.FlashAttention -ne $true -or
-                !(Test-AdaptiveDraftEvidence $Plan.Replay.Probe $row.EffectiveProfile 1)) {throw 'QUALITY: lexical replay profile mismatch.'}
+                ($null -ne $Plan.Replay.Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Plan.Replay.Probe $row.EffectiveProfile 1))) {throw 'QUALITY: lexical replay profile mismatch.'}
             $attempted++
             if ($row.Status -ceq 'OK') {$valid++}
         }
