@@ -43,6 +43,7 @@ function New-AdaptiveStagingPlan {
     $copy=[ordered]@{Locality='LOCAL_VERIFIED';TextGeneration=$true;SizeBytes=$manifest.SizeBytes;Digest=$digest;Installed=$false}
     $admission=Get-AdaptiveHardwareAdmission $copy $Hardware $ContextBufferBytes -AdditionalDiskBytes $AdditionalDiskBytes
     $result.Status=$admission.Status
+    $result.AdditionalDiskBytes=$admission.AdditionalDiskBytes
     if ($admission.Status -cne 'PENDING') {return $result}
     $result.Status='STAGING_ADMITTED'
     $result.ReservedBytes=[long]$manifest.SizeBytes
@@ -186,9 +187,15 @@ function Invoke-AdaptiveStagedDownload {
         $targetDigest=ConvertTo-AdaptiveDigest $Candidate.Digest
         $promotionPath=Assert-AdaptiveStagePath (Join-Path $root "$targetDigest/promotion.json") -MayNotExist
         if ([IO.File]::Exists($promotionPath)) {
-            # No second copy or redownload while a private-store transaction
-            # owns this digest; its lifecycle must be resolved first.
-            return @{Status='PRIVATE_STORE_LIFECYCLE_REQUIRED';ManifestDigest=$targetDigest}
+            $promotion=Read-AdaptiveStageJson $promotionPath
+            $sourceDir=Join-Path $root $targetDigest
+            if ($promotion.State -cne 'REARMED' -or [IO.File]::Exists((Join-Path $sourceDir 'private-eviction.json')) -or
+                [IO.File]::Exists((Join-Path $root "retention-decisions/$targetDigest.json"))) {
+                return @{Status='PRIVATE_STORE_LIFECYCLE_REQUIRED';ManifestDigest=$targetDigest}
+            }
+            # Rearm service must finish and archive the prior eviction before
+            # any new transfer. Staging does not modify the private store.
+            $null=Assert-AdaptivePrivateRearmEvidence $sourceDir $promotion
         }
         $decision=Get-AdaptiveStageRetentionDecision $root $targetDigest
         if ($decision -and $decision.Decision.State -ceq 'REJECTED') {

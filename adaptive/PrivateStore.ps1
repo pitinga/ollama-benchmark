@@ -104,7 +104,7 @@ function Invoke-AdaptivePrivateStorePromotion {
         if ([IO.File]::Exists($journalPath)) {
             $journal=Read-AdaptiveStageJson $journalPath
             if ($journal.Schema -ne 1 -or $journal.ManifestDigest -cne $digest -or $journal.ModelName -cne $layout.ModelName -or
-                $journal.TransactionId -cnotmatch '^[a-f0-9]{32}$' -or $journal.State -cnotin @('INTENT','DONE')) {throw 'STORE: invalid promotion journal.'}
+                $journal.TransactionId -cnotmatch '^[a-f0-9]{32}$' -or $journal.State -cnotin @('INTENT','DONE','REARMED')) {throw 'STORE: invalid promotion journal.'}
         } else {
             if ($receipt.Status -cne 'STAGED_NOT_INSTALLED' -or [IO.Directory]::Exists($layout.Directory) -or [IO.File]::Exists($layout.Directory)) {throw 'STORE: refusing to claim preexisting destination.'}
             foreach($desc in $descriptors) {
@@ -126,6 +126,17 @@ function Invoke-AdaptivePrivateStorePromotion {
         if ($owner.Schema -ne 1 -or $owner.Storage -cne 'PRIVATE_SINGLE_DIGEST' -or $owner.ManifestDigest -cne $digest -or
             $owner.TransactionId -cne $journal.TransactionId -or $owner.ModelName -cne $layout.ModelName) {throw 'STORE: owner identity mismatch.'}
         Assert-AdaptivePrivateStoreTree $layout $manifest
+        if ($journal.State -ceq 'REARMED') {
+            if ($receipt.Status -cne 'STAGED_NOT_INSTALLED' -or [IO.File]::Exists($layout.Manifest) -or
+                @([IO.Directory]::EnumerateFiles($layout.Blobs)).Count) {throw 'STORE: rearmed destination not empty or download incomplete.'}
+            $null=Assert-AdaptivePrivateRearmEvidence $source $journal
+            foreach($desc in $descriptors) {
+                $from=Assert-AdaptiveStagePath (Join-Path $source "sha256-$($desc.Digest)")
+                if ((Get-AdaptiveStagedBlobHash $from $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: rearmed blob mismatch.'}
+            }
+            $journal.State='INTENT';$journal.StartedUtc=[datetime]::UtcNow.ToString('o')
+            Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal) -Replace
+        }
         if ($journal.State -ceq 'INTENT') {
             $receipt.Status='PROMOTION_PENDING'
             Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
@@ -271,5 +282,87 @@ function Invoke-AdaptivePrivateStoreEviction {
         $journal.AfterFreeBytes=[long](& $DiskFreeBytes $root);$journal.ObservedFreeDeltaBytes=$journal.AfterFreeBytes-$journal.BeforeFreeBytes
         Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal) -Replace
         $journal
+    } finally {$lock.Dispose()}
+}
+
+
+function Assert-AdaptivePrivateRearmEvidence {
+    param([string]$Source,$Promotion)
+    if ($Promotion.RearmEvictionSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Promotion.RearmDecisionSha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'STORE: missing rearm history.'}
+    $ep=Assert-AdaptiveStagePath (Join-Path $Source "private-eviction-$($Promotion.RearmEvictionSha256).json")
+    $dp=Assert-AdaptiveStagePath (Join-Path $Source "retention-decision-$($Promotion.RearmDecisionSha256).json")
+    if ((Get-FileHash -LiteralPath $ep -Algorithm SHA256).Hash -ine $Promotion.RearmEvictionSha256 -or
+        (Get-FileHash -LiteralPath $dp -Algorithm SHA256).Hash -ine $Promotion.RearmDecisionSha256) {throw 'STORE: rearm history changed.'}
+    $eviction=Read-AdaptiveStageJson $ep;$decision=Read-AdaptiveStageJson $dp
+    if ($eviction.State -cne 'DONE' -or $eviction.Status -cne 'PRIVATE_STORE_EVICTED' -or
+        $eviction.ManifestDigest -cne $Promotion.ManifestDigest -or $eviction.TransactionId -cne $Promotion.TransactionId -or
+        $eviction.DecisionHash -cne $Promotion.RearmDecisionSha256 -or $decision.ManifestDigest -cne $Promotion.ManifestDigest -or
+        $decision.State -cnotin @('COMPLETED','RETRYABLE') -or $decision.Protected -ne $false) {throw 'STORE: invalid rearm history.'}
+    $eviction
+}
+function Invoke-AdaptivePrivateStoreRearm {
+    param([string]$BenchmarkRoot,[string]$ManifestDigest,[string]$ProtectedModelsDirectory,[datetime]$DeadlineUtc,
+        [scriptblock]$AssertOffline,[scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    # Explicit future work only. A rejected digest is never rearmed.
+    $digest=ConvertTo-AdaptiveDigest $ManifestDigest
+    if (!$digest){throw 'STORE: invalid rearm digest.'}
+    $root=Assert-AdaptiveSeparateStorePath $BenchmarkRoot $ProtectedModelsDirectory
+    $stage=Assert-AdaptiveStagePath (Join-Path $root 'download-staging')
+    $source=Assert-AdaptiveStagePath (Join-Path $stage $digest)
+    $layout=Get-AdaptivePrivateStoreLayout $root $digest
+    $null=Assert-AdaptiveSeparateStorePath $layout.Directory $ProtectedModelsDirectory
+    $lockPath=Assert-AdaptiveStagePath (Join-Path $stage 'staging.lock') -MayNotExist
+    $lock=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        $guard={
+            $offline=& $AssertOffline $layout.ModelsDirectory
+            if ($offline -isnot [bool] -or !$offline -or $DeadlineUtc -le [datetime]::UtcNow -or
+                [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes) {throw 'STORE: rearm safety gate.'}
+        }
+        & $guard
+        $manifest=Get-AdaptiveStageOwnership $source $digest
+        if (!$manifest){throw 'STORE: rearm missing stage ownership.'}
+        $pp=Assert-AdaptiveStagePath (Join-Path $source 'promotion.json')
+        $promotion=Read-AdaptiveStageJson $pp
+        $owner=Read-AdaptiveStageJson $layout.Owner
+        if ($promotion.Schema -ne 1 -or $promotion.ManifestDigest -cne $digest -or $promotion.ModelName -cne $layout.ModelName -or
+            $promotion.TransactionId -cnotmatch '^[a-f0-9]{32}$' -or $promotion.State -cnotin @('DONE','REARMED') -or
+            $owner.Schema -ne 1 -or $owner.Storage -cne 'PRIVATE_SINGLE_DIGEST' -or $owner.ManifestDigest -cne $digest -or
+            $owner.ModelName -cne $layout.ModelName -or $owner.TransactionId -cne $promotion.TransactionId){throw 'STORE: rearm identity mismatch.'}
+        Assert-AdaptivePrivateStoreTree $layout $manifest
+        if ([IO.File]::Exists($layout.Manifest) -or @([IO.Directory]::EnumerateFiles($layout.Blobs)).Count){throw 'STORE: rearm requires empty private model store.'}
+        $ep=Assert-AdaptiveStagePath (Join-Path $source 'private-eviction.json') -MayNotExist
+        $dp=Assert-AdaptiveStagePath (Join-Path $stage "retention-decisions/$digest.json") -MayNotExist
+        if ($promotion.State -ceq 'DONE') {
+            $eviction=Read-AdaptiveStageJson $ep
+            $decision=Get-AdaptiveStageRetentionDecision $stage $digest
+            $receipt=Read-AdaptiveStageJson (Join-Path $source 'staged.json')
+            if (!$decision -or $decision.Decision.State -cnotin @('COMPLETED','RETRYABLE') -or
+                $eviction.Schema -ne 1 -or $eviction.State -cne 'DONE' -or $eviction.Status -cne 'PRIVATE_STORE_EVICTED' -or
+                $eviction.ManifestDigest -cne $digest -or $eviction.TransactionId -cne $promotion.TransactionId -or
+                $eviction.DecisionHash -cne $decision.DecisionHash -or $receipt.Status -cne 'EVICTED_PRIVATE_STORE' -or
+                $receipt.ManifestDigest -cne $digest) {throw 'STORE: rearm requires completed non-rejected eviction.'}
+            $promotion.RearmEvictionSha256=(Get-FileHash -LiteralPath $ep -Algorithm SHA256).Hash.ToLowerInvariant()
+            $promotion.RearmDecisionSha256=$decision.DecisionHash
+            foreach($item in @(@{Path=$ep;Name="private-eviction-$($promotion.RearmEvictionSha256).json";Hash=$promotion.RearmEvictionSha256},
+                @{Path=$dp;Name="retention-decision-$($promotion.RearmDecisionSha256).json";Hash=$promotion.RearmDecisionSha256})){
+                $archive=Assert-AdaptiveStagePath (Join-Path $source $item.Name) -MayNotExist
+                if (![IO.File]::Exists($archive)){Write-AdaptiveAtomicBytes $archive ([IO.File]::ReadAllBytes($item.Path))}
+                if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $item.Hash){throw 'STORE: rearm archive collision.'}
+            }
+            # Durable marker precedes removing either current metadata file.
+            # Crash replay finishes the exact recorded metadata transition.
+            $promotion.State='REARMED';$promotion.RearmedUtc=[datetime]::UtcNow.ToString('o')
+            Write-AdaptiveAtomicBytes $pp (Get-AdaptiveJsonBytes $promotion) -Replace
+        }
+        $null=Assert-AdaptivePrivateRearmEvidence $source $promotion
+        foreach($item in @(@{Path=$ep;Hash=$promotion.RearmEvictionSha256},@{Path=$dp;Hash=$promotion.RearmDecisionSha256})){
+            & $guard
+            if ([IO.File]::Exists($item.Path)) {
+                if ((Get-FileHash -LiteralPath $item.Path -Algorithm SHA256).Hash -ine $item.Hash){throw 'STORE: rearm metadata changed.'}
+                [IO.File]::Delete($item.Path)
+            }
+        }
+        [ordered]@{Status='PRIVATE_STORE_REARMED';ManifestDigest=$digest;TransactionId=$promotion.TransactionId}
     } finally {$lock.Dispose()}
 }

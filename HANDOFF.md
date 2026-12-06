@@ -420,3 +420,6 @@ Private functional integration increment: parent-side bounded stdio broker owns 
 
 
 Private functional result hardening: enforce terminal policy decisions on exit 0, verify parent receipt/hash and selected cohort coverage, reject falsely complete subset, independently confirm idle and RAM recovery after evaluator exit. Pass absolute UTC deadline to Python before any preparation, leaving cleanup time; no second session clock. Synthetic receipt tests cover partial coverage and tampering. CI pending.
+
+
+Private-store rearm increment: non-rejected COMPLETED/RETRYABLE private stores may be rearmed for explicitly needed future work after offline proof, exact ownership, empty verified tree and completed checkpoint-bound eviction. Archive exact eviction and retention decision by hash, persist REARMED promotion marker before removing active metadata; replay idempotently finishes transition. No model weights duplicated; stage accepts redownload only after full rearm, then verifies the same manifest/blobs before moving into the existing private store. Historical checkpoints and transfer ledger preserved. Test synthetic eviction/rearm/redownload/re-promotion. Queue pressure traversal and automatic scheduling still pending; no real inference or deletion of user stores. Prior integration CIs 47703529575 and 47703529570 succeeded. New CI pending.

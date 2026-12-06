@@ -92,6 +92,25 @@ try {
     Assert-Equal (Read-AdaptiveStageJson (Join-Path $b.Directory 'staged.json')).Status 'EVICTED_PRIVATE_STORE' 'eviction receipt'
     $out=Invoke-AdaptivePrivateStoreEviction $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
     Assert-Equal $out.Status 'PRIVATE_STORE_EVICTED' 'idempotent eviction'
+    Assert-Throws {Invoke-AdaptivePrivateStoreRearm $root $b.Digest $protected $deadline {param($models) $false} -FreeBytes $free} 'active server blocks rearm'
+    $out=Invoke-AdaptivePrivateStoreRearm $root $b.Digest $protected $deadline $offline -FreeBytes $free
+    Assert-Equal $out.Status 'PRIVATE_STORE_REARMED' 'completed variant rearmed'
+    Assert-Equal ([IO.File]::Exists($decisionPath)) $false 'old decision archived'
+    Assert-Equal ([IO.File]::Exists((Join-Path $b.Directory 'private-eviction.json'))) $false 'old eviction archived'
+    $again=Invoke-AdaptivePrivateStoreRearm $root $b.Digest $protected $deadline $offline -FreeBytes $free
+    Assert-Equal $again.TransactionId $out.TransactionId 'idempotent rearm'
+    $candidate=@{Name='fixture:q4_K_M';Family='fixture';Tag='q4_K_M';Status='REMOTE_REVIEW_REQUIRED';Installed=$false;Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';TextGeneration=$true;ModelFormat='gguf';Quantization='Q4_K_M';Digest=$b.Digest;SizeBytes=$b.Manifest.SizeBytes}
+    $review=@{ManifestDigest=$b.Digest;LocalUseApproved=$true;LicenseDigests=$b.Manifest.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB}
+    $hw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedVerified=$false}
+    $fetch={param($family,$desc,$path,$until,$guard) [IO.File]::WriteAllBytes($path,$script:fixtureBlobs[$desc.Digest])}
+    $raw=[IO.File]::ReadAllBytes((Join-Path $b.Directory 'manifest.json'))
+    $download=Invoke-AdaptiveStagedDownload $candidate $raw $review $hw 1GB $root $deadline -Fetch $fetch -ResourceGuard {} -DiskFreeBytes $disk
+    Assert-Equal $download.Status 'STAGED_NOT_INSTALLED' 'digest-pinned redownload'
+    $out=Invoke-AdaptivePrivateStorePromotion $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $out.Status 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED' 'promoted after redownload'
+    Assert-Equal @(Get-ChildItem -LiteralPath $bl.Blobs -File).Count 3 'private blobs restored'
+    Assert-Equal ([IO.File]::Exists($evidencePath)) $true 'historical checkpoint untouched'
+    Assert-Equal (Get-FileHash -LiteralPath $bl.Manifest -Algorithm SHA256).Hash.ToLowerInvariant() $b.Digest 'same immutable model'
     Assert-Equal ([IO.File]::Exists((Join-Path $protected 'foreign'))) $true 'user data untouched'
 } finally {
     $testRoot=[IO.Path]::GetDirectoryName($root)
