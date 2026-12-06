@@ -429,3 +429,6 @@ Queue storage integration: before a deferred staged transfer, use exact missing-
 
 
 Queue pressure controls added with synthetic disk readings and exact file-backed performance summaries: complete performance first, quality-pending last, exclude current target, stop on observed free space, durable decision before eviction, and evidence survives eviction. No physical model inference/deletion tested. CI pending.
+
+
+Quality completion reuse increment: previous storage CIs 47706485006, 47706614043 and 47706677951 passed. A parent-verified terminal functional receipt now gets an immutable completion marker keyed by exact raw task bundle and evaluator source hashes, linked to the winning replay/admission and child receipt/summary hashes. Same completed subset can be reused offline without redownload (still not full quality); all 22 exact cohorts, 15 unique tasks each and terminal policy plus lexical completion permit QUALITY_COMPLETED. Queue reconstructs state from verified files, skips preparation for reused terminal receipts, and makes full-quality variants eligible for completed-tier reclamation with linked evidence; pending quality stays last resort. New bundle/source requires reevaluation; no user model mutation. Current queue only, no cross-queue claims. Tests synthetic; live model/Docker validation and final corpus remain pending. New CI pending.

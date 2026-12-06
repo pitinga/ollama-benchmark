@@ -78,12 +78,27 @@ function Get-AdaptivePrivateHeuristicReceipt {
         Cache=$Plan.Replay.Cache;Context=16384;Attempted=$attempted;Valid=$valid;Scheduled=14
         EvidencePct=$model.EvidencePct;ScoreType=$summary.ScoreType;FunctionalComplete=$false}
 }
+function Get-AdaptivePrivateQualityCompletion {
+    param($Plan,[string]$TaskBundle,[string]$RepositoryRoot)
+    if (!$Plan){return}
+    $heuristic=Get-AdaptivePrivateHeuristicReceipt $Plan
+    if (!$heuristic -or $heuristic.Status -cne 'HEURISTIC_COMPLETED'){return}
+    $admission=Write-AdaptivePrivateFunctionalAdmission $Plan
+    $functional=Get-AdaptivePrivateFunctionalCompletion $Plan $admission @{Name='benchmark-model:latest';Digest=$Plan.Replay.ManifestDigest} $TaskBundle $RepositoryRoot
+    if (!$functional){return}
+    $heuristic.FunctionalAdmission=$admission
+    $heuristic.Functional=$functional
+    $heuristic.FunctionalComplete=$functional.Complete -eq $true
+    $heuristic
+}
 function Invoke-AdaptivePrivateHeuristicReplayLocked {
     param([string]$Root,$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
         [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435,
         [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot)
     $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity
     if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
+    $completed=Get-AdaptivePrivateQualityCompletion $plan $TaskBundle $RepositoryRoot
+    if ($completed){return $completed}
     $functionalAdmission=Write-AdaptivePrivateFunctionalAdmission $plan
     $prior=Get-AdaptivePrivateHeuristicReceipt $plan
     if ($prior -and $prior.Status -ceq 'HEURISTIC_COMPLETED' -and (!$TaskBundle -or ![IO.File]::Exists($TaskBundle))) {

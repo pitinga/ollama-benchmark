@@ -182,6 +182,19 @@ function Get-AdaptivePrivateFunctionalResult {
     })
     if ($ExitCode -eq 0 -and @($suites|Where-Object {$_.Decision -cnotin @('COMPLETE','STOPPED_MAXIMUM_BELOW_FLOOR','SUSPENDED_ZERO_FIRST_BLOCK','SUSPENDED_ZERO_RESCUE')}).Count) {throw 'BROKER: policy not terminal.'}
     $selected=@($summary.manifest.selected)
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($task in $selected) {
+        if ($task -isnot [Collections.IList] -or $task.Count -ne 2 -or $task[0] -isnot [string] -or
+            $task[1] -isnot [string] -or [string]::IsNullOrWhiteSpace($task[1]) -or !$seen.Add("$($task[0])|$($task[1])")){throw 'BROKER: invalid or duplicate selected task.'}
+    }
+    foreach($suite in $suites){if(@($selected|Where-Object {$_[0] -ceq $suite.Suite}).Count -ne 15){throw 'BROKER: incorrect selected cohort size.'}}
+    if ($result.cohort_profile -ceq 'expanded-v6') {
+        $expected=@('evalplus','aider-polyglot','multipl-e','evalplus-mbpp','multipl-e-java','multipl-e-typescript',
+            'aider-java','aider-javascript','exercism-java','exercism-javascript','exercism-typescript','exercism-groovy',
+            'godot-llm-bench','godot-mobile','gradle-testkit','swe-polybench-java','swe-polybench-javascript',
+            'swe-polybench-typescript','swe-polybench-python','multi-swe-bench-java','multi-swe-bench-javascript','multi-swe-bench-typescript')
+        if ((@($expected|Sort-Object) -join ',') -cne (@($suites.Suite|Sort-Object) -join ',')){throw 'BROKER: incorrect full cohort set.'}
+    }
     $selectedSuites=@($selected|ForEach-Object {$_[0]}|Sort-Object -Unique)
     if (!$suites.Count -or ($suites.Suite -join ',') -cne ($selectedSuites -join ',') -or $selected.Count -ne (15*$suites.Count) -or
         ($result.cohort_profile -ceq 'expanded-v6' -and $suites.Count -ne 22)) {throw 'BROKER: unexpected functional cohort coverage.'}
@@ -189,6 +202,55 @@ function Get-AdaptivePrivateFunctionalResult {
         Complete=($ExitCode -eq 0 -and $result.cohort_profile -ceq 'expanded-v6' -and $suites.Count -eq 22);Profile=$result.cohort_profile
         Run=$result.run;SummarySha256=$result.summary_sha256;AdmissionSha256=$Admission.AdmissionSha256
         BundleSha256=$summary.manifest.bundle_sha256;Suites=$suites}
+}
+function Get-AdaptivePrivateEvaluatorSourceHash {
+    param([string]$RepositoryRoot)
+    $files=@('run.py','private_replay.py','prepare.py','worker.py','worker.js','adaptive_policy.py','exercise.py','exercise_worker.py',
+        'godot.py','godot_worker.py','godot_upstream.json','godot_mobile.json','gradle_fixtures.py','gradle_worker.py','gradle_fixtures.json',
+        'TestKitHarness.java','swe.py','swe_catalog.py','swe_worker.py','verify_swe.py')
+    $records=@(foreach($name in $files){
+        $path=Assert-AdaptiveStagePath (Join-Path $RepositoryRoot "quality/$name")
+        [ordered]@{Name=$name;Sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+    })
+    Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $records)
+}
+function Get-AdaptivePrivateFunctionalCompletion {
+    param($Plan,$Admission,$Candidate,[string]$TaskBundle,[string]$RepositoryRoot)
+    if (!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return}
+    $bundle=Assert-AdaptiveStagePath $TaskBundle
+    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
+    $prior=Get-AdaptivePrivateFunctionalCompletion $Plan $Admission $Candidate $TaskBundle $RepositoryRoot
+    if ($prior){return $prior}.ToLowerInvariant()
+    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
+    $out=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional/$($Admission.AdmissionSha256)") -MayNotExist
+    $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($bundleHash,$sourceHash))
+    $path=Assert-AdaptiveStagePath (Join-Path $out "completed-$key.json") -MayNotExist
+    if (![IO.File]::Exists($path)){return}
+    $marker=Read-AdaptiveStageJson $path
+    if ($marker.Schema -ne 1 -or $marker.ReplaySha256 -cne $Plan.ReplaySha256 -or
+        $marker.AdmissionSha256 -cne $Admission.AdmissionSha256 -or $marker.BundleFileSha256 -cne $bundleHash -or
+        $marker.EvaluatorSourceSha256 -cne $sourceHash -or $marker.Receipt -cnotmatch '^invocation-[a-f0-9]{32}\.json$' -or
+        $marker.ReceiptSha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'BROKER: invalid completion marker.'}
+    $receipt=Assert-AdaptiveStagePath (Join-Path $out $marker.Receipt)
+    if ((Get-FileHash -LiteralPath $receipt -Algorithm SHA256).Hash -ine $marker.ReceiptSha256){throw 'BROKER: completed receipt changed.'}
+    $result=Get-AdaptivePrivateFunctionalResult $out $receipt $Plan $Admission $Candidate 0
+    if ($result.Status -cne 'FUNCTIONAL_POLICY_FINISHED'){throw 'BROKER: completion marker is not terminal.'}
+    $result.CompletionMarkerSha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $result.BundleFileSha256=$bundleHash
+    $result.Reused=$true
+    $result
+}
+function Write-AdaptivePrivateFunctionalCompletion {
+    param([string]$OutputDirectory,[string]$ReceiptPath,$Plan,$Admission,[string]$BundleFileSha256,[string]$EvaluatorSourceSha256)
+    $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($BundleFileSha256,$EvaluatorSourceSha256))
+    $path=Assert-AdaptiveStagePath (Join-Path $OutputDirectory "completed-$key.json") -MayNotExist
+    $bytes=Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ReplaySha256=$Plan.ReplaySha256;AdmissionSha256=$Admission.AdmissionSha256
+        BundleFileSha256=$BundleFileSha256;EvaluatorSourceSha256=$EvaluatorSourceSha256
+        Receipt=[IO.Path]::GetFileName($ReceiptPath);ReceiptSha256=(Get-FileHash -LiteralPath $ReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()})
+    if ([IO.File]::Exists($path)){throw 'BROKER: completion marker already exists; reuse before launching.'}
+    Write-AdaptiveAtomicBytes $path $bytes
+    (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 function Invoke-AdaptivePrivateFunctionalChild {
     param([string]$Python,[string]$RepositoryRoot,[string]$TaskBundle,$Plan,$Admission,$Candidate,$Probe,[datetime]$DeadlineUtc,
@@ -254,6 +316,11 @@ function Invoke-AdaptivePrivateFunctionalChild {
         if ($code -notin @(0,2)) {return @{Status='FUNCTIONAL_INFRASTRUCTURE_STOP';Complete=$false;ExitCode=$code}}
         if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ine $bundleHash){throw 'BROKER: task bundle changed during execution.'}
         $result=Get-AdaptivePrivateFunctionalResult $out $receiptPath $Plan $Admission $Candidate $code
+        if ((Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot) -cne $sourceHash){throw 'BROKER: evaluator source changed during execution.'}
+        if ($code -eq 0){
+            $result.CompletionMarkerSha256=Write-AdaptivePrivateFunctionalCompletion $out $receiptPath $Plan $Admission $bundleHash $sourceHash
+            $result.BundleFileSha256=$bundleHash
+        }
         $result.GeneratedThisSession=$state.Generated;$result.BatchesThisSession=$state.Batches
         $result
     } finally {

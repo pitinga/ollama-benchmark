@@ -81,12 +81,31 @@ try{
     Assert-Equal $result.Complete $false 'subset never full quality'
     Assert-Equal $result.Suites.Count 3 'three actual cohorts'
     Assert-Equal $result.Suites[0].Unexecuted 10 'unexecuted count'
+    # Parent completion marker is scoped to exact raw bundle and evaluator.
+    $bundle=Join-Path $root 'tasks.json';[IO.File]::WriteAllText($bundle,'fixture bundle')
+    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+    $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $repo
+    $plan.Directory=Join-Path $root 'campaign'
+    $out=Join-Path $plan.Directory "private-functional/$($admission.AdmissionSha256)"
+    $null=[IO.Directory]::CreateDirectory($out)
+    [IO.Directory]::Move($dir,(Join-Path $out $runId))
+    $dir=Join-Path $out $runId;$summaryPath=Join-Path $dir 'summary.json'
+    $receiptPath=Join-Path $out ('invocation-'+('1'*32)+'.json')
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt)
+    $null=Write-AdaptivePrivateFunctionalCompletion $out $receiptPath $plan $admission $bundleHash $sourceHash
+    $cached=Get-AdaptivePrivateFunctionalCompletion $plan $admission $c $bundle $repo
+    Assert-Equal $cached.Reused $true 'terminal subset reused without server'
+    Assert-Equal $cached.Complete $false 'subset still pending full corpus'
+    [IO.File]::AppendAllText($bundle,'changed')
+    Assert-Equal ($null -eq (Get-AdaptivePrivateFunctionalCompletion $plan $admission $c $bundle $repo)) $true 'changed bundle requires evaluation'
+    [IO.File]::WriteAllText($bundle,'fixture bundle')
     $receipt.cohort_profile='expanded-v6'
     Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
-    Assert-Throws {Get-AdaptivePrivateFunctionalResult $root $receiptPath $plan $admission $c 0} 'false full coverage rejected'
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'false full coverage rejected'
     $receipt.cohort_profile='initial'
     Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
     [IO.File]::AppendAllText($summaryPath,' ')
-    Assert-Throws {Get-AdaptivePrivateFunctionalResult $root $receiptPath $plan $admission $c 0} 'tampered receipt rejected'
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'tampered receipt rejected'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Private functional broker controls passed.'

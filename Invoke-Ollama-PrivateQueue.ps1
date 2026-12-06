@@ -67,6 +67,19 @@ try {
             if ($node.Profiles.Count -eq 2) {$node.Status=Get-AdaptivePrivateQueueOutcome $root $node $queueId}
         }
     }
+    $verifyCompletedQuality={
+        param($candidate)
+        $qualityPlan=Get-AdaptivePrivateQualityPlan $root $candidate $queueId
+        Get-AdaptivePrivateQualityCompletion $qualityPlan $TaskBundle $PSScriptRoot
+    }
+    # Reconstruct from file-backed evidence, never trust the old queue label.
+    foreach($node in @($nodes|Where-Object {$_.Status -ceq 'QUALITY_PENDING'})){
+        $completed=& $verifyCompletedQuality $node
+        if ($completed){
+            $node.Quality=$completed
+            if ($completed.FunctionalComplete -eq $true){$node.Status='QUALITY_COMPLETED'}
+        }
+    }
     $save={
         param($queueRows)
         $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
@@ -94,7 +107,7 @@ try {
         Invoke-AdaptivePrivateStoreEviction $root $victim.Digest $ProtectedModelsDirectory $until $offline -AdditionalBytes $bytes
     }
     # Finish previously interrupted owned-store evictions even without pressure.
-    $null=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId '' 0 $deadline $evictForSpace
+    $null=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId '' 0 $deadline $evictForSpace -VerifyCompletedQuality $verifyCompletedQuality
     $prepare={
         param($queueNode,$until)
         Assert-AdaptiveNoOutstandingOwnership $root
@@ -131,7 +144,7 @@ try {
         # and retry at most twice (initial floor then exact missing bytes).
         for($attempt=0;$attempt -lt 2 -and $staged.Status -ceq 'DISK_ADMISSION_DEFERRED';$attempt++){
             $required=if($null -ne $staged.AdditionalDiskBytes){[long]$staged.AdditionalDiskBytes}else{[long]$queueNode.SizeBytes+$fresh.RawBytes.Length+1MB}
-            $reclaimed=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId $queueNode.Digest $required $until $evictForSpace
+            $reclaimed=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId $queueNode.Digest $required $until $evictForSpace -VerifyCompletedQuality $verifyCompletedQuality
             if ($reclaimed.Status -cne 'SPACE_AVAILABLE'){break}
             $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until
         }
@@ -153,6 +166,8 @@ try {
         param($queueNode,$until)
         $qualityPlan=Get-AdaptivePrivateQualityPlan $root $queueNode $queueId
         if ($qualityPlan) {
+            $completed=Get-AdaptivePrivateQualityCompletion $qualityPlan $TaskBundle $PSScriptRoot
+            if ($completed){return $completed}
             $priorQuality=Get-AdaptivePrivateHeuristicReceipt $qualityPlan
             if (!$priorQuality -or $priorQuality.Status -cne 'HEURISTIC_COMPLETED' -or [IO.File]::Exists($TaskBundle)) {
                 $ready=& $prepare $queueNode $until

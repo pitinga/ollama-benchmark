@@ -123,6 +123,7 @@ function Invoke-AdaptivePrivateQueue {
         foreach($qualityNode in @($Nodes|Where-Object {$_.Status -ceq 'QUALITY_PENDING'})) {
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
             $qualityNode.Quality=& $RunQuality $qualityNode $DeadlineUtc
+            if ($qualityNode.Quality.FunctionalComplete -eq $true){$qualityNode.Status='QUALITY_COMPLETED'}
             & $Save $Nodes
         }
     }
@@ -151,6 +152,7 @@ function Invoke-AdaptivePrivateQueue {
             if ($node.Status -ceq 'CONFIRMED_REJECTED') {& $Reject $node $DeadlineUtc}
             elseif ($node.Status -ceq 'QUALITY_PENDING' -and $RunQuality -and $DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
                 $node.Quality=& $RunQuality $node $DeadlineUtc
+                if ($node.Quality.FunctionalComplete -eq $true){$node.Status='QUALITY_COMPLETED'}
             }
         }
         & $Save $Nodes
@@ -225,18 +227,30 @@ function Get-AdaptivePrivateQueueComparison {
 
 
 function Write-AdaptivePrivateQueueRetention {
-    param([string]$Root,$Node,[string]$QueueIdentity)
+    param([string]$Root,$Node,[string]$QueueIdentity,[scriptblock]$VerifyCompletedQuality)
     $outcome=Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity
     # Only complete, hash-verified dual-profile performance is eligible.
     # Quality-pending candidates are last resort: quality checkpoints remain
     # outside the model store and exact replay can resume after redownload.
     if ($outcome -cnotin @('PERFORMANCE_RECORDED','QUALITY_PENDING')) {return}
-    $state=if($outcome -ceq 'PERFORMANCE_RECORDED'){'COMPLETED'}else{'RETRYABLE'}
+    $completedQuality=$null
+    if ($outcome -ceq 'QUALITY_PENDING' -and $Node.Status -ceq 'QUALITY_COMPLETED') {
+        if (!$VerifyCompletedQuality){return}
+        $completedQuality=& $VerifyCompletedQuality $Node
+        if (!$completedQuality -or $completedQuality.FunctionalComplete -ne $true){throw 'QUEUE: complete quality evidence missing.'}
+    }
+    $state=if($outcome -ceq 'PERFORMANCE_RECORDED' -or $completedQuality){'COMPLETED'}else{'RETRYABLE'}
     $directory=Assert-AdaptiveStagePath (Join-Path $Root 'download-staging/retention-decisions') -MayNotExist
     $null=[IO.Directory]::CreateDirectory($directory)
     $evidenceDir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/retention") -MayNotExist
     $null=[IO.Directory]::CreateDirectory($evidenceDir)
-    $bytes=Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Profiles=$Node.Profiles;State=$outcome})
+    $record=[ordered]@{Schema=1;Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Profiles=$Node.Profiles;State=$outcome}
+    if ($completedQuality){
+        $record.State='QUALITY_COMPLETED'
+        $record.Quality=@{ReplaySha256=$completedQuality.ReplaySha256;HeuristicSummarySha256=$completedQuality.SummarySha256
+            FunctionalSummarySha256=$completedQuality.Functional.SummarySha256;CompletionMarkerSha256=$completedQuality.Functional.CompletionMarkerSha256}
+    }
+    $bytes=Get-AdaptiveJsonBytes $record
     $hash=Get-AdaptiveSha256 $bytes
     $relative="private-queues/$QueueIdentity/retention/$hash.json"
     $evidence=Join-Path $Root $relative
@@ -256,12 +270,12 @@ function Write-AdaptivePrivateQueueRetention {
 }
 function Invoke-AdaptivePrivateQueueReclamation {
     param([string]$Root,$Nodes,[string]$QueueIdentity,[string]$ExcludeDigest,[long]$AdditionalBytes,
-        [datetime]$DeadlineUtc,[scriptblock]$Evict,
+        [datetime]$DeadlineUtc,[scriptblock]$Evict,[scriptblock]$VerifyCompletedQuality,
         [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
     if ($AdditionalBytes -lt 0){throw 'QUEUE: invalid disk requirement.'}
     $p=Get-AdaptivePolicy;$floor=[math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)
     $candidates=[Collections.Generic.List[object]]::new()
-    foreach($node in @($Nodes|Where-Object {$_.Digest -and $_.Digest -cne $ExcludeDigest -and $_.Status -cin @('PERFORMANCE_RECORDED','QUALITY_PENDING')})){
+    foreach($node in @($Nodes|Where-Object {$_.Digest -and $_.Digest -cne $ExcludeDigest -and $_.Status -cin @('PERFORMANCE_RECORDED','QUALITY_PENDING','QUALITY_COMPLETED')})){
         if ($node.Digest -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid reclamation digest.'}
         $source=Join-Path $Root "download-staging/$($node.Digest)"
         $promotionPath=Assert-AdaptiveStagePath (Join-Path $source 'promotion.json') -MayNotExist
@@ -274,14 +288,14 @@ function Invoke-AdaptivePrivateQueueReclamation {
             if ($eviction.State -cne 'INTENT'){throw 'QUEUE: invalid eviction state.'}
             $interrupted=$true
         }
-        $candidates.Add([ordered]@{Node=$node;Priority=if($interrupted){0}elseif($node.Status -ceq 'PERFORMANCE_RECORDED'){1}else{2};Interrupted=$interrupted})
+        $candidates.Add([ordered]@{Node=$node;Priority=if($interrupted){0}elseif($node.Status -cin @('PERFORMANCE_RECORDED','QUALITY_COMPLETED')){1}else{2};Interrupted=$interrupted})
     }
     $events=[Collections.Generic.List[object]]::new()
     foreach($candidate in @($candidates.ToArray()|Sort-Object {$_.Priority},{$_.Node.Name})){
         if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(10)){break}
         $free=[long](& $DiskFreeBytes $Root)
         if (!$candidate.Interrupted -and $free -ge $floor -and $AdditionalBytes -le $free-$floor){break}
-        $decision=Write-AdaptivePrivateQueueRetention $Root $candidate.Node $QueueIdentity
+        $decision=Write-AdaptivePrivateQueueRetention $Root $candidate.Node $QueueIdentity $VerifyCompletedQuality
         if (!$decision){if($candidate.Interrupted){throw 'QUEUE: interrupted eviction lacks verified retention decision.'};continue}
         $result=& $Evict $candidate.Node $AdditionalBytes $DeadlineUtc
         if ($result.Status -ceq 'PRIVATE_STORE_EVICTED') {
