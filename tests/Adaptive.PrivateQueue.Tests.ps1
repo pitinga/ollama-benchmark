@@ -118,4 +118,40 @@ try {
     Assert-Equal $comparison.QualityReplayCandidate.Status 'RECORDED_NOT_REPLAYED' 'no quality claim'
     Assert-Equal $comparison.QualityComplete $false 'performance never marks quality complete'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('private-queue-pressure-'+[guid]::NewGuid())
+function New-PressureFixture([string]$Name,[string]$Digest,[bool]$Quality){
+    $digest=$Digest
+    $profiles=if($Quality){@((Make-ComparisonProfile 'q8_0' 12 2GB),(Make-ComparisonProfile 'q4_0' 12 2GB))}else{@((Make-Profile 'q8_0' 6),(Make-Profile 'q4_0' 6))}
+    $dir=Join-Path $root "download-staging/$digest"
+    $null=[IO.Directory]::CreateDirectory($dir)
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'promotion.json') (Get-AdaptiveJsonBytes @{State='DONE'})
+    [ordered]@{Name=$Name;Digest=$digest;Profiles=@($profiles);Status=if($Quality){'QUALITY_PENDING'}else{'PERFORMANCE_RECORDED'}}
+}
+try {
+    $null=[IO.Directory]::CreateDirectory($root)
+    $completed=New-PressureFixture 'z-completed' ('a'*64) $false
+    $pending=New-PressureFixture 'a-pending' ('b'*64) $true
+    $current=New-PressureFixture 'current' ('c'*64) $false
+    $rows=@($pending,$completed,$current)
+    $script:pressureFree=15GB
+    $script:pressureEvents=[Collections.Generic.List[string]]::new()
+    $disk={param($directory) $script:pressureFree}
+    $evict={param($victim,$bytes,$until)
+        $script:pressureEvents.Add($victim.Name)
+        $decision=Get-AdaptiveStageRetentionDecision (Join-Path $root 'download-staging') $victim.Digest
+        Assert-Equal $decision.Decision.State $(if($victim.Name -ceq 'z-completed'){'COMPLETED'}else{'RETRYABLE'}) 'durable decision before unlink'
+        $script:pressureFree+=1GB
+        Write-AdaptiveAtomicBytes (Join-Path $root "download-staging/$($victim.Digest)/private-eviction.json") (Get-AdaptiveJsonBytes @{State='DONE'})
+        @{Status='PRIVATE_STORE_EVICTED'}
+    }
+    $out=Invoke-AdaptivePrivateQueueReclamation $root $rows $queueId $current.Digest 1GB ([datetime]::UtcNow.AddMinutes(5)) $evict -DiskFreeBytes $disk
+    Assert-Equal $out.Status 'SPACE_AVAILABLE' 'pressure cleared'
+    Assert-Equal ($script:pressureEvents -join ',') 'z-completed' 'completed before pending, stop once sufficient'
+    Assert-Equal $completed.StorageStatus 'EVICTED_PRIVATE_STORE' 'storage status recorded'
+    $out=Invoke-AdaptivePrivateQueueReclamation $root $rows $queueId $current.Digest 2GB ([datetime]::UtcNow.AddMinutes(5)) $evict -DiskFreeBytes $disk
+    Assert-Equal $out.Status 'SPACE_AVAILABLE' 'retryable pressure cleared'
+    Assert-Equal ($script:pressureEvents -join ',') 'z-completed,a-pending' 'pending only last resort'
+    Assert-Equal ([IO.File]::Exists((Join-Path $root "download-staging/retention-decisions/$($current.Digest).json"))) $false 'current target never selected'
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $pending $queueId) 'QUALITY_PENDING' 'performance evidence survives storage eviction'
+} finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'
