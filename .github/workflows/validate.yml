@@ -128,6 +128,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.PrivateStore.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive private store tests failed' }
+      - name: Run V3.8 owned server lifecycle controls
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.OwnedServer.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Owned server controls failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -184,3 +189,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version staging retention tests failed' }
           & $exe -NoProfile -File tests/Adaptive.PrivateStore.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version private store tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.OwnedServer.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version owned server controls failed' }

@@ -25,7 +25,8 @@ function Invoke-AdaptiveLocalRequest {
         [Parameter(Mandatory)][int]$TimeoutSeconds,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [scriptblock]$Guard,
-        [ValidateRange(0,1800)][double]$GenerationWallBudgetSec=0
+        [ValidateRange(0,1800)][double]$GenerationWallBudgetSec=0,
+        [ValidateRange(11434,65535)][int]$Port=11434
     )
     $seconds=[math]::Min($TimeoutSeconds,($DeadlineUtc-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0) {throw 'TIME_BUDGET: no request time remaining.'}
@@ -34,7 +35,7 @@ function Invoke-AdaptiveLocalRequest {
     $handler.UseProxy=$false;$handler.AllowAutoRedirect=$false;$handler.UseCookies=$false
     $client=[Net.Http.HttpClient]::new($handler)
     $client.Timeout=[Threading.Timeout]::InfiniteTimeSpan
-    $req=[Net.Http.HttpRequestMessage]::new($(if($null -eq $Body){[Net.Http.HttpMethod]::Get}else{[Net.Http.HttpMethod]::Post}),"http://127.0.0.1:11434$Path")
+    $req=[Net.Http.HttpRequestMessage]::new($(if($null -eq $Body){[Net.Http.HttpMethod]::Get}else{[Net.Http.HttpMethod]::Post}),"http://127.0.0.1:$Port$Path")
     $resp=$null;$reader=$null;$stream=$null
     $watch=[Diagnostics.Stopwatch]::StartNew()
     $answer=[Text.StringBuilder]::new();$line=[Text.StringBuilder]::new()

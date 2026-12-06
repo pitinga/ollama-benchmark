@@ -1,0 +1,172 @@
+#requires -Version 7.2
+# Private server lifecycle. Caller holds campaign locks throughout. No
+# persistent environment changes, no attachment to an existing server.
+function Initialize-AdaptiveOwnedJob {
+    if (!$IsWindows) {throw 'SERVER: owned job requires Windows.'}
+    if (!('AdaptiveBenchmark.OwnedJob' -as [type])) {Add-Type -Path (Join-Path $PSScriptRoot 'OwnedJob.cs')}
+}
+function Get-AdaptivePrivatePortListeners {
+    param([int]$Port)
+    # Query all listening sockets; an empty result is not a swallowed
+    # Get-NetTCPConnection failure.
+    @(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object LocalPort -eq $Port)
+}
+function Assert-AdaptiveOwnedServer {
+    param([Parameter(Mandatory)]$Session)
+    if (!$Session -or $Session.Stopped -or $Session.Wrapper.HasExited -or !$Session.Process -or $Session.Process.HasExited -or
+        !$Session.Job.Contains($Session.Process) -or $Session.Process.StartTime.ToUniversalTime().ToString('o') -cne $Session.StartedUtc) {
+        throw 'SERVER: owned process no longer verified.'
+    }
+    $listeners=@(Get-AdaptivePrivatePortListeners $Session.Port)
+    if (!$listeners.Count -or @($listeners|Where-Object {$_.OwningProcess -ne $Session.Process.Id -or $_.LocalAddress -cne '127.0.0.1'}).Count) {
+        throw 'SERVER: private listener ownership or address changed.'
+    }
+    foreach($file in @($Session.Stdout,$Session.Stderr)){
+        $null=Assert-AdaptiveStagePath $file
+        if ([IO.FileInfo]::new($file).Length -gt 64MB) {throw 'SERVER: log budget exceeded.'}
+    }
+}
+function Invoke-AdaptiveOwnedServerRequest {
+    param([Parameter(Mandatory)]$Session,[string]$Path,[hashtable]$Body,[int]$Timeout,[datetime]$Deadline,
+        [scriptblock]$Guard,[double]$WallBudget=0)
+    Assert-AdaptiveOwnedServer $Session
+    $localGuard={
+        if ($Session.Wrapper.HasExited -or $Session.Process.HasExited -or !$Session.Job.Contains($Session.Process)) {throw 'SERVER: owned process exited.'}
+        if ($Guard) {& $Guard}
+        foreach($file in @($Session.Stdout,$Session.Stderr)){
+            if ([IO.FileInfo]::new($file).Length -gt 64MB) {throw 'SERVER: log budget exceeded.'}
+        }
+    }
+    $response=Invoke-AdaptiveLocalRequest $Path $Body $Timeout $Deadline $localGuard -GenerationWallBudgetSec $WallBudget -Port $Session.Port
+    Assert-AdaptiveOwnedServer $Session
+    $response
+}
+function Stop-AdaptiveOwnedServer {
+    param([Parameter(Mandatory)]$Session)
+    if ($Session.Stopped) {return}
+    # Terminate only the job we created, never by process name or port.
+    # Confirm no descendants remain before exposing an offline receipt.
+    try {
+        if ($Session.Job) {
+            $Session.Job.Terminate()
+            $until=[datetime]::UtcNow.AddSeconds(15)
+            while ($Session.Job.ActiveCount() -gt 0 -and [datetime]::UtcNow -lt $until) {Start-Sleep -Milliseconds 100}
+            if ($Session.Job.ActiveCount() -ne 0) {throw 'SERVER: process tree did not stop.'}
+        }
+        if ($Session.Wrapper -and !$Session.Wrapper.WaitForExit(5000)) {throw 'SERVER: wrapper did not exit.'}
+        if ($Session.Port -and @(Get-AdaptivePrivatePortListeners $Session.Port).Count) {throw 'SERVER: private port still occupied; do not mutate store.'}
+        $Session.Stopped=$true
+        if ($Session.Receipt) {
+            Write-AdaptiveAtomicBytes $Session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='STOPPED';ManifestDigest=$Session.ManifestDigest;Cache=$Session.Cache;Port=$Session.Port;Utc=[datetime]::UtcNow.ToString('o')}) -Replace
+        }
+    } finally {
+        if ($Session.Job) {$Session.Job.Dispose()}
+        if ($Session.Process) {$Session.Process.Dispose()}
+        if ($Session.Wrapper) {$Session.Wrapper.Dispose()}
+        if ($Session.Lease) {$Session.Lease.Dispose()}
+    }
+}
+function Start-AdaptiveOwnedServer {
+    param([Parameter(Mandatory)][string]$BenchmarkRoot,[Parameter(Mandatory)][string]$ManifestDigest,
+        [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
+        [Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    Initialize-AdaptiveOwnedJob
+    $digest=ConvertTo-AdaptiveDigest $ManifestDigest
+    if (!$digest) {throw 'SERVER: invalid manifest digest.'}
+    $root=Assert-AdaptiveSeparateStorePath $BenchmarkRoot $ProtectedModelsDirectory
+    $layout=Get-AdaptivePrivateStoreLayout $root $digest
+    $null=Assert-AdaptiveSeparateStorePath $layout.ModelsDirectory $ProtectedModelsDirectory
+    $exe=Assert-AdaptiveStagePath $OllamaExecutable
+    if ([IO.Path]::GetFileName($exe) -ine 'ollama.exe') {throw 'SERVER: exact Ollama executable required.'}
+    $hash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $leasePath=Assert-AdaptiveStagePath (Join-Path $root 'owned-server.lock') -MayNotExist
+    $lease=[IO.FileStream]::new($leasePath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    $session=[ordered]@{Lease=$lease;Job=$null;Wrapper=$null;Process=$null;Stopped=$false;Port=0;Receipt=$null;ManifestDigest=$digest;Cache=$Cache}
+    $assigned=$false
+    try {
+        if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes) {throw 'SERVER: startup resource/deadline gate.'}
+        if (@(Get-AdaptivePrivatePortListeners $Port).Count) {throw 'SERVER: requested port already occupied; no existing server will be stopped.'}
+        $stage=Join-Path $root "download-staging/$digest"
+        $manifest=Get-AdaptiveStageOwnership $stage $digest
+        if (!$manifest) {throw 'SERVER: missing stage ownership.'}
+        $promotion=Read-AdaptiveStageJson (Join-Path $stage 'promotion.json')
+        $owner=Read-AdaptiveStageJson $layout.Owner
+        $receipt=Read-AdaptiveStageJson (Join-Path $stage 'staged.json')
+        if ($promotion.State -cne 'DONE' -or $promotion.ManifestDigest -cne $digest -or
+            $owner.Storage -cne 'PRIVATE_SINGLE_DIGEST' -or $owner.ManifestDigest -cne $digest -or
+            $owner.TransactionId -cne $promotion.TransactionId -or $receipt.Status -cne 'PROMOTED' -or
+            $receipt.ManifestDigest -cne $digest -or [IO.File]::Exists((Join-Path $stage 'private-eviction.json'))) {throw 'SERVER: private store not eligible for launch.'}
+        Assert-AdaptivePrivateStoreTree $layout $manifest
+        if ((Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash -ine $digest) {throw 'SERVER: named manifest changed.'}
+        $startupGuard={
+            if ($DeadlineUtc -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes) {throw 'SERVER: startup guard.'}
+        }
+        foreach($desc in @($manifest.Descriptors|Group-Object {$_.Digest}|ForEach-Object {$_.Group[0]})) {
+            $path=Assert-AdaptiveStagePath (Join-Path $layout.Blobs "sha256-$($desc.Digest)")
+            if ((Get-AdaptiveStagedBlobHash $path $desc.Bytes $DeadlineUtc $startupGuard) -cne $desc.Digest) {throw 'SERVER: private blob changed.'}
+        }
+        $nonce=[guid]::NewGuid().ToString('N')
+        $directory=Assert-AdaptiveStagePath (Join-Path $root "owned-server-logs/$nonce") -MayNotExist
+        $null=[IO.Directory]::CreateDirectory($directory)
+        $session.Receipt=Join-Path $directory 'session.json'
+        $session.Stdout=Join-Path $directory 'stdout.log';$session.Stderr=Join-Path $directory 'stderr.log'
+        Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='START_INTENT';ManifestDigest=$digest;Cache=$Cache;Port=$Port;ExecutableSha256=$hash})
+        $info=[Diagnostics.ProcessStartInfo]::new()
+        $info.FileName=Join-Path $PSHOME 'pwsh.exe'
+        $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+        foreach($key in @($info.Environment.Keys)){
+            if ($key -match '(?i)^OLLAMA_' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$') {$null=$info.Environment.Remove($key)}
+        }
+        $environment=Get-AdaptiveControlledServerEnvironment $Cache $layout.ModelsDirectory -Port $Port
+        foreach($key in $environment.Keys){$info.Environment[$key]=$environment[$key]}
+        foreach($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'OwnedServerChild.ps1'),'-SessionDirectory',$directory,'-OllamaExecutable',$exe,'-Nonce',$nonce)){$info.ArgumentList.Add($arg)}
+        $session.Job=[AdaptiveBenchmark.OwnedJob]::new()
+        $session.Wrapper=[Diagnostics.Process]::Start($info)
+        # Wrapper is gated; if job assignment fails it never starts Ollama.
+        $session.Job.Assign($session.Wrapper);$assigned=$true
+        $session.Port=$Port
+        Write-AdaptiveAtomicBytes (Join-Path $directory 'launch.gate') ([Text.Encoding]::UTF8.GetBytes($nonce))
+        $until=[datetime]::UtcNow.AddSeconds(45)
+        $childPath=Join-Path $directory 'child.json'
+        while (![IO.File]::Exists($childPath)) {
+            & $startupGuard
+            if ($session.Wrapper.HasExited -or [datetime]::UtcNow -ge $until) {throw 'SERVER: child startup failed.'}
+            Start-Sleep -Milliseconds 100
+        }
+        $child=Read-AdaptiveStageJson $childPath
+        if ($child.Nonce -cne $nonce -or $child.Pid -le 0) {throw 'SERVER: invalid child receipt.'}
+        $session.Process=Get-Process -Id $child.Pid -ErrorAction Stop
+        $session.StartedUtc=$child.StartedUtc
+        if (!$session.Job.Contains($session.Process) -or $session.Process.StartTime.ToUniversalTime().ToString('o') -cne $child.StartedUtc -or
+            $session.Process.Path -ine $exe -or (Get-FileHash -LiteralPath $session.Process.Path -Algorithm SHA256).Hash -ine $hash) {throw 'SERVER: child executable or job identity mismatch.'}
+        while (!@(Get-AdaptivePrivatePortListeners $Port).Count) {
+            & $startupGuard
+            if ($session.Process.HasExited -or [datetime]::UtcNow -ge $until) {throw 'SERVER: listener startup failed.'}
+            Start-Sleep -Milliseconds 200
+        }
+        Assert-AdaptiveOwnedServer $session
+        $version=(Invoke-AdaptiveOwnedServerRequest $session '/api/version' $null 15 $DeadlineUtc $startupGuard).Data.version
+        if ($version -cne '0.40.21') {throw 'SERVER: private store protocol only validated for Ollama 0.40.21.'}
+        $tags=(Invoke-AdaptiveOwnedServerRequest $session '/api/tags' $null 15 $DeadlineUtc $startupGuard).Data.models
+        if (($tags -isnot [array] -and $tags -isnot [Collections.IList]) -or $tags.Count -ne 1 -or
+            $tags[0].name -cne $layout.ModelName -or (ConvertTo-AdaptiveDigest $tags[0].digest) -cne $digest) {throw 'SERVER: private inventory identity mismatch.'}
+        $show=(Invoke-AdaptiveOwnedServerRequest $session '/api/show' @{model=$layout.ModelName} 15 $DeadlineUtc $startupGuard).Data
+        if ($show.remote_model -or $show.remote_host -or $show.details.remote_model -or $show.details.remote_host -or
+            'completion' -cnotin @($show.capabilities) -or 'cloud' -cin @($show.capabilities) -or
+            $show.details.quantization_level -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {throw 'SERVER: private model is not verified local text/allowed weight quantization.'}
+        $running=(Invoke-AdaptiveOwnedServerRequest $session '/api/ps' $null 15 $DeadlineUtc $startupGuard).Data.models
+        if (($running -isnot [array] -and $running -isnot [Collections.IList]) -or $running.Count) {throw 'SERVER: private server not idle.'}
+        $session.Version=$version;$session.ExecutableSha256=$hash;$session.ModelsDirectory=$layout.ModelsDirectory
+        $session.ModelName=$layout.ModelName;$session.Show=$show;$session.RequestedKvCache=$Cache
+        Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='RUNNING_VERIFIED_INVENTORY';ManifestDigest=$digest;Cache=$Cache;Port=$Port;Pid=$session.Process.Id;StartedUtc=$session.StartedUtc;ExecutableSha256=$hash;OllamaVersion=$version}) -Replace
+        $session
+    } catch {
+        # If assignment failed, the gate has not been written. Only this
+        # exact wrapper may be stopped; never touch a foreign listener.
+        if (!$assigned -and $session.Wrapper -and !$session.Wrapper.HasExited) {$session.Wrapper.Kill()}
+        Stop-AdaptiveOwnedServer $session
+        throw
+    }
+}

@@ -90,3 +90,5 @@ V3.8 disk admission uses actual available space on the destination volume and in
 Private staging reclamation is integrated into staged-download disk admission. Only newly registered manifest-owned staging blobs with explicit checkpoint-bound retention decisions can be reclaimed. This does not delete installed Ollama models; live scheduler decision generation and isolated installed-store management remain pending.
 
 Experimental offline private-store promotion moves exact staged blobs into a single-digest isolated Ollama store, without duplicating weights. The synthetic local name is benchmark-model:latest. This module is not yet enabled in the installed-only pilot; real server ownership, API proof and installed-model reclamation remain gates.
+
+Experimental owned-server service uses a separate loopback port (11435), process-local quantized cache settings and a Windows kill-on-close job. It verifies private store inventory and never attaches to an existing desktop server. Not yet integrated into the campaign entry point or validated with real model inference.
