@@ -177,6 +177,18 @@ function Get-AdaptivePrivateFunctionalResult {
         if ($name -cnotmatch '^[a-z0-9-]{1,80}$' -or $row.scheduled -ne 15 -or
             !(Test-AdaptivePrivateBrokerInteger $row.attempted) -or !(Test-AdaptivePrivateBrokerInteger $row.passed) -or
             $row.attempted -lt 0 -or $row.attempted -gt 15 -or $row.passed -lt 0 -or $row.passed -gt $row.attempted){throw 'BROKER: invalid functional counts.'}
+        # Check the arithmetic implied by terminal policy decisions; an
+        # unexecuted cohort cannot be accepted as a completed evaluation.
+        $remaining=15-$row.attempted
+        $validDecision=switch -CaseSensitive ($row.decision){
+            'COMPLETE' {$remaining -eq 0}
+            'STOPPED_MAXIMUM_BELOW_FLOOR' {$remaining -gt 0 -and ($row.passed+$remaining) -lt 7.5}
+            'SUSPENDED_ZERO_FIRST_BLOCK' {$remaining -gt 0 -and $row.attempted -ge 5 -and $row.passed -eq 0 -and ($row.passed+$remaining) -ge 7.5}
+            'SUSPENDED_ZERO_RESCUE' {$remaining -gt 0 -and $row.attempted -ge 10 -and $row.passed -eq 0 -and ($row.passed+$remaining) -ge 7.5}
+            'CONTINUE' {$remaining -gt 0}
+            default {$false}
+        }
+        if (!$validDecision){throw 'BROKER: inconsistent policy decision and counts.'}
         [ordered]@{Suite=$name;Scheduled=15;Attempted=$row.attempted;Passed=$row.passed;Unexecuted=15-$row.attempted
             Decision=$row.decision;LowerBound=[double]$row.passed/15;UpperBound=[double]($row.passed+15-$row.attempted)/15}
     })

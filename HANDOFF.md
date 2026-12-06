@@ -435,3 +435,6 @@ Quality completion reuse increment: previous storage CIs 47706485006, 4770661404
 
 
 Completion follow-up: corrected placement of the child-side pre-launch cache lookup (not recursive in the reader), added exact 22-cohort positive control, duplicate selected-task rejection and changed child-receipt detection. CI pending.
+
+
+Completion controls also verify terminal decisions against attempted/passed arithmetic and reject status-only retention. Mock queue tests confirm verified quality enters completed tier and is not dispatched again. CI pending.

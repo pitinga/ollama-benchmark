@@ -153,5 +153,18 @@ try {
     Assert-Equal ($script:pressureEvents -join ',') 'z-completed,a-pending' 'pending only last resort'
     Assert-Equal ([IO.File]::Exists((Join-Path $root "download-staging/retention-decisions/$($current.Digest).json"))) $false 'current target never selected'
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $pending $queueId) 'QUALITY_PENDING' 'performance evidence survives storage eviction'
+    $finished=New-PressureFixture 'finished-quality' ('d'*64) $true
+    $finished.Status='QUALITY_COMPLETED'
+    Assert-Equal ($null -eq (Write-AdaptivePrivateQueueRetention $root $finished $queueId)) $true 'status alone cannot authorize completed eviction'
+    $verified={param($node) @{FunctionalComplete=$true;ReplaySha256=('1'*64);SummarySha256=('2'*64)
+        Functional=@{SummarySha256=('3'*64);CompletionMarkerSha256=('4'*64)}}}
+    $decision=Write-AdaptivePrivateQueueRetention $root $finished $queueId $verified
+    Assert-Equal $decision.Decision.State 'COMPLETED' 'verified quality enters completed tier'
+    Assert-Equal $decision.Decision.PendingWork $false 'no pending work for full quality'
+    $rows=@(@{Name='quality-complete';Family='one';Status='QUALITY_PENDING';Attempted=$false})
+    $runQuality={param($node,$until) @{Status='HEURISTIC_COMPLETED';FunctionalComplete=$true}}
+    Invoke-AdaptivePrivateQueue $rows ([datetime]::UtcNow.AddMinutes(5)) {throw 'unexpected prepare'} {throw 'unexpected performance'} {} {} {} -RunQuality $runQuality
+    Assert-Equal $rows[0].Status 'QUALITY_COMPLETED' 'terminal quality state'
+    Invoke-AdaptivePrivateQueue $rows ([datetime]::UtcNow.AddMinutes(5)) {throw 'unexpected prepare'} {throw 'unexpected performance'} {} {} {} -RunQuality {throw 'unexpected repeat quality'}
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'

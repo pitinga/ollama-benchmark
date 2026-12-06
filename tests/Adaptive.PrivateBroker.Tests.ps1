@@ -124,6 +124,12 @@ try{
     $full=Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0
     Assert-Equal $full.Complete $true 'all 22 terminal cohorts accepted'
     Assert-Equal $full.Suites.Count 22 'full cohort count'
+    $summary.results['evalplus'].attempted=0
+    Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
+    $receipt.summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'zero attempts cannot justify suspended cohort'
+    $summary.results['evalplus'].attempted=5
     $summary.manifest.selected[1]=$summary.manifest.selected[0]
     Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
     $receipt.summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
