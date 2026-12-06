@@ -80,13 +80,15 @@ function Get-AdaptivePrivateHeuristicReceipt {
 }
 function Invoke-AdaptivePrivateHeuristicReplayLocked {
     param([string]$Root,$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
-        [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435)
+        [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435,
+        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot)
     $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity
     if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
     $functionalAdmission=Write-AdaptivePrivateFunctionalAdmission $plan
     $prior=Get-AdaptivePrivateHeuristicReceipt $plan
-    if ($prior -and $prior.Status -ceq 'HEURISTIC_COMPLETED') {
+    if ($prior -and $prior.Status -ceq 'HEURISTIC_COMPLETED' -and (!$TaskBundle -or ![IO.File]::Exists($TaskBundle))) {
         $prior.FunctionalAdmission=$functionalAdmission
+        $prior.Functional=@{Status="FUNCTIONAL_TASK_BUNDLE_REQUIRED";Complete=$false}
         return $prior
     }
     if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {
@@ -139,11 +141,17 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
             param($candidate,$probe,$case)
             Invoke-AdaptiveRuntimeProbe $candidate $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify -ReviewCase $case
         }
-        Invoke-AdaptiveHeuristicReviews @($plan.Qualification) $catalog $qualityStore $session.Version $DeadlineUtc $reviewMeasure -ReplayEvidenceSha256 $plan.ReplaySha256
+        if (!$prior -or $prior.Status -cne "HEURISTIC_COMPLETED") {
+            Invoke-AdaptiveHeuristicReviews @($plan.Qualification) $catalog $qualityStore $session.Version $DeadlineUtc $reviewMeasure -ReplayEvidenceSha256 $plan.ReplaySha256
+        }
         Write-AdaptiveCampaignReport $qualityStore $plan.Performance $DeadlineUtc $StartedUtc
         $receipt=Get-AdaptivePrivateHeuristicReceipt $plan
         if (!$receipt) {return @{Status='HEURISTIC_RESUMABLE';FunctionalComplete=$false}}
         $receipt.FunctionalAdmission=$functionalAdmission
+        if ($receipt.Status -ceq 'HEURISTIC_COMPLETED') {
+            $receipt.Functional=Invoke-AdaptivePrivateFunctionalChild $Python $RepositoryRoot $TaskBundle $plan $functionalAdmission $catalog.Candidates[0] $plan.Replay.Probe $DeadlineUtc $privateQualityRequest $qualityAdmit $qualityJournal $qualityProfileStart $qualityProfileVerify ('thinking' -cin @($session.Show.capabilities))
+            $receipt.FunctionalComplete=$receipt.Functional.Complete -eq $true
+        }
         $receipt
     } finally {if($session){Stop-AdaptiveOwnedServer $session}}
 }

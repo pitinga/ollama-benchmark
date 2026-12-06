@@ -3,10 +3,11 @@
 param([Parameter(Mandatory)][string]$CatalogPath,[Parameter(Mandatory)][string]$CatalogSha256,
     [Parameter(Mandatory)][string]$ReviewPath,[Parameter(Mandatory)][string]$ReviewSha256,
     [Parameter(Mandatory)][string]$OllamaExecutable,[string]$ProtectedModelsDirectory,
+    [string]$Python="python",[string]$TaskBundle=(Join-Path $PSScriptRoot "quality-data/tasks.json"),
     [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
-foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateQuality')) {
+foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 if (!$ProtectedModelsDirectory) {
@@ -120,7 +121,7 @@ try {
     $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode $queueId}
     $runQuality={
         param($queueNode,$until)
-        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port
+        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot
     }
     Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality
     Write-Host "Reviewed private queue results: $summaryPath"

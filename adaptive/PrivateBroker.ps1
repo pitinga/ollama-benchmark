@@ -154,3 +154,110 @@ function Read-AdaptivePrivateBrokerFrame {
         }
     }
 }
+
+
+function Get-AdaptivePrivateFunctionalResult {
+    param([string]$OutputDirectory,[string]$ReceiptPath,$Plan,$Admission,$Candidate,[int]$ExitCode)
+    $result=Read-AdaptiveStageJson $ReceiptPath
+    if ($result.schema -ne 1 -or $result.admission_sha256 -cne $Admission.AdmissionSha256 -or $result.exit_code -ne $ExitCode -or
+        $result.run -cnotmatch '^[a-f0-9]{64}$' -or $result.summary_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $result.cohort_profile -cnotin @('initial','expanded-v1','expanded-v2','expanded-v3','expanded-v4','expanded-v5','expanded-v6')){throw 'BROKER: invalid child result receipt.'}
+    $summaryPath=Assert-AdaptiveStagePath (Join-Path $OutputDirectory "$($result.run)/summary.json")
+    if ((Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash -ine $result.summary_sha256){throw 'BROKER: child summary changed.'}
+    $summary=Read-AdaptiveStageJson $summaryPath
+    if ($summary.manifest.source.admission_sha256 -cne $Admission.AdmissionSha256 -or
+        $summary.manifest.source.replay_sha256 -cne $Plan.ReplaySha256 -or $summary.manifest.source.transport -cne 'PRIVATE_PARENT_STDIO_V1' -or
+        $summary.manifest.source.effective_kv_cache -cne $Plan.Replay.Cache -or $summary.manifest.source.flash_attention -ne $true -or
+        (ConvertTo-AdaptiveDigest $summary.manifest.digest) -cne (ConvertTo-AdaptiveDigest $Candidate.Digest) -or
+        $summary.manifest.model -cne $Candidate.Name -or $summary.manifest.protocol -cne 'functional-adaptive-v2') {throw 'BROKER: summary not linked to replay.'}
+    Assert-AdaptivePrivateFunctionalOptions $summary.manifest.options $Plan.Replay.Probe
+    if ($summary.manifest.options.Contains('stop')) {throw 'BROKER: unexpected manifest option.'}
+    $suites=@(foreach($name in @($summary.results.Keys|Sort-Object)){
+        $row=$summary.results[$name]
+        if ($name -cnotmatch '^[a-z0-9-]{1,80}$' -or $row.scheduled -ne 15 -or
+            !(Test-AdaptivePrivateBrokerInteger $row.attempted) -or !(Test-AdaptivePrivateBrokerInteger $row.passed) -or
+            $row.attempted -lt 0 -or $row.attempted -gt 15 -or $row.passed -lt 0 -or $row.passed -gt $row.attempted){throw 'BROKER: invalid functional counts.'}
+        [ordered]@{Suite=$name;Scheduled=15;Attempted=$row.attempted;Passed=$row.passed;Unexecuted=15-$row.attempted
+            Decision=$row.decision;LowerBound=[double]$row.passed/15;UpperBound=[double]($row.passed+15-$row.attempted)/15}
+    })
+    $selected=@($summary.manifest.selected)
+    $selectedSuites=@($selected|ForEach-Object {$_[0]}|Sort-Object -Unique)
+    if (!$suites.Count -or ($suites.Suite -join ',') -cne ($selectedSuites -join ',') -or $selected.Count -ne (15*$suites.Count) -or
+        ($result.cohort_profile -ceq 'expanded-v6' -and $suites.Count -ne 22)) {throw 'BROKER: unexpected functional cohort coverage.'}
+    [ordered]@{Status=if($ExitCode -eq 0){'FUNCTIONAL_POLICY_FINISHED'}else{'FUNCTIONAL_RESUMABLE'};ExitCode=$ExitCode
+        Complete=($ExitCode -eq 0 -and $result.cohort_profile -ceq 'expanded-v6' -and $suites.Count -eq 22);Profile=$result.cohort_profile
+        Run=$result.run;SummarySha256=$result.summary_sha256;AdmissionSha256=$Admission.AdmissionSha256
+        BundleSha256=$summary.manifest.bundle_sha256;Suites=$suites}
+}
+function Invoke-AdaptivePrivateFunctionalChild {
+    param([string]$Python,[string]$RepositoryRoot,[string]$TaskBundle,$Plan,$Admission,$Candidate,$Probe,[datetime]$DeadlineUtc,
+        [scriptblock]$Request,[scriptblock]$Admit,[scriptblock]$Journal,[scriptblock]$ProfileStart,[scriptblock]$ProfileVerify,
+        [bool]$ThinkingSupported,[scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    $remaining=($DeadlineUtc-[datetime]::UtcNow).TotalSeconds
+    if ($remaining -lt 180){return @{Status='FUNCTIONAL_TIME_DEFERRED';Complete=$false}}
+    if (!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return @{Status='FUNCTIONAL_TASK_BUNDLE_REQUIRED';Complete=$false}}
+    $bundle=Assert-AdaptiveStagePath $TaskBundle
+    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash
+    $exe=Get-Command $Python -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
+    if (!$exe){return @{Status='FUNCTIONAL_PYTHON_REQUIRED';Complete=$false}}
+    $exePath=Assert-AdaptiveStagePath $exe.Source
+    $admissionPath=Assert-AdaptiveStagePath (Join-Path $Plan.Directory $Admission.File)
+    if ((Get-FileHash -LiteralPath $admissionPath -Algorithm SHA256).Hash -ine $Admission.AdmissionSha256){throw 'BROKER: changed admission.'}
+    $out=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional/$($Admission.AdmissionSha256)") -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($out)
+    $receiptPath=Join-Path $out ("invocation-"+[guid]::NewGuid().ToString('N')+".json")
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$exePath;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true
+    # stderr inherited; stdout carries protocol frames only.
+    $info.StandardInputEncoding=[Text.UTF8Encoding]::new($false)
+    $info.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
+    $info.Environment['PYTHONUTF8']='1'
+    foreach($key in @($info.Environment.Keys)){if($key -match '(?i)^OLLAMA_'){$null=$info.Environment.Remove($key)}}
+    $hours=([math]::Min(12,($remaining-90)/3600)).ToString('R',[cultureinfo]::InvariantCulture)
+    foreach($arg in @('-u',(Join-Path $RepositoryRoot 'quality/run.py'),'--model',$Candidate.Name,'--adaptive-admission',$admissionPath,
+        '--private-broker','--private-result',$receiptPath,'--tasks',$bundle,'--output',$out,'--limit','15','--hours',$hours)){$info.ArgumentList.Add($arg)}
+    Initialize-AdaptiveOwnedJob
+    $job=[AdaptiveBenchmark.OwnedJob]::new();$process=$null;$assigned=$false
+    $state=New-AdaptivePrivateBrokerState
+    $guard={
+        if ($DeadlineUtc -le [datetime]::UtcNow){throw 'BROKER: deadline.'}
+        if ([long](& $FreeBytes) -lt (Get-AdaptivePolicy).EmergencyRamBytes){throw 'BROKER: emergency RAM while waiting for evaluator.'}
+    }
+    try {
+        $process=[Diagnostics.Process]::Start($info)
+        # Child issues /api/ps before any Docker operation; no reply until
+        # assigned to its own kill-on-close job.
+        $job.Assign($process);$assigned=$true
+        while($true) {
+            $frame=Read-AdaptivePrivateBrokerFrame $process.StandardOutput $DeadlineUtc $guard
+            if ($null -eq $frame){break}
+            $data=Invoke-AdaptivePrivateBrokerFrame $frame $state $Candidate $Probe $Plan.Replay.Cache $DeadlineUtc $Request $Admit $Journal $ProfileStart $ProfileVerify $ThinkingSupported -FreeBytes $FreeBytes
+            $response=ConvertTo-Json -InputObject @{schema=1;id=$frame.id;ok=$true;data=$data} -Depth 32 -Compress
+            if ([Text.Encoding]::UTF8.GetByteCount($response) -ge 8MB){throw 'BROKER: response too large.'}
+            $write=$process.StandardInput.WriteLineAsync($response)
+            while(!$write.IsCompleted){& $guard;Start-Sleep -Milliseconds 100}
+            $write.GetAwaiter().GetResult()
+            $flush=$process.StandardInput.FlushAsync()
+            while(!$flush.IsCompleted){& $guard;Start-Sleep -Milliseconds 100}
+            $flush.GetAwaiter().GetResult()
+        }
+        if (!$process.WaitForExit(5000) -or $state.Owned -or $job.ActiveCount() -ne 0){throw 'BROKER: evaluator did not exit idle.'}
+        $code=$process.ExitCode
+        if ($code -notin @(0,2)) {return @{Status='FUNCTIONAL_INFRASTRUCTURE_STOP';Complete=$false;ExitCode=$code}}
+        if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ine $bundleHash){throw 'BROKER: task bundle changed during execution.'}
+        $result=Get-AdaptivePrivateFunctionalResult $out $receiptPath $Plan $Admission $Candidate $code
+        $result.GeneratedThisSession=$state.Generated;$result.BatchesThisSession=$state.Batches
+        $result
+    } finally {
+        # No further inference after failure. Enclosing owner stops Ollama;
+        # an unresolved runner intent intentionally requires explicit review.
+        if ($process -and !$assigned -and !$process.HasExited){$process.Kill()}
+        $job.Dispose()
+        if ($process){$process.Dispose()}
+        if ($state.Owned){
+            $null=& $Journal 'REVIEW_REQUIRED' $Candidate $Probe
+            throw 'BROKER: outstanding runner intent; enclosing server must stop and explicit review is required.'
+        }
+    }
+}

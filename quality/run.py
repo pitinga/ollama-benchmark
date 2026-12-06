@@ -834,6 +834,11 @@ def run(args):
             result = adaptive_batches(tasks, records, campaign, manifest, args, options, model_digest,
                                       capabilities, images, deadline, save_summary)
             print("Results:", campaign / "summary.json")
+            if private:
+                summary_path = campaign / "summary.json"
+                write_json(args.private_result, {"schema": 1, "admission_sha256": provenance["admission_sha256"],
+                           "run": campaign.name, "summary_sha256": hashlib.sha256(summary_path.read_bytes()).hexdigest(),
+                           "exit_code": result, "cohort_profile": profile})
             return result
         for task in tasks:
             identity = (task["suite"], task["id"])
@@ -884,6 +889,7 @@ def main():
     p.add_argument("--limit", type=int, help="Tasks per suite; adaptive 15, legacy 5; legacy 0 selects all")
     p.add_argument("--adaptive-admission", type=Path, help="Trusted local V3.8 qualification evidence")
     p.add_argument("--private-broker", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--private-result", type=Path, help=argparse.SUPPRESS)
     p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
     p.add_argument("--hardware-output", type=Path, default=Path("ollama-benchmark-overnight"))
     p.add_argument("--output", type=Path, default=Path("quality-results"))
@@ -914,9 +920,11 @@ def main():
             or not 0 < args.hours <= 12):
         p.error("Invalid limits or repeated suite.")
     original_stdout = sys.stdout
+    if args.private_result and not args.private_broker:
+        p.error("Private result requires broker mode.")
     if args.private_broker:
-        if not args.adaptive_admission:
-            p.error("Private broker requires adaptive admission.")
+        if not args.adaptive_admission or not args.private_result:
+            p.error("Private broker requires adaptive admission and result receipt.")
         _PRIVATE_BROKER = private_replay.Broker(sys.stdin.buffer, original_stdout.buffer)
         # Protocol frames alone use stdout. Human-readable output goes to stderr.
         sys.stdout = sys.stderr
