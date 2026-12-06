@@ -313,3 +313,8 @@ Shared exercise adapter added (Aider Java/JS and Exercism Java/JS/TS), pinned co
 Godot increment: 15 pinned MIT upstream cases (vendored data/license) + 15 original mobile fixtures, shared Godot 4.7.2 headless evaluator, official release asset digest build and all 30 positive/negative CI controls. Custom cases reuse headless checks rather than GUT/GdUnit4 to minimize dependencies. 13/22 cohorts; CI pending.
 
 Groovy increment: pinned Exercism Groovy track at 7ca9fa68fa02aa27aee182836308dd51baa386e9, single-source tasks with learning-mode @Ignore removed, Groovy 4.0.24 / Spock 2.3 / Java 21 isolated evaluator. Expanded-v4 covers 14 cohorts (210 functional tasks), opt-in with --exercism-groovy after the preceding profile. Synthetic positive/negative controls added; actual upstream preparation and CI remain validation gates. Eight cohorts remain (Gradle and seven repository-level SWE cohorts). Java 21 is an evaluator dependency for this older Groovy track, not a change to the benchmark runtime.
+
+
+## Current final-review gate
+
+See [V3.8 review checklist](docs/V3.8-REVIEW-CHECKLIST.md) for the current scope, validation status and blockers. The active draft PR #3 has 14 of 22 functional adapters and all 14 original heuristic fixtures implemented; full dataset and live hardware validation remain open. Do not request final Copilot review or merge until the software acceptance gate is met.
