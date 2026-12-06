@@ -42,7 +42,7 @@ function New-AdaptivePrivateQueue {
         }
         $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
             Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
-            Candidate=$item;Review=$review;Attempted=$false;Quality=$null})
+            Candidate=$item;Review=$review;Attempted=$false;Quality=$null;StorageStatus=$null})
     }
     # Unknown review digests cannot silently authorize a future catalog.
     foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
@@ -221,4 +221,75 @@ function Get-AdaptivePrivateQueueComparison {
             }else{$null}}
     })
     [ordered]@{Method='BEST_MEASURED_PROFILE_BY_CONTEXT_V1';Rungs=$rungs;QualityReplayCandidate=(@($rungs|Where-Object Context -eq $policy.FunctionalMinContext)|Select-Object -First 1).QualityReplayCandidate;QualityComplete=$false}
+}
+
+
+function Write-AdaptivePrivateQueueRetention {
+    param([string]$Root,$Node,[string]$QueueIdentity)
+    $outcome=Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity
+    # Only complete, hash-verified dual-profile performance is eligible.
+    # Quality-pending candidates are last resort: quality checkpoints remain
+    # outside the model store and exact replay can resume after redownload.
+    if ($outcome -cnotin @('PERFORMANCE_RECORDED','QUALITY_PENDING')) {return}
+    $state=if($outcome -ceq 'PERFORMANCE_RECORDED'){'COMPLETED'}else{'RETRYABLE'}
+    $directory=Assert-AdaptiveStagePath (Join-Path $Root 'download-staging/retention-decisions') -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $evidenceDir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/retention") -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($evidenceDir)
+    $bytes=Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Profiles=$Node.Profiles;State=$outcome})
+    $hash=Get-AdaptiveSha256 $bytes
+    $relative="private-queues/$QueueIdentity/retention/$hash.json"
+    $evidence=Join-Path $Root $relative
+    if (![IO.File]::Exists($evidence)){Write-AdaptiveAtomicBytes $evidence $bytes}
+    if ((Get-FileHash -LiteralPath $evidence -Algorithm SHA256).Hash -ine $hash){throw 'QUEUE: retention evidence changed.'}
+    $path=Join-Path $directory "$($Node.Digest).json"
+    if ([IO.File]::Exists($path)) {
+        $old=Get-AdaptiveStageRetentionDecision (Join-Path $Root 'download-staging') $Node.Digest
+        # Never overwrite manual protection or another campaign's decision.
+        if (!$old -or $old.Decision.State -cne $state -or $old.Decision.CheckpointSha256 -cne $hash){return}
+        return $old
+    }
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ManifestDigest=$Node.Digest;Storage='PRIVATE_STAGING_ONLY'
+        State=$state;Protected=$false;PendingWork=($state -ceq 'RETRYABLE');Resumable=($state -ceq 'RETRYABLE')
+        Noncompetitive=$false;LastUsedUtc=[datetime]::UtcNow.ToString('o');CheckpointPath=$relative;CheckpointSha256=$hash}))
+    Get-AdaptiveStageRetentionDecision (Join-Path $Root 'download-staging') $Node.Digest
+}
+function Invoke-AdaptivePrivateQueueReclamation {
+    param([string]$Root,$Nodes,[string]$QueueIdentity,[string]$ExcludeDigest,[long]$AdditionalBytes,
+        [datetime]$DeadlineUtc,[scriptblock]$Evict,
+        [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
+    if ($AdditionalBytes -lt 0){throw 'QUEUE: invalid disk requirement.'}
+    $p=Get-AdaptivePolicy;$floor=[math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)
+    $candidates=[Collections.Generic.List[object]]::new()
+    foreach($node in @($Nodes|Where-Object {$_.Digest -and $_.Digest -cne $ExcludeDigest -and $_.Status -cin @('PERFORMANCE_RECORDED','QUALITY_PENDING')})){
+        if ($node.Digest -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid reclamation digest.'}
+        $source=Join-Path $Root "download-staging/$($node.Digest)"
+        $promotionPath=Assert-AdaptiveStagePath (Join-Path $source 'promotion.json') -MayNotExist
+        if (![IO.File]::Exists($promotionPath) -or (Read-AdaptiveStageJson $promotionPath).State -cne 'DONE'){continue}
+        $evictionPath=Assert-AdaptiveStagePath (Join-Path $source 'private-eviction.json') -MayNotExist
+        $interrupted=$false
+        if ([IO.File]::Exists($evictionPath)) {
+            $eviction=Read-AdaptiveStageJson $evictionPath
+            if ($eviction.State -ceq 'DONE'){continue}
+            if ($eviction.State -cne 'INTENT'){throw 'QUEUE: invalid eviction state.'}
+            $interrupted=$true
+        }
+        $candidates.Add([ordered]@{Node=$node;Priority=if($interrupted){0}elseif($node.Status -ceq 'PERFORMANCE_RECORDED'){1}else{2};Interrupted=$interrupted})
+    }
+    $events=[Collections.Generic.List[object]]::new()
+    foreach($candidate in @($candidates.ToArray()|Sort-Object {$_.Priority},{$_.Node.Name})){
+        if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(10)){break}
+        $free=[long](& $DiskFreeBytes $Root)
+        if (!$candidate.Interrupted -and $free -ge $floor -and $AdditionalBytes -le $free-$floor){break}
+        $decision=Write-AdaptivePrivateQueueRetention $Root $candidate.Node $QueueIdentity
+        if (!$decision){if($candidate.Interrupted){throw 'QUEUE: interrupted eviction lacks verified retention decision.'};continue}
+        $result=& $Evict $candidate.Node $AdditionalBytes $DeadlineUtc
+        if ($result.Status -ceq 'PRIVATE_STORE_EVICTED') {
+            $candidate.Node.StorageStatus='EVICTED_PRIVATE_STORE'
+            $events.Add($result)
+        }
+    }
+    $free=[long](& $DiskFreeBytes $Root)
+    [ordered]@{Status=if($free -ge $floor -and $AdditionalBytes -le $free-$floor){'SPACE_AVAILABLE'}else{'DISK_ADMISSION_DEFERRED'}
+        FreeBytes=$free;Events=$events.ToArray()}
 }

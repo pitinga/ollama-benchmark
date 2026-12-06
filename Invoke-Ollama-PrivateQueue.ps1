@@ -71,7 +71,7 @@ try {
         param($queueRows)
         $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
-            Quality=$row.Quality;Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
+            Quality=$row.Quality;StorageStatus=$row.StorageStatus;Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
             GlobalCoverageComplete=$false;QualityComplete=$false;UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows})) -Replace
     }
@@ -87,6 +87,14 @@ try {
     }
     # Recover interrupted/unfinished rejection cleanup before new downloads.
     foreach($node in @($nodes|Where-Object {$_.Status -ceq 'CONFIRMED_REJECTED'})){& $reject $node $deadline}
+    $evictForSpace={
+        param($victim,$bytes,$until)
+        Assert-AdaptiveNoOutstandingOwnership $root
+        if (!(& $offline $null)){throw 'QUEUE: private server must be offline before reclamation.'}
+        Invoke-AdaptivePrivateStoreEviction $root $victim.Digest $ProtectedModelsDirectory $until $offline -AdditionalBytes $bytes
+    }
+    # Finish previously interrupted owned-store evictions even without pressure.
+    $null=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId '' 0 $deadline $evictForSpace
     $prepare={
         param($queueNode,$until)
         Assert-AdaptiveNoOutstandingOwnership $root
@@ -94,8 +102,20 @@ try {
         $stageDir=Join-Path $root "download-staging/$($queueNode.Digest)"
         $promotionPath=Join-Path $stageDir 'promotion.json'
         if ([IO.File]::Exists($promotionPath)) {
-            if ([IO.File]::Exists((Join-Path $stageDir 'private-eviction.json'))) {return @{Status='PRIVATE_STORE_LIFECYCLE_REQUIRED'}}
-            return @{Status='READY'}
+            $promotion=Read-AdaptiveStageJson $promotionPath
+            $evictionPath=Join-Path $stageDir 'private-eviction.json'
+            if ([IO.File]::Exists($evictionPath) -and $promotion.State -cne 'REARMED') {
+                $eviction=Read-AdaptiveStageJson $evictionPath
+                if ($eviction.State -ceq 'INTENT') {
+                    $null=Invoke-AdaptivePrivateStoreEviction $root $queueNode.Digest $ProtectedModelsDirectory $until $offline
+                }
+                $null=Invoke-AdaptivePrivateStoreRearm $root $queueNode.Digest $ProtectedModelsDirectory $until $offline
+            } elseif ($promotion.State -ceq 'REARMED') {
+                $null=Invoke-AdaptivePrivateStoreRearm $root $queueNode.Digest $ProtectedModelsDirectory $until $offline
+            } elseif ($promotion.State -cin @('DONE','INTENT')) {
+                $queueNode.StorageStatus='PRIVATE_STORE_PRESENT'
+                return @{Status='READY'}
+            } else {throw 'QUEUE: unexpected promotion state.'}
         }
         # Resolve the tag again, then refuse any change of immutable digest
         # or size. Native Ollama pull is intentionally not used.
@@ -106,7 +126,17 @@ try {
         $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
             ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
         $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until
+        # First staging tries exact missing bytes and staging reclamation.
+        # Only then reclaim installed private stores. Recheck real disk space
+        # and retry at most twice (initial floor then exact missing bytes).
+        for($attempt=0;$attempt -lt 2 -and $staged.Status -ceq 'DISK_ADMISSION_DEFERRED';$attempt++){
+            $required=if($null -ne $staged.AdditionalDiskBytes){[long]$staged.AdditionalDiskBytes}else{[long]$queueNode.SizeBytes+$fresh.RawBytes.Length+1MB}
+            $reclaimed=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId $queueNode.Digest $required $until $evictForSpace
+            if ($reclaimed.Status -cne 'SPACE_AVAILABLE'){break}
+            $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until
+        }
         if ($staged.Status -cne 'STAGED_NOT_INSTALLED') {return @{Status=$staged.Status}}
+        $queueNode.StorageStatus='STAGED_NOT_INSTALLED'
         @{Status='READY'}
     }
     $run={
@@ -121,6 +151,17 @@ try {
     $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode $queueId}
     $runQuality={
         param($queueNode,$until)
+        $qualityPlan=Get-AdaptivePrivateQualityPlan $root $queueNode $queueId
+        if ($qualityPlan) {
+            $priorQuality=Get-AdaptivePrivateHeuristicReceipt $qualityPlan
+            if (!$priorQuality -or $priorQuality.Status -cne 'HEURISTIC_COMPLETED' -or [IO.File]::Exists($TaskBundle)) {
+                $ready=& $prepare $queueNode $until
+                if ($ready.Status -cne 'READY'){return @{Status=$ready.Status;FunctionalComplete=$false}}
+                $promoted=Invoke-AdaptivePrivateStorePromotion $root $queueNode.Digest $ProtectedModelsDirectory $until $offline
+                if ($promoted.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){return @{Status=$promoted.Status;FunctionalComplete=$false}}
+                $queueNode.StorageStatus='PRIVATE_STORE_PRESENT'
+            }
+        }
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot
     }
     Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality

@@ -298,6 +298,14 @@ function Assert-AdaptivePrivateRearmEvidence {
         $eviction.ManifestDigest -cne $Promotion.ManifestDigest -or $eviction.TransactionId -cne $Promotion.TransactionId -or
         $eviction.DecisionHash -cne $Promotion.RearmDecisionSha256 -or $decision.ManifestDigest -cne $Promotion.ManifestDigest -or
         $decision.State -cnotin @('COMPLETED','RETRYABLE') -or $decision.Protected -ne $false) {throw 'STORE: invalid rearm history.'}
+    # Archived decision still has to point to surviving evidence outside staging.
+    $relative=[string]$decision.CheckpointPath
+    if ($relative -cnotmatch '^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$' -or
+        @($relative.Split('/')|Where-Object {$_ -in @('.','..')}).Count -or $relative.Split('/')[0] -ieq 'download-staging' -or
+        $decision.CheckpointSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'STORE: invalid archived checkpoint identity.'}
+    $base=[IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($Source))
+    $evidence=Assert-AdaptiveStagePath (Join-Path $base $relative)
+    if ((Get-FileHash -LiteralPath $evidence -Algorithm SHA256).Hash -ine $decision.CheckpointSha256){throw 'STORE: archived checkpoint changed.'}
     $eviction
 }
 function Invoke-AdaptivePrivateStoreRearm {
