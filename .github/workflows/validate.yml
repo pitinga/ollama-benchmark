@@ -133,6 +133,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.OwnedServer.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Owned server controls failed' }
+      - name: Run V3.8 reviewed private queue tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.PrivateQueue.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Private queue tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -191,3 +196,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version private store tests failed' }
           & $exe -NoProfile -File tests/Adaptive.OwnedServer.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version owned server controls failed' }
+          & $exe -NoProfile -File tests/Adaptive.PrivateQueue.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version private queue tests failed' }

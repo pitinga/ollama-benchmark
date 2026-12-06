@@ -1,0 +1,118 @@
+#requires -Version 7.2
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$CatalogPath,[Parameter(Mandatory)][string]$CatalogSha256,
+    [Parameter(Mandatory)][string]$ReviewPath,[Parameter(Mandatory)][string]$ReviewSha256,
+    [Parameter(Mandatory)][string]$OllamaExecutable,[string]$ProtectedModelsDirectory,
+    [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12)
+$ErrorActionPreference='Stop'
+if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
+foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue')) {
+    . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
+}
+if (!$ProtectedModelsDirectory) {
+    $ProtectedModelsDirectory=$env:OLLAMA_MODELS
+    if (!$ProtectedModelsDirectory) {$ProtectedModelsDirectory=[Environment]::GetEnvironmentVariable('OLLAMA_MODELS','User')}
+    if (!$ProtectedModelsDirectory) {$ProtectedModelsDirectory=[Environment]::GetEnvironmentVariable('OLLAMA_MODELS','Machine')}
+    if (!$ProtectedModelsDirectory) {$ProtectedModelsDirectory=Join-Path $HOME '.ollama/models'}
+}
+$ProtectedModelsDirectory=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($ProtectedModelsDirectory))
+$root=Assert-AdaptiveSeparateStorePath (Join-Path $PSScriptRoot 'ollama-benchmark-adaptive') $ProtectedModelsDirectory
+$started=[datetime]::UtcNow;$deadline=$started.AddHours($Hours)
+$catalog=Read-AdaptiveRemoteCatalog $CatalogPath $CatalogSha256 '0.40.21'
+$null=Assert-AdaptiveStagePath $ReviewPath
+if ($ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $ReviewPath -Algorithm SHA256).Hash -ine $ReviewSha256) {throw 'QUEUE: review snapshot digest mismatch.'}
+$reviews=Read-AdaptiveStageJson $ReviewPath
+if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot not bound to catalog.'}
+$nodes=New-AdaptivePrivateQueue $catalog $reviews
+$locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+try {
+    Assert-AdaptiveNoOutstandingOwnership $root
+    $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}
+    if (!(& $offline $null)) {throw 'QUEUE: prior server or listener requires review.'}
+    $exe=Assert-AdaptiveStagePath $OllamaExecutable
+    if ([IO.Path]::GetFileName($exe) -ine 'ollama.exe') {throw 'QUEUE: exact Ollama executable required.'}
+    $hardware=Get-AdaptivePilotHardware
+    $sources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
+        [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+    })
+    $sources+=@([ordered]@{Name='queue-entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
+    $identity=[ordered]@{Schema=1;Protocol='3.8';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
+        ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');Port=$Port
+        ProtectedModelsDirectory=$ProtectedModelsDirectory;Workload=(Get-AdaptivePolicy)}
+    $identityBytes=Get-AdaptiveJsonBytes $identity
+    $queueId=Get-AdaptiveSha256 $identityBytes
+    $directory=Assert-AdaptiveStagePath (Join-Path $root "private-queues/$queueId") -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $idPath=Join-Path $directory 'identity.json'
+    if (![IO.File]::Exists($idPath)){Write-AdaptiveAtomicBytes $idPath $identityBytes}
+    if ((Get-FileHash -LiteralPath $idPath -Algorithm SHA256).Hash -ine $queueId){throw 'QUEUE: identity changed.'}
+    $summaryPath=Join-Path $directory 'queue-summary.json'
+    if ([IO.File]::Exists($summaryPath)) {
+        # Resume only same immutable identity. Re-run incomplete profiles
+        # from their own checkpoints; completed profiles are hash-verified.
+        $prior=Read-AdaptiveStageJson $summaryPath
+        if ($prior.Queue -cne $queueId -or @($prior.Candidates).Count -ne $nodes.Count) {throw 'QUEUE: resume identity mismatch.'}
+        foreach($node in @($nodes|Where-Object InitialStatus -ceq 'PENDING')) {
+            $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
+            if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
+            foreach($profile in @($old[0].Profiles)){
+                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest
+                if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true) {$node.Profiles+=@($profile)}
+            }
+            if ($node.Profiles.Count -eq 2) {$node.Status=Get-AdaptivePrivateQueueOutcome $root $node}
+        }
+    }
+    $save={
+        param($queueRows)
+        $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
+            SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)}})
+        Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
+            GlobalCoverageComplete=$false;QualityComplete=$false;UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows})) -Replace
+    }
+    $reject={
+        param($queueNode,$until)
+        Assert-AdaptiveNoOutstandingOwnership $root
+        if (!(& $offline $null)) {throw 'QUEUE: offline proof required before eviction.'}
+        Write-AdaptivePrivateQueueRejection $root $queueNode $queueId
+        if ($until -gt [datetime]::UtcNow.AddSeconds(10)) {
+            $result=Invoke-AdaptivePrivateStoreEviction $root $queueNode.Digest $ProtectedModelsDirectory $until $offline
+            Write-Host "$($queueNode.Name) | $($result.Status)"
+        }
+    }
+    # Recover interrupted/unfinished rejection cleanup before new downloads.
+    foreach($node in @($nodes|Where-Object Status -ceq 'CONFIRMED_REJECTED')){& $reject $node $deadline}
+    $prepare={
+        param($queueNode,$until)
+        Assert-AdaptiveNoOutstandingOwnership $root
+        if (!(& $offline $null)) {throw 'QUEUE: offline proof required before preparation.'}
+        $stageDir=Join-Path $root "download-staging/$($queueNode.Digest)"
+        $promotionPath=Join-Path $stageDir 'promotion.json'
+        if ([IO.File]::Exists($promotionPath)) {
+            if ([IO.File]::Exists((Join-Path $stageDir 'private-eviction.json'))) {return @{Status='PRIVATE_STORE_LIFECYCLE_REQUIRED'}}
+            return @{Status='READY'}
+        }
+        # Resolve the tag again, then refuse any change of immutable digest
+        # or size. Native Ollama pull is intentionally not used.
+        $fresh=Get-AdaptiveRegistryManifest $queueNode.Family $queueNode.Tag $until -IncludeRaw
+        if ($fresh.Digest -cne $queueNode.Digest -or $fresh.SizeBytes -ne $queueNode.SizeBytes) {return @{Status='REMOTE_MANIFEST_CHANGED'}}
+        $disk=Get-AdaptiveDiskBytes $root
+        $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
+            ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
+        $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until
+        if ($staged.Status -cne 'STAGED_NOT_INSTALLED') {return @{Status=$staged.Status}}
+        @{Status='READY'}
+    }
+    $run={
+        param($queueNode,$cache,$until)
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port
+        if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
+        $path=Join-Path $out.Store.Directory 'performance-summary.json'
+        $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+        $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest
+        @{Status='PERFORMANCE_RECORDED';Profile=$ref}
+    }
+    $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode}
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject
+    Write-Host "Reviewed private queue results: $summaryPath"
+} finally {foreach($lock in $locks){$lock.Dispose()}}
