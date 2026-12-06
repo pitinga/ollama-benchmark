@@ -31,6 +31,10 @@ Prior time-saving and compression CI passed. Added local-only bounded HTTP/NDJSO
 
 User superseded exploratory weight quantizations: Q4_K_M standard, Q3_K_M/Q2_K alternatives even if Q4 cannot fit, at most one Q5_K_M counterpart only after proven Q4 headroom. Exclude every other weight quantization. Policy and installed pilot queue enforced, Q5 requires verified matching metadata, qualified 16K and sufficient sampled RAM across winning rungs for actual size delta, 10% overhead, reserve and provisional 256 MiB margin. No Q5 with missing evidence. KV cache is independent: preferred q8_0, alternative q4_0, verified FA required for quantization credit; unchanged-server pilot uses explicitly unverified conservative upper bound only, no deliberate f16 experiment. Actual controlled cache profiles and remote scheduler still pending. Prior integrated pilot CI passed 47671733801; new CI pending.
 
+### Advanced profile foundation — 2026-12-06
+
+Restricted weight quantization CI passed (47672632651, 47672677061). Added adaptive/Advanced.ps1 and explicit Start-OllamaBenchmarkServer.ps1 diagnostic launcher, restricted q8_0/q4_0, Flash Attention requested, local-only, single parallel slot, fresh-log positive evidence parser, no existing process stop or persistent env mutation. Added bounded mmap/draft option planner and API encoding; Vulkan iGPU may force mmap in upstream 0.40.21. CI pending. Still need campaign integration of fresh logs/profile provenance and advanced trials, exact functional replay, actual runtime validation and safe lifecycle/switching. No automated server start in the main entry and no claim of verified effective cache yet.
+
 ## 1. Mission and product direction
 
 Build a free, open, reproducible benchmark that helps users choose and configure local Ollama models for their own hardware. The immediate use case is code review, refactoring, and multi-file software development, not autocomplete. The long-term goal is a community dataset of measured performance, functional coding quality, context capabilities, and stability across CPU/GPU/RAM configurations.

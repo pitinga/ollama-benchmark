@@ -93,6 +93,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Campaign.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive campaign tests failed' }
+      - name: Run V3.8 advanced profile tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive advanced profile tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -135,3 +140,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version checkpoint tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Campaign.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version campaign tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version advanced profile tests failed' }

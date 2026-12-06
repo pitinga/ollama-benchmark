@@ -28,6 +28,10 @@ function Get-AdaptiveRuntimeOptions {
     $o=@{num_gpu=[int]$Probe.Gpu;num_ctx=[int]$Probe.Context;num_predict=$OutputTokens;temperature=0;seed=42}
     if ($Probe.Threads -gt 0) {$o.num_thread=[int]$Probe.Threads}
     if ($Probe.Batch -gt 0) {$o.num_batch=[int]$Probe.Batch}
+    if ($null -ne $Probe.UseMMap -or $null -ne $Probe.DraftNumPredict) {
+        $advanced=Get-AdaptiveAdvancedProbeOptions $Probe
+        foreach ($key in $advanced.Keys) {$o[$key]=$advanced[$key]}
+    }
     $o
 }
 function Get-AdaptiveOwnedRunner {
