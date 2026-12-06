@@ -58,6 +58,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive scheduler tests failed' }
+      - name: Run V3.8 manifest and metadata tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Metadata.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive metadata tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -86,3 +91,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version catalog tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version scheduler tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Metadata.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version metadata tests failed' }
