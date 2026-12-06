@@ -1,0 +1,38 @@
+name: Validate functional coding benchmarks
+on:
+  push:
+    branches: [main, 'feature/**']
+    paths: ['quality/**', '.github/workflows/validate-quality.yml']
+  pull_request:
+    paths: ['quality/**', '.github/workflows/validate-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m compileall -q quality
+      - run: python -m unittest discover -s quality/tests -v
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: docker build -f quality/Dockerfile.evalplus -t ollama-quality-evalplus:0.3.1 quality
+      - run: docker pull node:24-bookworm-slim
+      - name: Exercise all three adapters inside restricted Linux containers
+        env:
+          RUN_DOCKER_TESTS: '1'
+        run: python -m unittest discover -s quality/tests -v

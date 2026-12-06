@@ -70,3 +70,7 @@ The hardware benchmark is deliberately not executed on hosted CI runners.
 Independent static reviews and design decisions: [review history](docs/review/).
 
 See [HANDOFF.md](HANDOFF.md) for the agreed roadmap (functional code tests, hardware-aware catalog, recommendations, community dataset, advanced agent benchmarks and platform portability), current validation status, and explicit gaps.
+
+## Experimental functional coding tests
+
+The opt-in [quality companion](quality/README.md) integrates EvalPlus HumanEval+, Python exercises from Aider Polyglot and the JavaScript track of MultiPL-E. It runs generated code only in restricted disposable Linux containers and maintains independent resume checkpoints and per-suite functional scores. It does not change V3.7 hardware measurements or provide official leaderboard scores. Complete the hardware run before using it.
