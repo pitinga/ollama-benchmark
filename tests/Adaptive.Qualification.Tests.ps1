@@ -137,3 +137,37 @@ $d=Invoke-AdaptiveModelQualification $c 12 -EnableVerifiedMMap -Measure {
 Assert-Equal (@($d.Probes|Where-Object {$null -ne $_.UseMMap}).Count) 0 'forced mmap never varied'
 Assert-Equal (@($d.ContextResults[0].SkippedAlternatives|Where-Object Reason -eq 'MMAP_UNVERIFIED_OR_FORCED').Count) 1 'skip documented'
 Write-Host "$script:Checks adaptive ladder assertions passed."
+
+$c=@{Name='example:mtp';Digest=('a'*64);MaxContext=16384;Blocks=24;DraftCapability=@{Kind='EMBEDDED_MTP';LocalDraftVerified=$true}}
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -EnableVerifiedDraft -Measure {
+    param($candidate,$probe)
+    $rate=if($probe.DraftNumPredict -eq 4){14}else{12}
+    $m=New-TestMeasurement $probe $rate
+    $m.MinFreeRamBytes=2GB
+    $m.EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache='q8_0';DraftTokens=$probe.DraftNumPredict
+        DraftState=if($probe.DraftNumPredict -eq 0){'DISABLED'}else{'USED'}
+        SpecType=if($probe.DraftNumPredict -gt 0){'draft-mtp'}else{$null}
+        DraftCache=if($probe.DraftNumPredict -gt 0){'q8_0'}else{$null}
+        DraftObservations=if($probe.DraftNumPredict -gt 0){2}else{0}
+        DraftGenerated=if($probe.DraftNumPredict -gt 0){100}else{0};DraftAccepted=if($probe.DraftNumPredict -gt 0){40}else{0}}
+    $m
+}
+Assert-Equal ($d.ContextResults.Context -join ',') '2048,4096,8192,16384' 'draft sequential qualification'
+Assert-Equal $d.QualitySettings.DraftNumPredict 4 'measured winning draft replayed'
+foreach($rung in $d.ContextResults){
+    Assert-Equal ($rung.SpeculativeTrials.DraftTokens -join ',') '2,4,8' 'three controlled draft counts'
+    Assert-Equal ($rung.TuningAttempts -le 8) $true 'same bounded rung budget'
+    $trial=@($d.Probes|Where-Object {$_.Id -ceq $rung.SpeculativeTrials[0].Probe})[0]
+    $baseline=@($d.Probes|Where-Object {$_.Id -ceq $rung.SpeculativeTrials[0].Reference})[0]
+    Assert-Equal $baseline.DraftNumPredict 0 'explicit no-draft reference'
+    Assert-Equal "$($trial.Gpu)/$($trial.Threads)/$($trial.Batch)/$($trial.UseMMap)" "$($baseline.Gpu)/$($baseline.Threads)/$($baseline.Batch)/$($baseline.UseMMap)" 'single lever comparison'
+}
+$c.DraftCapability=$null
+$d=Invoke-AdaptiveModelQualification $c 12 -EnableVerifiedDraft -Measure {
+    param($candidate,$probe)
+    $m=New-TestMeasurement $probe 12
+    $m.EffectiveProfile=@{Status='VERIFIED';DraftTokens=0;DraftState='DISABLED';DraftGenerated=0;DraftObservations=0}
+    $m
+}
+Assert-Equal @($d.Probes|Where-Object {$_.DraftNumPredict -gt 0}).Count 0 'unsupported model never tries positive draft'
+Assert-Equal $d.QualitySettings.DraftNumPredict 0 'unsupported model still qualifies without draft'

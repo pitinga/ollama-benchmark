@@ -3,7 +3,7 @@
 # enforce exact digest/options, resource admission, deadline, ownership,
 # checkpoints and cancellation. No generated code executes in this module.
 function New-AdaptiveProbe {
-    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null)
+    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null,$DraftNumPredict=$null)
     $screen=($Context -eq 2048)
     $probe=[ordered]@{
         Id=$Id;Gpu=$Gpu;Threads=$Threads;Context=$Context;Batch=$Batch
@@ -15,6 +15,10 @@ function New-AdaptiveProbe {
     if ($null -ne $UseMMap) {
         if ($UseMMap -isnot [bool]) {throw 'PROFILE: invalid mmap probe option.'}
         $probe.UseMMap=$UseMMap
+    }
+    if ($null -ne $DraftNumPredict) {
+        if (($DraftNumPredict -isnot [int] -and $DraftNumPredict -isnot [long]) -or $DraftNumPredict -notin @(0,2,4,8)){throw 'PROFILE: invalid draft probe option.'}
+        $probe.DraftNumPredict=[int]$DraftNumPredict
     }
     [pscustomobject]$probe
 }
@@ -29,6 +33,7 @@ function Get-AdaptiveContextDecision {
     }
     if ($null -ne $Probe.UseMMap -and ($Measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
         $Measurement.EffectiveProfile.MMapEnabled -isnot [bool] -or $Measurement.EffectiveProfile.MMapEnabled -ne $Probe.UseMMap)) {$valid=$false}
+    if ($null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $Measurement.EffectiveProfile $Probe.Repeats)){$valid=$false}
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
     $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context
     $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
@@ -103,7 +108,7 @@ function Invoke-AdaptiveModelQualification {
         [Parameter(Mandatory)]$Candidate,
         [Parameter(Mandatory)][int]$LogicalCpus,
         [Parameter(Mandatory)][scriptblock]$Measure,
-        [switch]$GpuAvailable,[switch]$EnableVerifiedMMap
+        [switch]$GpuAvailable,[switch]$EnableVerifiedMMap,[switch]$EnableVerifiedDraft
     )
     $policy=Get-AdaptivePolicy
     $maxContext=[int]$Candidate.MaxContext
@@ -112,6 +117,9 @@ function Invoke-AdaptiveModelQualification {
     $result=[ordered]@{Name=$Candidate.Name;Digest=$Candidate.Digest;Status='UNSUPPORTED_PROFILE';StopReason='NO_SUPPORTED_2K_CONTEXT';Prune=$false;MinimumRate=$null;MaximumRate=$null;QualityEligible=$false;QualityContext=$null;QualitySettings=$null;MaximumQualifiedContext=$null;Screen=$null;ContextResults=@();Probes=@();Measurements=@()}
     if (!$initial.Count) {return $result}
     $previous=$null
+    $draftBaseline=if($EnableVerifiedDraft){0}else{$null}
+    $draftCapable=($EnableVerifiedDraft -and $Candidate.DraftCapability.Kind -ceq 'EMBEDDED_MTP' -and $Candidate.DraftCapability.LocalDraftVerified -eq $true)
+    $ordinaryLimit=$policy.RungTuningMaxAlternatives-$(if($draftCapable){3}else{0})
     foreach ($ctx in $policy.ContextSteps) {
         if ($ctx -gt $maxContext) {$result.StopReason='MODEL_CONTEXT_LIMIT';break}
         $rows=[System.Collections.Generic.List[object]]::new()
@@ -119,7 +127,7 @@ function Invoke-AdaptiveModelQualification {
         $seeds=if ($ctx -eq 2048) {$initial}else{@($previous.Probe)}
         foreach ($seed in $seeds) {
             $id=if($ctx -eq 2048){$seed.Id}else{"context-$ctx"}
-            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap
+            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap $draftBaseline
             $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
@@ -138,7 +146,7 @@ function Invoke-AdaptiveModelQualification {
             $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
             $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
             if ($confirmedLow -and ($ctx -ne 2048 -or $attempts -ge $policy.BelowFloorConfirmationMaxAlternatives)) {break}
-            if ($attempts -ge $policy.RungTuningMaxAlternatives) {break}
+            if ($attempts -ge $ordinaryLimit) {break}
             $best=Get-AdaptiveRungBest $rows.ToArray()
             $g=$best.Probe.Gpu;$threads=$best.Probe.Threads;$batch=$best.Probe.Batch;$mmap=$best.Probe.UseMMap
             $group=($lever -split '-')[0]
@@ -170,7 +178,7 @@ function Invoke-AdaptiveModelQualification {
             }
             if (!$seen.Add("$g/$threads/$batch/$mmap")) {continue}
             $attempts++
-            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap
+            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
             $observation=Get-AdaptiveMarginalObservation $best $row $group
@@ -179,12 +187,36 @@ function Invoke-AdaptiveModelQualification {
                 else {$stagnation[$observation.Key]=0}
             } else {$stagnation[$key]=0}
         }
+        # Compare draft 0/2/4/8 at identical winning non-draft options.
+        # Keep the original tuning budget (three slots reserved for MTP).
+        # Reset to explicit 0 at the next rung; re-evaluate independently.
+        $speculative=[Collections.Generic.List[object]]::new()
+        if ($EnableVerifiedDraft) {
+            $reference=Select-AdaptiveResourceAwareBest $rows.ToArray()
+            if (!$draftCapable) {$skipped.Add(@{Lever='draft';Reason='NO_VERIFIED_EMBEDDED_MTP';Reference=$reference.Probe.Id})}
+            elseif (!$reference.Decision.RateEvidenceValid -or $reference.Decision.MaximumRate -lt $policy.PruneBelowTokensPerSecond){
+                $skipped.Add(@{Lever='draft';Reason='BASELINE_UNCONFIRMED_OR_BELOW_FLOOR';Reference=$reference.Probe.Id})
+            } else {
+                foreach($draftCount in @(2,4,8)){
+                    if ($attempts -ge $policy.RungTuningMaxAlternatives){break}
+                    $draftProbe=New-AdaptiveProbe "draft-$ctx-$draftCount" $reference.Probe.Gpu $reference.Probe.Threads $ctx $reference.Probe.Batch $reference.Probe.UseMMap $draftCount
+                    $attempts++
+                    $draftRow=Invoke-AdaptiveRungProbe $Candidate $draftProbe $Measure
+                    $rows.Add($draftRow);$all.Add($draftRow)
+                    $speculative.Add([ordered]@{DraftTokens=$draftCount;Reference=$reference.Probe.Id;Probe=$draftProbe.Id
+                        Status=$draftRow.Measurement.Status;RateEvidenceValid=$draftRow.Decision.RateEvidenceValid
+                        MinimumRate=if($draftRow.Decision.RateEvidenceValid){$draftRow.Decision.MinimumRate}else{$null}
+                        DraftGenerated=$draftRow.Measurement.EffectiveProfile.DraftGenerated;DraftAccepted=$draftRow.Measurement.EffectiveProfile.DraftAccepted
+                        DraftObservations=$draftRow.Measurement.EffectiveProfile.DraftObservations})
+                }
+            }
+        }
         $best=Select-AdaptiveResourceAwareBest $rows.ToArray()
         $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
         $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
         $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
         $outcome=if($best.Decision.ContextQualified){'QUALIFIED'}elseif($confirmedLow){'BELOW_PERFORMANCE_FLOOR'}elseif(!$validRows.Count -or $validRows.Count -ne $rows.Count){'UNCONFIRMED'}else{'NOT_QUALIFIED'}
-        $rung=[pscustomobject]@{Context=$ctx;Outcome=$outcome;Decision=$best.Decision;BestSettings=$best.Probe;TuningAttempts=$attempts;SkippedAlternatives=$skipped.ToArray();ProbeCount=$rows.Count;MaximumObservedRate=$highest;AllProbesConfirmed=($validRows.Count -eq $rows.Count)}
+        $rung=[pscustomobject]@{Context=$ctx;Outcome=$outcome;Decision=$best.Decision;BestSettings=$best.Probe;TuningAttempts=$attempts;SkippedAlternatives=$skipped.ToArray();SpeculativeTrials=$speculative.ToArray();ProbeCount=$rows.Count;MaximumObservedRate=$highest;AllProbesConfirmed=($validRows.Count -eq $rows.Count)}
         $result.ContextResults+=@($rung)
         if ($ctx -eq 2048) {
             $result.Screen=$rung

@@ -67,7 +67,8 @@ function Get-AdaptivePrivateHeuristicReceipt {
         if ($id -cnotin $ids -or !$seen.Add($id) -or $row.Context -ne 16384) {throw 'QUALITY: unexpected lexical case.'}
         if ($row.Status -cin @('OK','INVALID_SAMPLE')) {
             if ($row.CaseId -cne $id -or $row.EffectiveProfile.Status -cne 'VERIFIED' -or
-                $row.EffectiveProfile.EffectiveKvCache -cne $Plan.Replay.Cache -or $row.EffectiveProfile.FlashAttention -ne $true) {throw 'QUALITY: lexical replay profile mismatch.'}
+                $row.EffectiveProfile.EffectiveKvCache -cne $Plan.Replay.Cache -or $row.EffectiveProfile.FlashAttention -ne $true -or
+                !(Test-AdaptiveDraftEvidence $Plan.Replay.Probe $row.EffectiveProfile 1)) {throw 'QUALITY: lexical replay profile mismatch.'}
             $attempted++
             if ($row.Status -ceq 'OK') {$valid++}
         }
@@ -129,6 +130,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         $privateQualityRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0) Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
         $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest
         if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
+        if (@($catalog.Candidates).Count -eq 1){$catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $session.Version}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)) -cne $plan.Identity.CatalogSha256 -or
             @($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Digest -cne $Node.Digest) {throw 'QUALITY: local catalog changed.'}
@@ -138,11 +140,12 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         $qualityAdmit={
             param($candidate,$probe)
             $estimate=if($qualityCacheVerified.Value){Get-AdaptiveContextBufferEstimate $candidate $probe.Context -EffectiveKvCache $plan.Replay.Cache -VerifiedFlashAttention}else{Get-AdaptiveContextBufferEstimate $candidate $probe.Context}
-            if (!$estimate) {return @{Status='METADATA_REQUIRED'}}
+            $buffer=Get-AdaptiveDraftBufferBytes $candidate $probe $estimate
+            if (!$buffer) {return @{Status='METADATA_REQUIRED'}}
             $disk=Get-AdaptiveDiskBytes $Root
             $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
                 ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
-            Get-AdaptiveHardwareAdmission $candidate $inventory $estimate.Bytes
+            Get-AdaptiveHardwareAdmission $candidate $inventory $buffer
         }
         $qualityJournal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $qualityStore $state $candidate $probe}
         $qualityProfileStart={param($candidate,$probe) New-AdaptiveLogCursor $session}

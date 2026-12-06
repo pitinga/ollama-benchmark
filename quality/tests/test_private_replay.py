@@ -61,6 +61,33 @@ class PrivateReplayTests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 run.adaptive_settings(args, "a" * 64)
 
+    def test_speculative_replay_requires_effective_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "admission.json"
+            data = self.admission()
+            q = data["qualification"]
+            replay = json.loads(data["replay_json"])
+            for i, probe in enumerate(q["Probes"]):
+                probe["DraftNumPredict"] = 4
+                q["ContextResults"][i]["BestSettings"]["DraftNumPredict"] = 4
+                q["Measurements"][i]["EffectiveProfile"].update(
+                    {"DraftTokens": 4, "DraftState": "USED", "SpecType": "draft-mtp",
+                     "DraftCache": "q4_0", "DraftObservations": 2, "DraftGenerated": 100, "DraftAccepted": 50})
+            q["QualitySettings"]["DraftNumPredict"] = 4
+            replay["Probe"] = q["QualitySettings"]
+            raw = json.dumps(replay, separators=(",", ":"))
+            data["replay_json"] = raw
+            data["replay_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+            path.write_text(json.dumps(data))
+            args = argparse.Namespace(adaptive_admission=path, model="benchmark-model:latest", private_broker=True)
+            options, provenance = run.adaptive_settings(args, "a" * 64)
+            self.assertEqual(options["draft_num_predict"], 4)
+            self.assertEqual(provenance["draft_num_predict"], 4)
+            q["Measurements"][0]["EffectiveProfile"]["DraftCache"] = "f16"
+            path.write_text(json.dumps(data))
+            with self.assertRaises(run.InfrastructureError):
+                run.adaptive_settings(args, "a" * 64)
+
     def test_transport_no_direct_http_fallback(self):
         reader = io.BytesIO(b'{"schema":1,"id":1,"ok":true,"data":{"version":"0.40.21"}}\n'
                             b'{"schema":1,"id":2,"ok":true,"data":{"done":true}}\n')

@@ -104,7 +104,7 @@ function Get-AdaptivePilotServerIdentity {
 function Invoke-AdaptivePerformanceCampaign {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure,
-        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization)
+        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization,[switch]$EnableVerifiedDraft)
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
@@ -151,12 +151,13 @@ function Invoke-AdaptivePerformanceCampaign {
         }
         if (!$candidate) {break}
         $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $campaignEvidenceStore $c $p $campaignMeasureService}
-        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap
+        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap -EnableVerifiedDraft:$EnableVerifiedDraft
         $candidate.Status=$qualification.Status
         $candidate.QualityEligible=$qualification.QualityEligible
         $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext
         $candidate.StopReason=$qualification.StopReason
-        $candidate.DeferredProbes=@($qualification.Measurements|Where-Object {$_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED|EARLY_GENERATION_CANCELLED'}).Count
+        $candidate.DeferredProbes=@($qualification.Measurements|Where-Object {$_.Id -cnotmatch '^draft-' -and $_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED|EARLY_GENERATION_CANCELLED'}).Count
+        $candidate.SpeculativeDeferredProbes=@($qualification.Measurements|Where-Object {$_.Id -cmatch '^draft-' -and $_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED|EARLY_GENERATION_CANCELLED'}).Count
         $results.Add($qualification);$history.Add($candidate.Family)
         foreach ($skipped in @(Get-AdaptivePrunedDescendants $candidate $qualification $queue)) {
             $descendant=$queue|Where-Object {$_.Name -ceq $skipped.Name}|Select-Object -First 1

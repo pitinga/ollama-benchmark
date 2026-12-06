@@ -16,6 +16,8 @@ function Get-AdaptiveControlledServerEnvironment {
         OLLAMA_MAX_LOADED_MODELS='1'
         OLLAMA_KEEP_ALIVE='5m'
         OLLAMA_DEBUG='1'
+        LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K=$Cache
+        LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V=$Cache
     }
 }
 function Get-AdaptiveRunnerLaunchEvidence {
@@ -25,7 +27,7 @@ function Get-AdaptiveRunnerLaunchEvidence {
     # probe, after confirmed idle. Do not trust old/server-config lines.
     $launches=@($FreshLog -split '\r?\n'|Where-Object {$_ -match 'msg="starting llama-server"'})
     $out=[ordered]@{Status='UNVERIFIED';LaunchCount=$launches.Count;RequestedCache=$RequestedCache
-        LaunchCache=$null;EffectiveKvCache=$null;FlashAttention=$null;LoadMode=$null;MMapEnabled=$null;MMapForced=$null;DraftTokens=$null;SpecType=$null}
+        LaunchCache=$null;EffectiveKvCache=$null;FlashAttention=$null;LoadMode=$null;MMapEnabled=$null;MMapForced=$null;DraftTokens=$null;SpecType=$null;DraftState='UNVERIFIED';DraftCache=$null;DraftObservations=0;DraftGenerated=0L;DraftAccepted=0L}
     if ($launches.Count -ne 1) {return $out}
     $launch=$launches[0]
     $k=[regex]::Match($launch,'(?:^|\s)--cache-type-k\s+(q8_0|q4_0|f16)(?=\s|["]|$)')
@@ -66,7 +68,76 @@ function Get-AdaptiveRunnerLaunchEvidence {
             elseif (!$Probe.UseMMap -and $out.LoadMode -cne 'none') {$out.Status='REQUEST_NOT_HONORED'}
         }
     }
+    if ($out.Status -ceq 'VERIFIED' -and $null -ne $Probe.DraftNumPredict) {
+        $requested=[int]$Probe.DraftNumPredict
+        $counts=@([regex]::Matches($FreshLog,'(?m)\bdraft acceptance(?: rate)?\s*=\s*[0-9.]+\s*\(\s*(\d+)\s+accepted\s*/\s*(\d+)\s+generated\s*\)'))
+        $initialized=($FreshLog -match '(?m)\bspeculative decoding context initialized\b')
+        if ($requested -eq 0) {
+            if ($draft.Success -or $spec.Success -or $launch -match '(?:^|\s)--spec-draft-model(?:\s|$)' -or $initialized -or $counts.Count) {
+                $out.Status='REQUEST_NOT_HONORED'
+            } else {$out.DraftTokens=0;$out.DraftState='DISABLED'}
+        } elseif ($requested -cin @(2,4,8)) {
+            if (!$draft.Success -or $out.DraftTokens -ne $requested -or $out.SpecType -cne 'draft-mtp' -or
+                $launch -match '(?:^|\s)--spec-draft-model(?:\s|$)' -or
+                $FreshLog -match '(?im)failed to (initialize speculative decoding context|create MTP context)|speculative decoding not supported by this context') {
+                $out.Status='REQUEST_NOT_HONORED'
+            } else {
+                # Ollama v0.40.21 pins llama.cpp b12973. Match the MTP
+                # constructor evidence and actual target/draft KV init.
+                $init=[regex]::Match($FreshLog,'(?m)\badding speculative implementation ''draft-mtp''\s*\r?\n[^\r\n]*\bn_max=(\d+)[^\r\n]*\r?\n[^\r\n]*\bcache_k=(q8_0|q4_0|f16),\s*cache_v=(q8_0|q4_0|f16),\s*ctx_tgt=yes,\s*ctx_dft=yes\b')
+                if (!$initialized -or !$init.Success -or $actual.Count -lt 4) {$out.Status='UNVERIFIED'}
+                elseif ([int]$init.Groups[1].Value -ne $requested -or $init.Groups[2].Value -cne $RequestedCache -or $init.Groups[3].Value -cne $RequestedCache) {$out.Status='REQUEST_NOT_HONORED'}
+                else {
+                    $out.DraftState='INITIALIZED';$out.DraftCache=$RequestedCache
+                    foreach($count in $counts){
+                        $accepted=0L;$generated=0L
+                        if (![long]::TryParse($count.Groups[1].Value,[ref]$accepted) -or ![long]::TryParse($count.Groups[2].Value,[ref]$generated) -or
+                            $generated -le 0 -or $accepted -gt $generated -or $generated -gt 1000000000){$out.Status='UNVERIFIED';break}
+                        $out.DraftObservations++;$out.DraftGenerated+=$generated;$out.DraftAccepted+=$accepted
+                    }
+                    if ($out.DraftObservations -gt 0 -and $out.Status -ceq 'VERIFIED'){$out.DraftState='USED'}
+                }
+            }
+        } else {$out.Status='REQUEST_NOT_HONORED'}
+    }
     $out
+}
+function Test-AdaptiveDraftEvidence {
+    param($Probe,$Evidence,[int]$RequiredObservations=0)
+    if ($null -eq $Probe.DraftNumPredict){return $true}
+    if ($Evidence.Status -cne 'VERIFIED' -or $Evidence.DraftTokens -ne $Probe.DraftNumPredict){return $false}
+    if ($Probe.DraftNumPredict -eq 0){return ($Evidence.DraftState -ceq 'DISABLED' -and $Evidence.DraftGenerated -eq 0 -and $Evidence.DraftObservations -eq 0)}
+    if ($Probe.DraftNumPredict -cnotin @(2,4,8) -or $Evidence.SpecType -cne 'draft-mtp' -or
+        $Evidence.DraftCache -cnotin @('q8_0','q4_0') -or $Evidence.DraftCache -cne $Evidence.EffectiveKvCache -or
+        $Evidence.DraftState -cnotin @('INITIALIZED','USED')){return $false}
+    if ($RequiredObservations -gt 0){
+        return ($Evidence.DraftState -ceq 'USED' -and $Evidence.DraftObservations -ge $RequiredObservations -and
+            $Evidence.DraftGenerated -ge $Evidence.DraftObservations -and $Evidence.DraftAccepted -ge 0 -and $Evidence.DraftAccepted -le $Evidence.DraftGenerated)
+    }
+    $true
+}
+function Get-AdaptivePrivateDraftCapability {
+    param($Candidate,[string]$Version)
+    # Owned server independently hashes the complete one-layer model store.
+    # The local /api/show geometry is read before load. Limit support to the
+    # explicit, already-accounted MTP geometry in known Qwen hybrids.
+    if ($Version -cne '0.40.21' -or $Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
+        $Candidate.Architecture -cnotin @('qwen35','qwen35moe') -or $Candidate.HybridGeometry.Kind -cne 'QWEN_GATED_DELTANET' -or
+        !(Get-AdaptiveGeometryInteger $Candidate.HybridGeometry.NextNPredictLayers 1 128)){return}
+    [ordered]@{Kind='EMBEDDED_MTP';LocalDraftVerified=$true;Source='OWNED_DIGEST_VERIFIED_MODEL_INFO';NextNPredictLayers=[int]$Candidate.HybridGeometry.NextNPredictLayers}
+}
+function Get-AdaptiveDraftBufferBytes {
+    param($Candidate,$Probe,$Estimate)
+    if (!$Estimate){return}
+    if ($null -eq $Probe.DraftNumPredict -or $Probe.DraftNumPredict -eq 0){return [long]$Estimate.Bytes}
+    if ($Probe.DraftNumPredict -cnotin @(2,4,8) -or $Candidate.DraftCapability.Kind -cne 'EMBEDDED_MTP' -or
+        $Candidate.DraftCapability.LocalDraftVerified -ne $true){return}
+    # Embedded MTP shares the target weights in b12973, but creates a second
+    # context. Charge another entire conservative context/workspace estimate
+    # plus 256 MiB for verification buffers. Live RAM guard remains decisive.
+    $bytes=2.0*$Estimate.Bytes+256MB
+    if (![double]::IsFinite($bytes) -or $bytes -gt 10TB -or $bytes -le 0){return}
+    [long][math]::Ceiling($bytes)
 }
 function Get-AdaptiveAdvancedProbeOptions {
     param($Probe)
@@ -78,8 +149,8 @@ function Get-AdaptiveAdvancedProbeOptions {
         $options.use_mmap=$Probe.UseMMap
     }
     if ($null -ne $Probe.DraftNumPredict) {
-        if ($Probe.DraftNumPredict -isnot [int] -or $Probe.DraftNumPredict -notin @(0,2,4,8)) {throw 'PROFILE: invalid draft count.'}
-        $options.draft_num_predict=$Probe.DraftNumPredict
+        if (($Probe.DraftNumPredict -isnot [int] -and $Probe.DraftNumPredict -isnot [long]) -or $Probe.DraftNumPredict -notin @(0,2,4,8)) {throw 'PROFILE: invalid draft count.'}
+        $options.draft_num_predict=[int]$Probe.DraftNumPredict
     }
     $options
 }

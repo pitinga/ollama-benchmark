@@ -56,3 +56,31 @@ try {
     Assert-Equal $failed $true 'log rotation detected'
 } finally {Remove-Item -LiteralPath $tmp -Recurse -Force}
 Write-Host "$checks advanced profile assertions passed."
+
+# Exact b12973 logs: options, initialized MTP context, and actual counts
+# are distinct evidence. Draft cache must never silently fall back to f16.
+$mtpLog=($effective -replace ' --load-mode mmap','')+[Environment]::NewLine+"llama_kv_cache: type_k = 'q8_0', type_v = 'q8_0'"+[Environment]::NewLine+
+    "common_speculative_impl_draft_mtp: adding speculative implementation 'draft-mtp'"+[Environment]::NewLine+
+    'common_speculative_impl_draft_mtp: - n_max=4, n_min=0, p_min=0.00, n_embd=2048, backend_sampling=1'+[Environment]::NewLine+
+    'common_speculative_impl_draft_mtp: - gpu_layers=0, cache_k=q8_0, cache_v=q8_0, ctx_tgt=yes, ctx_dft=yes, devices=[default]'+[Environment]::NewLine+
+    'srv load_model: speculative decoding context initialized'
+$draftProbe=@{DraftNumPredict=4}
+$initialized=Get-AdaptiveRunnerLaunchEvidence $mtpLog q8_0 -Probe $draftProbe
+Assert-Equal $initialized.Status 'VERIFIED' 'MTP initialized'
+Assert-Equal (Test-AdaptiveDraftEvidence $draftProbe $initialized 2) $false 'launch alone not usage'
+$usedLog=$mtpLog+[Environment]::NewLine+'slot print_timings: draft acceptance = 0.50000 (  10 accepted /   20 generated), mean len = 2.00'+[Environment]::NewLine+
+    'slot print_timings: draft acceptance = 0.00000 (   0 accepted /   10 generated), mean len = 1.00'
+$used=Get-AdaptiveRunnerLaunchEvidence $usedLog q8_0 -Probe $draftProbe
+Assert-Equal (Test-AdaptiveDraftEvidence $draftProbe $used 2) $true 'two actual observations'
+Assert-Equal $used.DraftGenerated 30 'generated count'
+Assert-Equal $used.DraftAccepted 10 'accepted count'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($mtpLog -replace 'cache_v=q8_0','cache_v=f16') q8_0 -Probe $draftProbe).Status 'REQUEST_NOT_HONORED' 'draft f16 refused'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($mtpLog -replace 'n_max=4','n_max=8') q8_0 -Probe $draftProbe).Status 'REQUEST_NOT_HONORED' 'wrong effective count'
+$offMtp=$effective -replace ' --spec-type draft-mtp --spec-draft-n-max 4',''
+$offEvidence=Get-AdaptiveRunnerLaunchEvidence $offMtp q8_0 -Probe @{DraftNumPredict=0}
+Assert-Equal (Test-AdaptiveDraftEvidence @{DraftNumPredict=0} $offEvidence 2) $true 'explicit off baseline'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence $mtpLog q8_0 -Probe @{DraftNumPredict=0}).Status 'REQUEST_NOT_HONORED' 'implicit draft rejected'
+Assert-Equal $envPlan.LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K 'q4_0' 'quantized draft K'
+Assert-Equal $envPlan.LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V 'q4_0' 'quantized draft V'
+Assert-Equal (Get-AdaptiveDraftBufferBytes @{DraftCapability=@{Kind='EMBEDDED_MTP';LocalDraftVerified=$true}} @{DraftNumPredict=4} @{Bytes=1GB}) (2GB+256MB) 'additional draft context budget'
+Assert-Equal ($null -eq (Get-AdaptiveDraftBufferBytes @{} @{DraftNumPredict=4} @{Bytes=1GB})) $true 'unknown draft cannot admit'

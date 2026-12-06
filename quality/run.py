@@ -445,6 +445,20 @@ def adaptive_settings(args, model_digest):
                     or ("UseMMap" in probe and (type(probe["UseMMap"]) is not bool
                                                 or evidence.get("MMapEnabled") is not probe["UseMMap"]))):
                 raise InfrastructureError("Private rung effective settings not verified.")
+            if "DraftNumPredict" in probe:
+                n = probe["DraftNumPredict"]
+                if type(n) is not int or n not in (0, 2, 4, 8) or evidence.get("DraftTokens") != n:
+                    raise InfrastructureError("Private draft count not verified.")
+                if n == 0:
+                    if evidence.get("DraftState") != "DISABLED" or evidence.get("DraftGenerated") != 0 or evidence.get("DraftObservations") != 0:
+                        raise InfrastructureError("Private draft-off baseline not verified.")
+                else:
+                    generated, accepted, observations = (evidence.get(k) for k in ("DraftGenerated", "DraftAccepted", "DraftObservations"))
+                    if (evidence.get("SpecType") != "draft-mtp" or evidence.get("DraftState") != "USED"
+                            or evidence.get("DraftCache") != replay["Cache"]
+                            or any(type(v) is not int for v in (generated, accepted, observations))
+                            or observations < probe["Repeats"] or generated < observations or not 0 <= accepted <= generated):
+                        raise InfrastructureError("Private speculative usage not verified.")
         for sample in m["Samples"]:
             rate = sample.get("Rate")
             if (sample.get("Status") != "OK" or sample.get("DoneReason") not in ("stop", "length")
@@ -463,6 +477,8 @@ def adaptive_settings(args, model_digest):
                "OutputTarget", "Repeats", "Retrieval", "Thinking"}
     if private and "UseMMap" in winner and type(winner["UseMMap"]) is bool:
         allowed.add("UseMMap")
+    if private and "DraftNumPredict" in winner and type(winner["DraftNumPredict"]) is int and winner["DraftNumPredict"] in (0, 2, 4, 8):
+        allowed.add("DraftNumPredict")
     if set(winner) != allowed:
         raise InfrastructureError("Unsupported adaptive option profile.")
     options = {"temperature": 0, "seed": 42, "num_ctx": 16384, "num_gpu": gpu, "num_predict": 1024}
@@ -475,6 +491,9 @@ def adaptive_settings(args, model_digest):
     if private:
         if "UseMMap" in winner:
             options["use_mmap"] = winner["UseMMap"]
+        if "DraftNumPredict" in winner:
+            options["draft_num_predict"] = winner["DraftNumPredict"]
+            provenance["draft_num_predict"] = winner["DraftNumPredict"]
         provenance.update({"transport": "PRIVATE_PARENT_STDIO_V1", "replay_sha256": data["replay_sha256"],
                            "performance_sha256": replay["PerformanceSha256"], "campaign": replay["Campaign"],
                            "queue": replay["Queue"], "effective_kv_cache": replay["Cache"], "flash_attention": True})

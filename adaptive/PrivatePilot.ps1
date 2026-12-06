@@ -48,6 +48,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             }
         }
         if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
+        $catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $privatePilotSession.Version
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
         $source=@(Get-ChildItem (Join-Path $RepositoryRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
@@ -71,11 +72,12 @@ function Invoke-AdaptivePrivatePilotLocked {
             $estimate=if($privatePilotCacheEvidence.Verified) {
                 Get-AdaptiveContextBufferEstimate $candidate $probe.Context -EffectiveKvCache $Cache -VerifiedFlashAttention
             }else{Get-AdaptiveContextBufferEstimate $candidate $probe.Context}
-            if (!$estimate) {return @{Status='METADATA_REQUIRED'}}
+            $buffer=Get-AdaptiveDraftBufferBytes $candidate $probe $estimate
+            if (!$buffer) {return @{Status='METADATA_REQUIRED'}}
             $disk=Get-AdaptiveDiskBytes $root
             $observed=@{TotalRamBytes=$privatePilotHardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes)
                 ModelDiskFreeBytes=$disk;ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
-            Get-AdaptiveHardwareAdmission $candidate $observed $estimate.Bytes
+            Get-AdaptiveHardwareAdmission $candidate $observed $buffer
         }
         $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $privatePilotStore $state $candidate $probe}
         $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $privatePilotSession}
@@ -88,7 +90,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$privatePilotCacheEvidence.Verified=$false}
             $measurement
         }
-        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization
+        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft
     } finally {
         if ($privatePilotSession) {Stop-AdaptiveOwnedServer $privatePilotSession}
     }

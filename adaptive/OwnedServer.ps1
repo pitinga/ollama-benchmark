@@ -117,7 +117,7 @@ function Start-AdaptiveOwnedServer {
         $info.FileName=Join-Path $PSHOME 'pwsh.exe'
         $info.UseShellExecute=$false;$info.CreateNoWindow=$true
         foreach($key in @($info.Environment.Keys)){
-            if ($key -match '(?i)^OLLAMA_' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$') {$null=$info.Environment.Remove($key)}
+            if ($key -match '(?i)^(OLLAMA_|LLAMA_ARG_)' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$') {$null=$info.Environment.Remove($key)}
         }
         $environment=Get-AdaptiveControlledServerEnvironment $Cache $layout.ModelsDirectory -Port $Port
         foreach($key in $environment.Keys){$info.Environment[$key]=$environment[$key]}
