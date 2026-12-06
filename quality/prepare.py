@@ -37,6 +37,21 @@ def evalplus_tasks():
              "prompt": p["prompt"], "problem": p} for p in problems.values()]
 
 
+def mbpp_tasks():
+    # Keep upstream JSON inputs intact; tuple/complex/set reconstruction
+    # happens in the isolated worker using the pinned upstream deserializer.
+    from evalplus.data.mbpp import _ready_mbpp_plus_path, get_mbpp_plus_hash
+    from evalplus.data.utils import stream_jsonl
+    if importlib.metadata.version("evalplus") != EVALPLUS_VERSION or os.environ.get("MBPP_OVERRIDE_PATH"):
+        raise ValueError("Require pinned EvalPlus and no MBPP override.")
+    path = _ready_mbpp_plus_path(version="v0.2.0")
+    checksum = get_mbpp_plus_hash(version="v0.2.0")
+    return [{"id": p["task_id"], "suite": "evalplus-mbpp", "language": "python",
+             "source": {"package": EVALPLUS_VERSION, "dataset": "MBPP+",
+                        "dataset_version": "v0.2.0", "upstream_md5": checksum},
+             "prompt": p["prompt"], "problem": p} for p in stream_jsonl(path)]
+
+
 def git_text(root, *args):
     return subprocess.check_output(["git", "-C", str(root), *args],
                                    timeout=60).decode("utf-8", errors="strict")
@@ -77,19 +92,22 @@ def aider_tasks(root, revision=AIDER_REVISION):
     return result
 
 
-def multiple_tasks(revision):
+def multiple_tasks(revision, language='js'):
     from datasets import load_dataset
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("MultiPL-E revision must be a full Hugging Face dataset commit SHA.")
     # The repository is Parquet; never load remote dataset code.
-    rows = load_dataset("nuprl/MultiPL-E", "humaneval-js", split="test",
-                        revision=revision)
+    variants = {"js": ("multipl-e", "javascript"), "java": ("multipl-e-java", "java"),
+                "ts": ("multipl-e-typescript", "typescript")}
+    suite, runtime = variants[language]
+    config = "humaneval-" + language
+    rows = load_dataset("nuprl/MultiPL-E", config, split="test", revision=revision)
     result = []
     for row in rows:
-        if row["language"] != "js":
+        if row["language"] != language:
             raise ValueError("Unexpected MultiPL-E language.")
-        result.append({"id": row["name"], "suite": "multipl-e", "language": "javascript",
-                       "source": {"dataset": "nuprl/MultiPL-E", "config": "humaneval-js",
+        result.append({"id": row["name"], "suite": suite, "language": runtime,
+                       "source": {"dataset": "nuprl/MultiPL-E", "config": config,
                                   "revision": revision},
                        "prompt": row["prompt"], "tests": row["tests"],
                        "stop_tokens": row["stop_tokens"]})
@@ -101,10 +119,15 @@ def main():
     p.add_argument("--aider-checkout", type=Path, required=True)
     p.add_argument("--aider-revision", default=AIDER_REVISION)
     p.add_argument("--multipl-e-revision", required=True)
+    p.add_argument("--expanded", action="store_true", help="Include MBPP+ and MultiPL-E Java/TypeScript")
     p.add_argument("--output", type=Path, default=Path("quality-data/tasks.json"))
     args = p.parse_args()
     tasks = evalplus_tasks() + aider_tasks(args.aider_checkout, args.aider_revision) + multiple_tasks(args.multipl_e_revision)
+    if args.expanded:
+        tasks += mbpp_tasks() + multiple_tasks(args.multipl_e_revision, "java") + multiple_tasks(args.multipl_e_revision, "ts")
     bundle = {"schema": 1, "tasks": tasks}
+    if args.expanded:
+        bundle["cohort_profile"] = "expanded-v1"
     bundle["sha256"] = digest(bundle)
     write_json(args.output, bundle)
     print(f"Prepared {len(tasks)} upstream tasks; SHA256 {bundle['sha256']}")

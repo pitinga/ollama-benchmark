@@ -299,3 +299,7 @@ Suggested prompt to resume in any new conversation:
 
 > Continue the Ollama Benchmark project from pitinga/ollama-benchmark. Read HANDOFF.md on main, verify the current branch and latest CI, and review the latest available real-run results. Continue from the first unfinished roadmap item without losing the existing campaign or changing approved decisions. Report any deviations or validation gaps.
 
+
+### Expanded adapter increment
+
+Advanced profile CI passed (47674071006, 47674199665). Added opt-in expanded bundle (six cohorts, 90 tasks) with MBPP+ pinned upstream raw inputs/deserialization/special oracles, MultiPL-E Java compilation + enabled assertions, TypeScript compilation + Node 24. Isolated image recipes and positive/negative Docker controls added. CI pending; real pinned datasets, license checks and image reproducibility remain pending. 16 additional cohorts and 14 heuristics still pending; not ready for Copilot final review.

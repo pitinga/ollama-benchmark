@@ -26,6 +26,9 @@ import adaptive_policy
 
 HERE = Path(__file__).resolve().parent
 SUITES = ("evalplus", "aider-polyglot", "multipl-e")
+EXPANDED_SUITES = SUITES + ("evalplus-mbpp", "multipl-e-java", "multipl-e-typescript")
+EVALPLUS_SUITES = ("evalplus", "evalplus-mbpp")
+MULTIPLE_SUITES = ("multipl-e", "multipl-e-java", "multipl-e-typescript")
 TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
 MAX_BODY = 4 * 1024 * 1024
 MAX_WORKER_OUTPUT = 64 * 1024
@@ -72,13 +75,13 @@ def load_bundle(path):
     seen = set()
     for task in bundle["tasks"]:
         key = (task["suite"], task["id"])
-        if task["suite"] not in SUITES or key in seen or not isinstance(task["id"], str):
+        if task["suite"] not in EXPANDED_SUITES or key in seen or not isinstance(task["id"], str):
             raise ValueError("Unknown or duplicate task.")
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError("Missing task prompt.")
         if not isinstance(task.get("source"), dict):
             raise ValueError("Missing task provenance.")
-        if task["suite"] == "evalplus":
+        if task["suite"] in EVALPLUS_SUITES:
             p = task["problem"]
             if (p["task_id"] != task["id"] or p["prompt"] != task["prompt"]
                     or not p["base_input"] or not p["plus_input"]
@@ -87,8 +90,14 @@ def load_bundle(path):
         elif task["suite"] == "aider-polyglot":
             if not re.fullmatch(r"[a-z][a-z0-9_]*", task["module"]) or not task["tests"].strip():
                 raise ValueError("Invalid Aider task.")
-        elif task["language"] != "javascript" or not task["tests"].strip() or not isinstance(task["stop_tokens"], list):
-            raise ValueError("Invalid MultiPL-E task.")
+        else:
+            languages = {"multipl-e": "javascript", "multipl-e-java": "java", "multipl-e-typescript": "typescript"}
+            if (task["language"] != languages[task["suite"]] or not task["tests"].strip()
+                    or not isinstance(task["stop_tokens"], list)
+                    or not all(isinstance(s, str) for s in task["stop_tokens"])):
+                raise ValueError("Invalid MultiPL-E task.")
+            if task["suite"] == "multipl-e-java" and not re.search(r"\bclass\s+Problem\s*\{", task["prompt"]):
+                raise ValueError("Unexpected Java completion class.")
         seen.add(key)
     bundle["sha256"] = expected
     return bundle
@@ -110,7 +119,7 @@ def make_prompt(task):
         return ("Implement this Python exercise. Return the entire replacement source file only, "
                 "without explanation. Preserve its public API.\n\n" + task["prompt"] +
                 "\n\nInitial source:\n" + task["stub"])
-    if task["suite"] == "evalplus":
+    if task["suite"] in EVALPLUS_SUITES:
         return ("Complete the following Python function. Return the complete Python source, including "
                 "the function signature and imports, without explanation.\n\n" + task["prompt"])
     return task["prompt"]
@@ -120,10 +129,10 @@ def extract_code(task, answer):
     if not isinstance(answer, str) or not answer.strip() or len(answer.encode()) > 256 * 1024:
         return None
     # Only strip a single surrounding fenced block. Never extract arbitrary code from prose.
-    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js)?[ \t]*\r?\n(.*?)\r?\n" +
+    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts)?[ \t]*\r?\n(.*?)\r?\n" +
                           chr(96)*3 + r"\s*", answer, re.S)
     code = fenced.group(1) if fenced else answer
-    if task["suite"] == "multipl-e":
+    if task["suite"] in MULTIPLE_SUITES:
         if code.startswith(task["prompt"]):
             code = code[len(task["prompt"]):]
         for stop in task["stop_tokens"]:
@@ -151,7 +160,7 @@ def image_id(image):
 def sandbox_args(image, task, name):
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
         raise ValueError("Use an inspected local image ID.")
-    is_js = task["suite"] == "multipl-e"
+    is_js = task["suite"] in ("multipl-e", "multipl-e-typescript")
     worker = (HERE / ("worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
     return ["create", "--name", name, "--interactive", "--pull=never",
             "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
@@ -243,7 +252,7 @@ def evaluate(task, solution, image, timeout=120):
             return {"status": failure}
         if result.get("status") not in TERMINAL - {"INVALID_OUTPUT"}:
             raise InfrastructureError("Evaluator did not report a valid candidate result: " + str(result.get("reason", "")))
-        if task["suite"] == "evalplus" and result["status"] in ("PASS", "FAIL"):
+        if task["suite"] in EVALPLUS_SUITES and result["status"] in ("PASS", "FAIL"):
             if (type(result.get("base_pass")) is not bool or type(result.get("plus_pass")) is not bool
                     or (result["status"] == "PASS") != (result["base_pass"] and result["plus_pass"])):
                 raise InfrastructureError("EvalPlus result is inconsistent.")
@@ -483,7 +492,7 @@ def guarded_generate_request(payload, timeout):
 
 def generate(task, model, options, thinking_supported, timeout, keep_alive=0):
     opts = dict(options)
-    raw = task["suite"] == "multipl-e"
+    raw = task["suite"] in MULTIPLE_SUITES
     if raw:
         opts["stop"] = task["stop_tokens"]
     payload = {"model": model, "prompt": make_prompt(task), "options": opts, "raw": raw,
@@ -506,7 +515,7 @@ def generate(task, model, options, thinking_supported, timeout, keep_alive=0):
 
 def summarize(tasks, records, adaptive=False):
     report = {}
-    for suite in SUITES:
+    for suite in EXPANDED_SUITES:
         selected = [t for t in tasks if t["suite"] == suite]
         if not selected:
             continue
@@ -517,7 +526,7 @@ def summarize(tasks, records, adaptive=False):
                          "timeouts": sum(r["status"] == "EVAL_TIMEOUT" for r in rows),
                          "invalid_output": sum(r["status"] == "INVALID_OUTPUT" for r in rows),
                          "pass_at_1": passed / len(selected) if len(rows) == len(selected) else None}
-        if suite == "evalplus":
+        if suite in EVALPLUS_SUITES:
             report[suite]["base_passed"] = sum(r.get("base_pass") is True for r in rows)
     if adaptive:
         for suite, d in adaptive_policy.decisions(tasks, records).items():
@@ -640,8 +649,12 @@ def run(args):
     adaptive = getattr(args, "adaptive_admission", None)
     if adaptive and (args.limit != 15 or args.suite):
         raise InfrastructureError("V3.8 initial cohort requires exactly 15 tasks per supported suite.")
-    tasks = select_tasks(bundle, args.suite or SUITES, args.limit)
-    if adaptive and any(sum(t["suite"] == suite for t in tasks) != 15 for suite in SUITES):
+    profile = bundle.get("cohort_profile", "initial")
+    if profile not in ("initial", "expanded-v1"):
+        raise InfrastructureError("Unknown cohort profile.")
+    required = EXPANDED_SUITES if profile == "expanded-v1" else SUITES
+    tasks = select_tasks(bundle, args.suite or required, args.limit)
+    if adaptive and any(sum(t["suite"] == suite for t in tasks) != 15 for suite in required):
         raise InfrastructureError("Incomplete 15-task adaptive cohort; prepare the trusted datasets.")
     lock = (args.campaign.resolve().parent if args.campaign else args.hardware_output.resolve()) / "benchmark.lock"
     with contextlib.ExitStack() as stack:
@@ -659,7 +672,9 @@ def run(args):
             raise InfrastructureError("Linux containers are required.")
         images = {}
         for suite in {t["suite"] for t in tasks}:
-            images[suite] = image_id(args.js_image if suite == "multipl-e" else args.python_image)
+            image = {"multipl-e": args.js_image, "multipl-e-java": getattr(args, "java_image", "ollama-quality-java:25"),
+                     "multipl-e-typescript": getattr(args, "ts_image", "ollama-quality-typescript:24")}.get(suite, args.python_image)
+            images[suite] = image_id(image)
         model_digest = installed_digest(args.model)
         options, provenance = settings(args, model_digest)
         version = api("/api/version").get("version")
@@ -761,7 +776,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, help="Exact installed model tag")
     p.add_argument("--tasks", type=Path, default=Path("quality-data/tasks.json"))
-    p.add_argument("--suite", action="append", choices=SUITES)
+    p.add_argument("--suite", action="append", choices=EXPANDED_SUITES)
     p.add_argument("--limit", type=int, help="Tasks per suite; adaptive 15, legacy 5; legacy 0 selects all")
     p.add_argument("--adaptive-admission", type=Path, help="Trusted local V3.8 qualification evidence")
     p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
@@ -769,6 +784,8 @@ def main():
     p.add_argument("--output", type=Path, default=Path("quality-results"))
     p.add_argument("--python-image", default="ollama-quality-evalplus:0.3.1")
     p.add_argument("--js-image", default="node:24-bookworm-slim")
+    p.add_argument("--java-image", default="ollama-quality-java:25")
+    p.add_argument("--ts-image", default="ollama-quality-typescript:24")
     p.add_argument("--ctx", type=int)
     p.add_argument("--gpu", type=int)
     p.add_argument("--threads", type=int)

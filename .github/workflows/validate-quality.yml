@@ -32,7 +32,9 @@ jobs:
           python-version: '3.11'
       - run: docker build -f quality/Dockerfile.evalplus -t ollama-quality-evalplus:0.3.1 quality
       - run: docker pull node:24-bookworm-slim
-      - name: Exercise all three adapters inside restricted Linux containers
+      - run: docker build -f quality/Dockerfile.java -t ollama-quality-java:25 quality
+      - run: docker build -f quality/Dockerfile.typescript -t ollama-quality-typescript:24 quality
+      - name: Exercise supported adapters inside restricted Linux containers
         env:
           RUN_DOCKER_TESTS: '1'
         run: python -m unittest discover -s quality/tests -v
