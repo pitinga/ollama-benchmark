@@ -26,11 +26,17 @@ try {
     $hw=@{LogicalCpus=4;GpuAvailable=$false}
     $out=Invoke-AdaptivePerformanceCampaign $catalog $store $hw ([datetime]::UtcNow.AddMinutes(10)) $measure
     Assert-Equal $out.Completed $true 'campaign finished'
+    Assert-Equal $out.TraversalFinished $true 'queue traversal finished'
     Assert-Equal $out.Qualifications[0].MaximumQualifiedContext 8192 'context limit respected'
     Assert-Equal $out.Qualifications[0].QualityEligible $false 'no quality before 16K'
     $n=$script:calls
     $out=Invoke-AdaptivePerformanceCampaign $catalog $store $hw ([datetime]::UtcNow.AddMinutes(10)) $measure
     Assert-Equal $script:calls $n 'campaign replays probe checkpoints'
+    $identity.OllamaVersion='deferred-test'
+    $other=New-AdaptiveCampaignStore $root $identity
+    $out=Invoke-AdaptivePerformanceCampaign $catalog $other $hw ([datetime]::UtcNow.AddMinutes(10)) {param($candidate,$probe);@{Id=$probe.Id;Context=$probe.Context;Status='RAM_ADMISSION_DEFERRED';Samples=@();Stable=$false;RetrievalPassed=$false}}
+    Assert-Equal $out.TraversalFinished $true 'deferred traversal finished'
+    Assert-Equal $out.Completed $false 'deferred probes not completed'
     Set-AdaptiveOwnershipJournal $store 'OWNED_INTENT' $c @{Id='probe'}
     $failed=$false;try{Assert-AdaptiveNoOutstandingOwnership $root}catch{$failed=$true}
     Assert-Equal $failed $true 'global unresolved journal blocks other campaigns'

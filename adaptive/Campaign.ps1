@@ -93,25 +93,32 @@ function Invoke-AdaptivePerformanceCampaign {
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
+    # Unique variable names avoid the nested qualification function's
+    # dynamically scoped Measure/Store parameters shadowing the callback.
+    $campaignMeasureService=$Measure
+    $campaignEvidenceStore=$Store
     $history=[Collections.Generic.List[string]]::new()
     $results=[Collections.Generic.List[object]]::new()
     $summaryPath=Join-Path $Store.Directory 'performance-summary.json'
     $save={
         $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
             Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray()
-            Completed=(@($queue|Where-Object Status -eq 'PENDING').Count -eq 0);UpdatedUtc=[datetime]::UtcNow.ToString('o')}
+            TraversalFinished=(@($queue|Where-Object Status -eq 'PENDING').Count -eq 0)
+            Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','UNCONFIRMED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.DeferredProbes -gt 0}).Count -eq 0)
+            UpdatedUtc=[datetime]::UtcNow.ToString('o')}
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $snapshot) -Replace
     }
     & $save
     while ($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(60)) {
         $candidate=Get-AdaptiveNextCandidate $queue $history.ToArray()
         if (!$candidate) {break}
-        $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $Store $c $p $Measure}
+        $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $campaignEvidenceStore $c $p $campaignMeasureService}
         $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback
         $candidate.Status=$qualification.Status
         $candidate.QualityEligible=$qualification.QualityEligible
         $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext
         $candidate.StopReason=$qualification.StopReason
+        $candidate.DeferredProbes=@($qualification.Measurements|Where-Object {$_.Status -match 'DEFERRED|METADATA_REQUIRED'}).Count
         $results.Add($qualification);$history.Add($candidate.Family)
         foreach ($skipped in @(Get-AdaptivePrunedDescendants $candidate $qualification $queue)) {
             $descendant=$queue|Where-Object {$_.Name -ceq $skipped.Name}|Select-Object -First 1

@@ -66,7 +66,7 @@ try {
 Write-Host "Performance results: $($store.Directory)"
 # Functional companion takes both locks itself. Do not launch automatically
 # until the operator explicitly requests this experimental three-suite pilot.
-if ($EnableFunctionalPilot -and $performance.Completed) {
+if ($EnableFunctionalPilot -and $performance.TraversalFinished) {
     $bundle=Join-Path $PSScriptRoot 'quality-data/tasks.json'
     if (![IO.File]::Exists($bundle)) {throw 'QUALITY: prepare trusted task bundle first.'}
     foreach ($q in @($performance.Qualifications|Where-Object {$_.QualityEligible -eq $true})) {
