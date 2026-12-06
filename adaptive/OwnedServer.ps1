@@ -170,3 +170,65 @@ function Start-AdaptiveOwnedServer {
         throw
     }
 }
+
+
+# A conservative offline assertion for the explicit single-model pilot.
+# The caller holds both outer campaign locks. An unresolved server receipt
+# requires review; do not infer that the store is safe from a free port alone.
+function Test-AdaptivePrivatePilotOffline {
+    param([string]$BenchmarkRoot,[int]$Port)
+    if (@(Get-AdaptivePrivatePortListeners $Port).Count) {return $false}
+    $leasePath=Assert-AdaptiveStagePath (Join-Path $BenchmarkRoot 'owned-server.lock') -MayNotExist
+    $lease=$null
+    try {
+        $lease=[IO.FileStream]::new($leasePath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        $logs=Assert-AdaptiveStagePath (Join-Path $BenchmarkRoot 'owned-server-logs') -MayNotExist
+        if ([IO.Directory]::Exists($logs)) {
+            foreach($dir in [IO.Directory]::EnumerateDirectories($logs)) {
+                $null=Assert-AdaptiveStagePath $dir
+                $path=Join-Path $dir 'session.json'
+                if (![IO.File]::Exists($path)) {return $false}
+                $record=Read-AdaptiveStageJson $path
+                if ($record.Schema -ne 1 -or $record.State -cne 'STOPPED') {return $false}
+            }
+        }
+        return $true
+    } finally {if($lease){$lease.Dispose()}}
+}
+function Get-AdaptivePrivatePilotRejection {
+    param([Parameter(Mandatory)]$Performance,[Parameter(Mandatory)][string]$ManifestDigest)
+    $digest=ConvertTo-AdaptiveDigest $ManifestDigest
+    if (!$digest -or $Performance.Protocol -cne '3.8' -or $Performance.Coverage -cne 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -or
+        $Performance.Completed -ne $true -or $Performance.TraversalFinished -ne $true -or
+        @($Performance.Candidates).Count -ne 1 -or @($Performance.Qualifications).Count -ne 1) {return}
+    $c=$Performance.Candidates[0];$q=$Performance.Qualifications[0]
+    if ((ConvertTo-AdaptiveDigest $c.Digest) -cne $digest -or (ConvertTo-AdaptiveDigest $q.Digest) -cne $digest -or
+        $c.Name -cne 'benchmark-model:latest' -or $q.Name -cne $c.Name -or
+        $q.Status -cne 'BELOW_PERFORMANCE_FLOOR' -or $q.StopReason -cne 'BELOW_PERFORMANCE_FLOOR' -or
+        $q.Prune -ne $true -or $q.QualityEligible -ne $false -or $c.DeferredProbes -ne 0 -or
+        $q.Screen.Context -ne 2048 -or $q.Screen.AllProbesConfirmed -ne $true -or
+        $q.Screen.ProbeCount -le 0 -or @($q.Measurements).Count -ne $q.Screen.ProbeCount -or
+        @($q.Measurements|Where-Object {$_.Status -cne 'OK' -or $_.EffectiveProfile.Status -cne 'VERIFIED'}).Count -or
+        $null -eq $q.Screen.MaximumObservedRate -or $q.Screen.MaximumObservedRate -ge (Get-AdaptivePolicy).PruneBelowTokensPerSecond) {return}
+    [ordered]@{State='REJECTED';Protected=$false;PendingWork=$false;Resumable=$false;Noncompetitive=$true}
+}
+function Write-AdaptivePrivatePilotRejection {
+    param([string]$BenchmarkRoot,[string]$ManifestDigest,$Store)
+    $digest=ConvertTo-AdaptiveDigest $ManifestDigest
+    if (!$digest -or $Store.IdentityHash -cnotmatch '^[a-f0-9]{64}$') {throw 'RETENTION: invalid pilot decision identity.'}
+    $root=Assert-AdaptiveStagePath $BenchmarkRoot
+    $path=Assert-AdaptiveStagePath (Join-Path $root "$($Store.IdentityHash)/performance-summary.json")
+    $performance=Read-AdaptiveStageJson $path
+    if ($performance.Campaign -cne $Store.IdentityHash) {throw 'RETENTION: pilot report identity mismatch.'}
+    $rejection=Get-AdaptivePrivatePilotRejection $performance $digest
+    if (!$rejection) {return}
+    $decision=[ordered]@{Schema=1;ManifestDigest=$digest;Storage='PRIVATE_STAGING_ONLY';State=$rejection.State
+        Protected=$false;PendingWork=$false;Resumable=$false;Noncompetitive=$true;LastUsedUtc=[datetime]::UtcNow.ToString('o')
+        CheckpointPath="$($Store.IdentityHash)/performance-summary.json";CheckpointSha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+    $directory=Assert-AdaptiveStagePath (Join-Path $root 'download-staging/retention-decisions') -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $dest=Assert-AdaptiveStagePath (Join-Path $directory "$digest.json") -MayNotExist
+    if ([IO.File]::Exists($dest)) {throw 'RETENTION: preexisting decision requires review.'}
+    Write-AdaptiveAtomicBytes $dest (Get-AdaptiveJsonBytes $decision)
+    $decision
+}

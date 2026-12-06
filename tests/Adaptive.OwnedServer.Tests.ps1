@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Advanced','Transport','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Advanced','Transport','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('owned-server-test-'+[guid]::NewGuid())
 $null=[IO.Directory]::CreateDirectory($root)
@@ -11,6 +11,21 @@ try {
     Assert-Equal $profile.OLLAMA_KV_CACHE_TYPE 'q4_0' 'quantized KV only'
     Assert-Equal $profile.OLLAMA_NO_CLOUD '1' 'cloud disabled'
     Assert-Equal $env:OLLAMA_HOST $envBefore 'parent environment unchanged'
+    $digest='a'*64
+    $sample=@{Status='OK';EffectiveProfile=@{Status='VERIFIED'}}
+    $summary=@{Protocol='3.8';Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT';Completed=$true;TraversalFinished=$true
+        Candidates=@(@{Name='benchmark-model:latest';Digest=$digest;DeferredProbes=0})
+        Qualifications=@(@{Name='benchmark-model:latest';Digest=$digest;Status='BELOW_PERFORMANCE_FLOOR';StopReason='BELOW_PERFORMANCE_FLOOR'
+            Prune=$true;QualityEligible=$false;Measurements=@($sample);Screen=@{Context=2048;AllProbesConfirmed=$true;ProbeCount=1;MaximumObservedRate=4.5}})}
+    Assert-Equal (Get-AdaptivePrivatePilotRejection $summary $digest).State 'REJECTED' 'confirmed low speed eviction decision'
+    $sample.EffectiveProfile.Status='UNVERIFIED'
+    Assert-Equal ($null -eq (Get-AdaptivePrivatePilotRejection $summary $digest)) $true 'unknown cache never authorizes rejection'
+    $sample.EffectiveProfile.Status='VERIFIED';$summary.Qualifications[0].QualityEligible=$true
+    Assert-Equal ($null -eq (Get-AdaptivePrivatePilotRejection $summary $digest)) $true 'pending quality retained'
+    $summary.Qualifications[0].QualityEligible=$false;$summary.Completed=$false
+    Assert-Equal ($null -eq (Get-AdaptivePrivatePilotRejection $summary $digest)) $true 'incomplete campaign retained'
+    $summary.Completed=$true;$summary.Qualifications[0].Screen.MaximumObservedRate=5
+    Assert-Equal ($null -eq (Get-AdaptivePrivatePilotRejection $summary $digest)) $true 'floor is strict less than five'
     if ($IsWindows) {
         Initialize-AdaptiveOwnedJob
         $job=[AdaptiveBenchmark.OwnedJob]::new()
