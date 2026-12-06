@@ -4,10 +4,10 @@ foreach($module in @('Policy','Metadata','Catalog','Checkpoint','RemoteCatalog')
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $cfg=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='qwen2';model_type='3B';file_type='Q4_K_M';capabilities=@('completion');context_length=32768;requires='0.40.0'}
-$license=[Text.Encoding]::UTF8.GetBytes('Local fixture license; review required.')
-$cd=Get-AdaptiveSha256 $cfg;$ld=Get-AdaptiveSha256 $license
+$fixtureLicenseBytes=[Text.Encoding]::UTF8.GetBytes('Local fixture license; review required.')
+$cd=Get-AdaptiveSha256 $cfg;$ld=Get-AdaptiveSha256 $fixtureLicenseBytes
 $manifest=@{Digest=('a'*64);SizeBytes=2GB;HasLocalWeightLayer=$true;ConfigDigest=$cd;ConfigBytes=$cfg.Length;LicenseDigests=@($ld)
-    Descriptors=@(@{Digest=$cd;Bytes=$cfg.Length;MediaType='application/vnd.docker.container.image.v1+json'},@{Digest=$ld;Bytes=$license.Length;MediaType='application/vnd.ollama.image.license'})}
+    Descriptors=@(@{Digest=$cd;Bytes=$cfg.Length;MediaType='application/vnd.docker.container.image.v1+json'},@{Digest=$ld;Bytes=$fixtureLicenseBytes.Length;MediaType='application/vnd.ollama.image.license'})}
 $c=[ordered]@{Name='one:latest';Family='one';Tag='latest';Locality='UNVERIFIED'}
 $d=ConvertFrom-AdaptiveRemoteConfig $c $manifest $cfg '0.40.21'
 Assert-Equal $d.Status 'REMOTE_REVIEW_REQUIRED' 'public metadata never admits model'
@@ -27,19 +27,19 @@ $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddM
     param($family,$tag,$deadline)
     $script:requested.Add("$($family):$tag")
     $manifest
-} -BlobFetcher {param($family,$descriptor,$deadline);if($descriptor.Digest -ceq $cd){return ,$cfg};return ,$license}
+} -BlobFetcher {param($family,$descriptor,$deadline);if($descriptor.Digest -ceq $cd){return ,$cfg};return ,$fixtureLicenseBytes}
 Assert-Equal ($script:requested -join ',') 'one:latest,two:latest' 'fair family budget'
 Assert-Equal $catalog.Candidates.Count 4 'unvisited tags retained'
 Assert-Equal $catalog.LicenseTexts.Count 1 'license stored only once per digest'
-Assert-Equal $catalog.LicenseBlobBytes $license.Length 'deduplicated license metadata budget'
-Assert-Equal (@($catalog.Candidates|Where-Object Status -eq 'REMOTE_REVIEW_REQUIRED').Count) 2 'verified config candidates'
-Assert-Equal (@($catalog.Candidates|Where-Object Status -eq 'REMOTE_METADATA_REQUIRED').Count) 1 'budget unknown retained'
-Assert-Equal (@($catalog.Candidates|Where-Object Status -eq 'EXCLUDED_REMOTE').Count) 1 'cloud excluded'
+Assert-Equal $catalog.LicenseBlobBytes $fixtureLicenseBytes.Length 'deduplicated license metadata budget'
+Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'REMOTE_REVIEW_REQUIRED'}).Count) 2 'verified config candidates'
+Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'REMOTE_METADATA_REQUIRED'}).Count) 1 'budget unknown retained'
+Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'EXCLUDED_REMOTE'}).Count) 1 'cloud excluded'
 $local=@{Candidates=@(@{Name='one:latest';Family='one';Tag='latest';Status='PENDING';Installed=$true;Digest=('b'*64)})}
 $catalog.Candidates[2].Status='PENDING';$catalog.Candidates[2].Installed=$true
 $combined=Merge-AdaptiveRemoteCatalog $local $catalog ('c'*64)
-Assert-Equal ($combined.Candidates|Where-Object Name -eq 'one:latest').Digest ('b'*64) 'installed digest authoritative'
-Assert-Equal (@($combined.Candidates|Where-Object Status -eq 'PENDING').Count) 1 'remote cannot authorize work'
+Assert-Equal ($combined.Candidates|Where-Object {$_.Name -eq 'one:latest'}).Digest ('b'*64) 'installed digest authoritative'
+Assert-Equal (@($combined.Candidates|Where-Object {$_.Status -eq 'PENDING'}).Count) 1 'remote cannot authorize work'
 $root=Join-Path ([IO.Path]::GetTempPath()) ('remote-catalog-'+[guid]::NewGuid())
 try {
     $null=[IO.Directory]::CreateDirectory($root)

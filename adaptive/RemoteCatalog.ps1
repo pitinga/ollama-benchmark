@@ -149,17 +149,17 @@ function Get-AdaptiveRemoteCatalog {
                 $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion
                 if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
                     $licenses=[Collections.Generic.List[object]]::new()
-                    foreach($license in @($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.license'|Sort-Object Digest -Unique|Select-Object -First 4)) {
-                        if (!$licenseCache.Contains($license.Digest)) {
-                            if ($license.Bytes -le 0 -or $license.Bytes -gt 256KB -or $licenseBytes+$license.Bytes -gt 8MB) {
+                    foreach($licenseDescriptor in @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First 4)) {
+                        if (!$licenseCache.Contains($licenseDescriptor.Digest)) {
+                            if ($licenseDescriptor.Bytes -le 0 -or $licenseDescriptor.Bytes -gt 256KB -or $licenseBytes+$licenseDescriptor.Bytes -gt 8MB) {
                                 $row.LicenseMetadataIssue='LICENSE_METADATA_BUDGET';continue
                             }
-                            $textBytes=& $BlobFetcher $row.Family $license $Deadline
-                            if ($textBytes.Length -ne $license.Bytes -or (Get-AdaptiveSha256 $textBytes) -cne $license.Digest) {throw 'METADATA: license digest mismatch.'}
-                            $licenseCache[$license.Digest]=[Text.UTF8Encoding]::new($false,$true).GetString($textBytes)
-                            $licenseBytes+=$license.Bytes
+                            $textBytes=& $BlobFetcher $row.Family $licenseDescriptor $Deadline
+                            if ($textBytes.Length -ne $licenseDescriptor.Bytes -or (Get-AdaptiveSha256 $textBytes) -cne $licenseDescriptor.Digest) {throw 'METADATA: license digest mismatch.'}
+                            $licenseCache[$licenseDescriptor.Digest]=[Text.UTF8Encoding]::new($false,$true).GetString($textBytes)
+                            $licenseBytes+=$licenseDescriptor.Bytes
                         }
-                        $licenses.Add([ordered]@{Digest=$license.Digest;Bytes=$license.Bytes})
+                        $licenses.Add([ordered]@{Digest=$licenseDescriptor.Digest;Bytes=$licenseDescriptor.Bytes})
                     }
                     $row.LicenseEvidence=$licenses.ToArray()
                 }

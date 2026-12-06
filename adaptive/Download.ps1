@@ -23,7 +23,7 @@ function New-AdaptiveStagingPlan {
         'application/vnd.ollama.image.params','application/vnd.ollama.image.system',
         'application/vnd.ollama.image.messages')
     if (@($manifest.Descriptors|Where-Object {$_.MediaType -cnotin $types -or $_.Bytes -le 0}).Count -or
-        @($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model').Count -ne 1) {
+        @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'}).Count -ne 1) {
         $result.Status='UNSUPPORTED_STAGING_MANIFEST';return $result
     }
     # Explicit review is an engineering input, not an automatically generated
@@ -158,7 +158,7 @@ function Invoke-AdaptiveStagedDownload {
             $data=Get-Content -LiteralPath $ledgerPath -Raw|ConvertFrom-Json -AsHashtable
             if ($data.Schema -ne 1 -or $data.BudgetBytes -ne $p.DownloadBudgetBytes -or $null -eq $data.ChargedBytes -or
                 $data.ChargedBytes -lt 0 -or $data.ChargedBytes -gt $data.BudgetBytes -or $data.Attempts -isnot [Collections.IList] -or
-                ($data.Attempts|Measure-Object -Property Bytes -Sum).Sum -ne $data.ChargedBytes) {throw 'DOWNLOAD: invalid persistent ledger.'}
+                ($data.Attempts|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum -ne $data.ChargedBytes) {throw 'DOWNLOAD: invalid persistent ledger.'}
             $data
         }else{[ordered]@{Schema=1;BudgetBytes=$p.DownloadBudgetBytes;ChargedBytes=0L;Attempts=@()}}
         $inventory=[ordered]@{}
