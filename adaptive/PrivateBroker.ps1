@@ -180,6 +180,7 @@ function Get-AdaptivePrivateFunctionalResult {
         [ordered]@{Suite=$name;Scheduled=15;Attempted=$row.attempted;Passed=$row.passed;Unexecuted=15-$row.attempted
             Decision=$row.decision;LowerBound=[double]$row.passed/15;UpperBound=[double]($row.passed+15-$row.attempted)/15}
     })
+    if ($ExitCode -eq 0 -and @($suites|Where-Object {$_.Decision -cnotin @('COMPLETE','STOPPED_MAXIMUM_BELOW_FLOOR','SUSPENDED_ZERO_FIRST_BLOCK','SUSPENDED_ZERO_RESCUE')}).Count) {throw 'BROKER: policy not terminal.'}
     $selected=@($summary.manifest.selected)
     $selectedSuites=@($selected|ForEach-Object {$_[0]}|Sort-Object -Unique)
     if (!$suites.Count -or ($suites.Suite -join ',') -cne ($selectedSuites -join ',') -or $selected.Count -ne (15*$suites.Count) -or
@@ -216,7 +217,7 @@ function Invoke-AdaptivePrivateFunctionalChild {
     foreach($key in @($info.Environment.Keys)){if($key -match '(?i)^OLLAMA_'){$null=$info.Environment.Remove($key)}}
     $hours=([math]::Min(12,($remaining-90)/3600)).ToString('R',[cultureinfo]::InvariantCulture)
     foreach($arg in @('-u',(Join-Path $RepositoryRoot 'quality/run.py'),'--model',$Candidate.Name,'--adaptive-admission',$admissionPath,
-        '--private-broker','--private-result',$receiptPath,'--tasks',$bundle,'--output',$out,'--limit','15','--hours',$hours)){$info.ArgumentList.Add($arg)}
+        '--private-broker','--private-result',$receiptPath,'--private-deadline-epoch',([DateTimeOffset]::new($DeadlineUtc.ToUniversalTime()).ToUnixTimeSeconds().ToString([cultureinfo]::InvariantCulture)),'--tasks',$bundle,'--output',$out,'--limit','15','--hours',$hours)){$info.ArgumentList.Add($arg)}
     Initialize-AdaptiveOwnedJob
     $job=[AdaptiveBenchmark.OwnedJob]::new();$process=$null;$assigned=$false
     $state=New-AdaptivePrivateBrokerState
@@ -242,7 +243,13 @@ function Invoke-AdaptivePrivateFunctionalChild {
             while(!$flush.IsCompleted){& $guard;Start-Sleep -Milliseconds 100}
             $flush.GetAwaiter().GetResult()
         }
-        if (!$process.WaitForExit(5000) -or $state.Owned -or $job.ActiveCount() -ne 0){throw 'BROKER: evaluator did not exit idle.'}
+        if (!$process.WaitForExit(5000) -or $state.Owned){throw 'BROKER: evaluator did not exit idle.'}
+        $exitUntil=[datetime]::UtcNow.AddSeconds(5)
+        while($job.ActiveCount() -gt 0 -and [datetime]::UtcNow -lt $exitUntil){Start-Sleep -Milliseconds 100}
+        if ($job.ActiveCount() -ne 0){throw 'BROKER: evaluator descendants remain.'}
+        $cleanupUntil=[datetime]::UtcNow.AddSeconds(10)
+        if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 5 $cleanupUntil $null) $Candidate) {throw 'BROKER: unexpected runner after child exit.'}
+        if ([long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'BROKER: RAM recovery not confirmed after evaluator.'}
         $code=$process.ExitCode
         if ($code -notin @(0,2)) {return @{Status='FUNCTIONAL_INFRASTRUCTURE_STOP';Complete=$false;ExitCode=$code}}
         if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ine $bundleHash){throw 'BROKER: task bundle changed during execution.'}

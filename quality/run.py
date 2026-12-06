@@ -729,6 +729,10 @@ def run(args):
         raise InfrastructureError("Private transport must be exclusively parent-mediated.")
     if private and (not args.adaptive_admission or args.campaign):
         raise InfrastructureError("Private transport requires explicit adaptive admission.")
+    # Convert the parent's absolute UTC budget to monotonic time before
+    # any bundle/image preparation; do not reset the clock afterward.
+    private_deadline = (time.monotonic() + min(args.hours * 3600,
+                        args.private_deadline_epoch - time.time() - 60)) if private else None
     bundle = load_bundle(args.tasks)
     adaptive = getattr(args, "adaptive_admission", None)
     if adaptive and (args.limit != 15 or args.suite):
@@ -816,7 +820,7 @@ def run(args):
         campaign.mkdir(parents=True, exist_ok=True)
         write_json(campaign / "manifest.json", manifest)
         records = {}
-        deadline = time.monotonic() + args.hours * 3600
+        deadline = private_deadline if private else time.monotonic() + args.hours * 3600
         def save_summary():
             write_json(campaign / "summary.json", {"manifest": manifest, "results": summarize(tasks, records, adaptive=bool(adaptive))})
         for task in tasks:
@@ -890,6 +894,7 @@ def main():
     p.add_argument("--adaptive-admission", type=Path, help="Trusted local V3.8 qualification evidence")
     p.add_argument("--private-broker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--private-result", type=Path, help=argparse.SUPPRESS)
+    p.add_argument("--private-deadline-epoch", type=int, help=argparse.SUPPRESS)
     p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
     p.add_argument("--hardware-output", type=Path, default=Path("ollama-benchmark-overnight"))
     p.add_argument("--output", type=Path, default=Path("quality-results"))
@@ -920,11 +925,12 @@ def main():
             or not 0 < args.hours <= 12):
         p.error("Invalid limits or repeated suite.")
     original_stdout = sys.stdout
-    if args.private_result and not args.private_broker:
-        p.error("Private result requires broker mode.")
+    if (args.private_result or args.private_deadline_epoch is not None) and not args.private_broker:
+        p.error("Private result/deadline requires broker mode.")
     if args.private_broker:
-        if not args.adaptive_admission or not args.private_result:
-            p.error("Private broker requires adaptive admission and result receipt.")
+        if (not args.adaptive_admission or not args.private_result or args.private_deadline_epoch is None
+                or not 0 < args.private_deadline_epoch - time.time() <= 12 * 3600):
+            p.error("Private broker requires adaptive admission, result receipt and valid absolute deadline.")
         _PRIVATE_BROKER = private_replay.Broker(sys.stdin.buffer, original_stdout.buffer)
         # Protocol frames alone use stdout. Human-readable output goes to stderr.
         sys.stdout = sys.stderr

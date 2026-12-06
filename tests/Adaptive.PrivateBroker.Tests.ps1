@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Qualification','Runtime','Advanced','PrivateBroker')){. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Qualification','Runtime','Advanced','Checkpoint','Download','PrivateBroker')){. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $c=@{Name='benchmark-model:latest';Digest=('a'*64)}
@@ -56,4 +56,37 @@ Assert-Throws {Invoke-AdaptivePrivateBrokerFrame (Frame 2 $null '/api/ps') $stat
 $stream=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes(('{"schema":1,"id":1}'+[char]10)))
 $reader=[IO.StreamReader]::new($stream)
 try{Assert-Equal (Read-AdaptivePrivateBrokerFrame $reader $deadline {}).id 1 'bounded frame read'}finally{$reader.Dispose()}
+# Validate receipt and incomplete coverage, using synthetic results.
+$root=Join-Path ([IO.Path]::GetTempPath()) ('private-broker-result-'+[guid]::NewGuid())
+try{
+    $runId='d'*64;$admission=@{AdmissionSha256=('b'*64)}
+    $plan=@{ReplaySha256=('e'*64);Replay=@{Cache='q4_0';Probe=$p}}
+    $dir=Join-Path $root $runId;$null=[IO.Directory]::CreateDirectory($dir)
+    $selected=[Collections.Generic.List[object]]::new()
+    $results=[ordered]@{}
+    foreach($suite in @('aider-polyglot','evalplus','multipl-e')){
+        foreach($i in 1..15){$selected.Add(@($suite,"task-$i"))}
+        $results[$suite]=@{scheduled=15;attempted=5;passed=0;decision='SUSPENDED_ZERO_FIRST_BLOCK'}
+    }
+    $summary=@{manifest=@{protocol='functional-adaptive-v2';model=$c.Name;digest=$c.Digest;options=(Get-AdaptiveRuntimeOptions $p 1024)
+        source=@{admission_sha256=$admission.AdmissionSha256;replay_sha256=$plan.ReplaySha256;transport='PRIVATE_PARENT_STDIO_V1';effective_kv_cache='q4_0';flash_attention=$true}
+        selected=$selected.ToArray();bundle_sha256=('f'*64)};results=$results}
+    $summaryPath=Join-Path $dir 'summary.json'
+    Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary)
+    $receiptPath=Join-Path $root 'receipt.json'
+    $receipt=@{schema=1;admission_sha256=$admission.AdmissionSha256;run=$runId;summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant();exit_code=0;cohort_profile='initial'}
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt)
+    $result=Get-AdaptivePrivateFunctionalResult $root $receiptPath $plan $admission $c 0
+    Assert-Equal $result.Status 'FUNCTIONAL_POLICY_FINISHED' 'subset policy completed'
+    Assert-Equal $result.Complete $false 'subset never full quality'
+    Assert-Equal $result.Suites.Count 3 'three actual cohorts'
+    Assert-Equal $result.Suites[0].Unexecuted 10 'unexecuted count'
+    $receipt.cohort_profile='expanded-v6'
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $root $receiptPath $plan $admission $c 0} 'false full coverage rejected'
+    $receipt.cohort_profile='initial'
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    [IO.File]::AppendAllText($summaryPath,' ')
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $root $receiptPath $plan $admission $c 0} 'tampered receipt rejected'
+}finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Private functional broker controls passed.'
