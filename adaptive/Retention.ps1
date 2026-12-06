@@ -34,6 +34,42 @@ function Get-AdaptiveStageOwnership {
     if ([IO.FileInfo]::new($manifestPath).Length -gt 2MB) {throw 'RETENTION: oversized manifest.'}
     ConvertFrom-AdaptiveRegistryManifest ([IO.File]::ReadAllBytes($manifestPath)) $Digest
 }
+function Start-AdaptiveStageTransferIntent {
+    param([string]$Directory,[string]$Digest,$Descriptor,[string]$TemporaryPath)
+    if (!(Get-AdaptiveStageOwnership $Directory $Digest)) {return}
+    $path=Assert-AdaptiveStagePath (Join-Path $Directory 'transfer-intent.json') -MayNotExist
+    if ([IO.File]::Exists($path) -and (Read-AdaptiveStageJson $path).State -cne 'CLEARED') {throw 'RETENTION: prior transfer intent must be recovered.'}
+    $name=[IO.Path]::GetFileName($TemporaryPath)
+    if ($name -cnotmatch ('^sha256-'+$Descriptor.Digest+'\.[a-f0-9]{32}\.partial$') -or
+        [IO.Path]::GetDirectoryName($TemporaryPath) -cne $Directory -or [IO.File]::Exists($TemporaryPath)) {throw 'RETENTION: invalid temporary transfer path.'}
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ManifestDigest=$Digest;State='INTENT'
+        BlobDigest=$Descriptor.Digest;MaximumBytes=[long]$Descriptor.Bytes;TemporaryName=$name;StartedUtc=[datetime]::UtcNow.ToString('o')})) -Replace
+}
+function Clear-AdaptiveStageTransferIntent {
+    param([string]$Directory,[string]$Digest,[datetime]$DeadlineUtc,[scriptblock]$SafetyGuard)
+    $path=Assert-AdaptiveStagePath (Join-Path $Directory 'transfer-intent.json') -MayNotExist
+    if (![IO.File]::Exists($path)) {return}
+    $manifest=Get-AdaptiveStageOwnership $Directory $Digest
+    if (!$manifest) {throw 'RETENTION: transfer intent has no verified owner.'}
+    $intent=Read-AdaptiveStageJson $path
+    if ($intent.Schema -ne 1 -or $intent.ManifestDigest -cne $Digest -or
+        $intent.State -cnotin @('INTENT','CLEARED') -or $intent.BlobDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        $intent.TemporaryName -cnotmatch ('^sha256-'+$intent.BlobDigest+'\.[a-f0-9]{32}\.partial$') -or
+        !@($manifest.Descriptors|Where-Object {$_.Digest -ceq $intent.BlobDigest -and $_.Bytes -eq $intent.MaximumBytes}).Count) {throw 'RETENTION: invalid transfer intent.'}
+    if ($intent.State -ceq 'CLEARED') {return}
+    if ($DeadlineUtc -le [datetime]::UtcNow) {throw 'RETENTION: transfer recovery deadline reached.'}
+    & $SafetyGuard
+    $temp=Assert-AdaptiveStagePath (Join-Path $Directory $intent.TemporaryName) -MayNotExist
+    $removed=0L
+    if ([IO.File]::Exists($temp)) {
+        $removed=[IO.FileInfo]::new($temp).Length
+        if ($removed -gt $intent.MaximumBytes) {throw 'RETENTION: partial file exceeds recorded transfer size.'}
+        [IO.File]::Delete($temp)
+        if ([IO.File]::Exists($temp)) {throw 'RETENTION: partial removal not confirmed.'}
+    }
+    $intent.State='CLEARED';$intent.RemovedPartialBytes=$removed;$intent.FinishedUtc=[datetime]::UtcNow.ToString('o')
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes $intent) -Replace
+}
 function Get-AdaptiveStageRetentionDecision {
     param([string]$Root,[string]$Digest)
     $path=Assert-AdaptiveStagePath (Join-Path $Root "retention-decisions/$Digest.json") -MayNotExist
@@ -135,12 +171,21 @@ function Invoke-AdaptiveStageReclamationLocked {
     $candidates=[Collections.Generic.List[object]]::new()
     foreach($directory in @([IO.Directory]::EnumerateDirectories($Root))) {
         $digest=[IO.Path]::GetFileName($directory)
-        if ($digest -cnotmatch '^[a-f0-9]{64}$' -or $digest -ceq $ExcludeDigest) {continue}
+        if ($digest -cnotmatch '^[a-f0-9]{64}$') {continue}
         $null=Assert-AdaptiveStagePath $directory
         if (!(Get-AdaptiveStageOwnership $directory $digest)) {continue}
+        # The staging lock proves no compliant transfer is still active.
+        # Recover only the exact recorded partial path, even for the next target.
+        Clear-AdaptiveStageTransferIntent $directory $digest $DeadlineUtc $SafetyGuard
+        if ($digest -ceq $ExcludeDigest) {continue}
+        $eviction=Assert-AdaptiveStagePath (Join-Path $directory 'eviction.json') -MayNotExist
+        $interrupted=[IO.File]::Exists($eviction) -and (Read-AdaptiveStageJson $eviction).State -ceq 'INTENT'
         $decision=Get-AdaptiveStageRetentionDecision $Root $digest
-        if (!$decision) {continue}
-        $candidates.Add([ordered]@{Digest=$digest;Decision=$decision;Priority=$decision.Priority;LastUsed=$decision.LastUsed})
+        if (!$decision) {
+            if ($interrupted) {throw 'RETENTION: interrupted eviction has no current safe decision.'}
+            continue
+        }
+        $candidates.Add([ordered]@{Digest=$digest;Decision=$decision;Priority=if($interrupted){-1}else{$decision.Priority};LastUsed=$decision.LastUsed})
     }
     $events=[Collections.Generic.List[object]]::new()
     foreach($candidate in @($candidates.ToArray()|Sort-Object {$_.Priority},{$_.LastUsed},{$_.Digest})) {

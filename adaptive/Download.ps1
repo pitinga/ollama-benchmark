@@ -185,7 +185,10 @@ function Invoke-AdaptiveStagedDownload {
         # Validated candidate identity and RAM first. No current-target eviction.
         $targetDigest=ConvertTo-AdaptiveDigest $Candidate.Digest
         $decision=Get-AdaptiveStageRetentionDecision $root $targetDigest
-        if ($decision -and $decision.Decision.State -ceq 'REJECTED') {return @{Status='REJECTED_STAGED_VARIANT';ManifestDigest=$targetDigest}}
+        if ($decision -and $decision.Decision.State -ceq 'REJECTED') {
+            $null=Invoke-AdaptiveStageReclamationLocked $root 0 '' $DeadlineUtc $DiskFreeBytes $retentionGuard
+            return @{Status='REJECTED_STAGED_VARIANT';ManifestDigest=$targetDigest}
+        }
         $null=Invoke-AdaptiveStageReclamationLocked $root 0 $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
         $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
@@ -193,7 +196,6 @@ function Invoke-AdaptiveStagedDownload {
         if ($staging.Status -cne 'STAGING_ADMITTED') {return $staging}
         $directory=Assert-AdaptiveStagePath (Join-Path $root $staging.ManifestDigest) -MayNotExist
         $null=[IO.Directory]::CreateDirectory($directory)
-        Initialize-AdaptiveStageOwnership $directory $staging.ManifestDigest $RawManifest
         $evictionPath=Assert-AdaptiveStagePath (Join-Path $directory 'eviction.json') -MayNotExist
         if ([IO.File]::Exists($evictionPath) -and (Read-AdaptiveStageJson $evictionPath).State -cne 'DONE') {throw 'RETENTION: interrupted eviction must be recovered first.'}
         $receiptPath=Assert-AdaptiveStagePath (Join-Path $directory 'staged.json') -MayNotExist
@@ -219,6 +221,7 @@ function Invoke-AdaptiveStagedDownload {
             $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed
         }
         if ($admission.Status -cne 'STAGING_ADMITTED') {return $admission}
+        Initialize-AdaptiveStageOwnership $directory $staging.ManifestDigest $RawManifest
         # Record expected transfer bytes before the attempt for telemetry.
         # This counter never limits new downloads or retries.
         if ($charge -gt 0) {
@@ -233,6 +236,7 @@ function Invoke-AdaptiveStagedDownload {
             }
             $path=Assert-AdaptiveStagePath (Join-Path $directory "sha256-$($descriptor.Digest)") -MayNotExist
             $temp="$path.$([guid]::NewGuid().ToString('N')).partial"
+            Start-AdaptiveStageTransferIntent $directory $staging.ManifestDigest $descriptor $temp
             try {
                 $null=& $Fetch $Candidate.Family $descriptor $temp $DeadlineUtc $guard
                 $null=Assert-AdaptiveStagePath $temp
@@ -241,7 +245,13 @@ function Invoke-AdaptiveStagedDownload {
             } finally {
                 # Only our exact random temporary file; no model/blob deletion
                 # from an existing Ollama store or a foreign staging attempt.
-                if ([IO.File]::Exists($temp)) {[IO.File]::Delete($temp)}
+                if ([IO.File]::Exists($temp)) {
+                    $null=Assert-AdaptiveStagePath $temp
+                    [IO.File]::Delete($temp)
+                }
+                # If the process terminates before this receipt, the next
+                # lock owner recovers the exact partial recorded in INTENT.
+                Clear-AdaptiveStageTransferIntent $directory $staging.ManifestDigest $DeadlineUtc $retentionGuard
             }
         }
         if (![IO.File]::Exists($manifestPath)) {Write-AdaptiveAtomicBytes $manifestPath $RawManifest}

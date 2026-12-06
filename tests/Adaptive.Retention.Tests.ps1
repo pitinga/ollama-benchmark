@@ -70,6 +70,26 @@ try {
     $out=Invoke-AdaptiveStageReclamation $root $deadline -DiskFreeBytes $disk -SafetyGuard {}
     Assert-Equal (Count-Blobs $crash) 0 'remaining blobs recovered'
     Assert-Equal (Read-AdaptiveStageJson (Join-Path $crash.Directory 'eviction.json')).State 'DONE' 'recovery complete'
+    # A completed model's interrupted eviction must finish even when
+    # current free space has recovered.
+    $interrupted=New-Fixture 'interrupted-complete' 'COMPLETED'
+    $script:fakeFree=15GB
+    Assert-Throws {Invoke-AdaptiveStageReclamationLocked $stage 1MB '' $deadline $disk {} {param($path) [IO.File]::Delete($path);throw 'interrupted completed eviction'}} 'completed eviction crash'
+    $script:fakeFree=100GB
+    $out=Invoke-AdaptiveStageReclamation $root $deadline -DiskFreeBytes $disk -SafetyGuard {}
+    Assert-Equal (Count-Blobs $interrupted) 0 'completed eviction recovered without disk pressure'
+    $partial=New-Fixture 'partial' 'COMPLETED' $true
+    $descriptor=$partial.Manifest.Descriptors[0]
+    $partialPath=Join-Path $partial.Directory "sha256-$($descriptor.Digest).$([guid]::NewGuid().ToString('N')).partial"
+    $unknownPartial=Join-Path $partial.Directory 'unregistered.partial'
+    Start-AdaptiveStageTransferIntent $partial.Directory $partial.Digest $descriptor $partialPath
+    [IO.File]::WriteAllText($partialPath,'x')
+    [IO.File]::WriteAllText($unknownPartial,'foreign')
+    $out=Invoke-AdaptiveStageReclamation $root $deadline -DiskFreeBytes $disk -SafetyGuard {}
+    Assert-Equal ([IO.File]::Exists($partialPath)) $false 'abandoned recorded partial cleaned'
+    Assert-Equal ([IO.File]::Exists($unknownPartial)) $true 'unregistered partial preserved'
+    Assert-Equal (Count-Blobs $partial) 3 'protected final blobs preserved'
+    Assert-Equal (Read-AdaptiveStageJson (Join-Path $partial.Directory 'transfer-intent.json')).State 'CLEARED' 'partial intent cleared'
     # A changed checkpoint prevents deleting any of its staged bytes.
     $changed=New-Fixture 'changed' 'REJECTED'
     [IO.File]::AppendAllText($changed.Checkpoint,'tampered')
