@@ -148,6 +148,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.PrivateBroker.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Private functional broker tests failed' }
+      - name: Run V3.8 automatic remote review tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.AutoReview.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Automatic review tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -212,3 +217,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version private quality replay tests failed' }
           & $exe -NoProfile -File tests/Adaptive.PrivateBroker.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version private functional broker tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.AutoReview.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version automatic review tests failed' }

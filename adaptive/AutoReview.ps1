@@ -1,0 +1,142 @@
+#requires -Version 7.2
+# Bounded pre-download evidence. Prefix bytes are not a full blob hash;
+# full content-addressed staging and runtime geometry checks remain mandatory.
+function Get-AdaptiveApprovedLicense {
+    param($Catalog,$Manifest)
+    $reference=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'licenses/Apache-2.0.txt'),[Text.UTF8Encoding]::new($false,$true))
+    $normalize={param([string]$s) [regex]::Replace($s.Trim(), '[ \t\r\n]+',' ')}
+    $expected=& $normalize $reference
+    $licenses=@($Manifest.LicenseDigests|Sort-Object -Unique)
+    if (!$licenses.Count){return}
+    foreach($digest in $licenses){
+        if ($digest -cnotmatch '^[a-f0-9]{64}$' -or !$Catalog.LicenseTexts -or !$Catalog.LicenseTexts.Contains($digest)){return}
+        $text=$Catalog.LicenseTexts[$digest]
+        if ($text -isnot [string] -or $text.Length -gt 256KB -or
+            (Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($text))) -cne $digest -or (& $normalize $text) -cne $expected){return}
+    }
+    'Apache-2.0'
+}
+function Get-AdaptiveRegistryGgufPrefix {
+    param([string]$Family,$Descriptor,[datetime]$Deadline,[scriptblock]$Guard)
+    $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
+    if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cne 'application/vnd.ollama.image.model' -or $Descriptor.Bytes -lt 24){throw 'GGUF: invalid descriptor.'}
+    $length=[int][math]::Min(32MB,[long]$Descriptor.Bytes)
+    $seconds=[math]::Min(60,($Deadline-[datetime]::UtcNow).TotalSeconds)
+    if ($seconds -le 0){throw 'GGUF: deadline.'}
+    $handler=[Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy=$false;$handler.AllowAutoRedirect=$false;$handler.UseCookies=$false
+    $client=[Net.Http.HttpClient]::new($handler)
+    $cts=[Threading.CancellationTokenSource]::new([timespan]::FromSeconds($seconds))
+    $uri=[uri]"https://registry.ollama.ai/v2/library/$Family/blobs/sha256:$digest"
+    $response=$null;$stream=$null;$req=$null
+    try{
+        for($hop=0;$hop -lt 2;$hop++){
+            if (!(Test-AdaptiveRegistryBlobUri $uri $digest)){throw 'GGUF: foreign redirect.'}
+            $req=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,$uri)
+            $req.Headers.Range=[Net.Http.Headers.RangeHeaderValue]::new(0L,[long]($length-1))
+            $response=Wait-AdaptiveHttpTask ($client.SendAsync($req,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token)) $cts $Guard
+            if ([int]$response.StatusCode -in @(301,302,303,307,308)){
+                $next=$response.Headers.Location;$response.Dispose();$response=$null;$req.Dispose();$req=$null
+                if (!$next -or !$next.IsAbsoluteUri -or $hop -ne 0){throw 'GGUF: invalid redirect.'}
+                $uri=$next;continue
+            }
+            break
+        }
+        # Never fall back to a full-body 200 response.
+        if (!$response -or [int]$response.StatusCode -ne 206){throw 'GGUF: exact byte range unavailable.'}
+        $range=$response.Content.Headers.ContentRange
+        if (!$range -or $range.Unit -cne 'bytes' -or $range.From -ne 0 -or $range.To -ne ($length-1) -or
+            $range.Length -ne $Descriptor.Bytes -or $response.Content.Headers.ContentLength -ne $length -or
+            $response.Content.Headers.ContentEncoding.Count){throw 'GGUF: inconsistent range response.'}
+        $stream=Wait-AdaptiveHttpTask ($response.Content.ReadAsStreamAsync($cts.Token)) $cts $Guard
+        $bytes=[byte[]]::new($length);$offset=0
+        while($offset -lt $length){
+            $n=Wait-AdaptiveHttpTask ($stream.ReadAsync($bytes,$offset,[math]::Min(65536,$length-$offset),$cts.Token)) $cts $Guard
+            if (!$n){throw 'GGUF: truncated range.'}
+            $offset+=$n
+        }
+        $extra=[byte[]]::new(1)
+        if ((Wait-AdaptiveHttpTask ($stream.ReadAsync($extra,0,1,$cts.Token)) $cts $Guard) -ne 0){throw 'GGUF: oversized range.'}
+        return ,$bytes
+    } finally {
+        if($stream){$stream.Dispose()};if($response){$response.Dispose()};if($req){$req.Dispose()}
+        $cts.Dispose();$client.Dispose()
+    }
+}
+function Get-AdaptiveRemoteGgufGeometry {
+    param([byte[]]$Prefix,$Candidate)
+    if (!('AdaptiveBenchmark.GgufPrefix' -as [type])){Add-Type -Path (Join-Path $PSScriptRoot 'GgufPrefix.cs')}
+    $info=[AdaptiveBenchmark.GgufPrefix]::Parse($Prefix)
+    $arch=$info['general.architecture']
+    if ($arch -isnot [string] -or $arch -cnotmatch '^[a-z0-9_]+$'){return}
+    # llama.cpp GGUF file-type IDs (not tensor quantization IDs).
+    $type=@{Q4_K_M=15;Q3_K_M=12;Q2_K=10;Q5_K_M=17}
+    if (!$type.ContainsKey($Candidate.Quantization) -or $info['general.file_type'] -ne $type[$Candidate.Quantization]){return}
+    $ctx=Get-AdaptiveGeometryInteger $info["$arch.context_length"] 2048 2147483647
+    $blocks=Get-AdaptiveGeometryInteger $info["$arch.block_count"] 1 1024
+    if (!$ctx -or !$blocks){return}
+    $row=[ordered]@{Architecture=$arch;SizeBytes=$Candidate.SizeBytes;Blocks=$blocks
+        KvHeads=(Get-AdaptiveLayerDimension $info["$arch.attention.head_count_kv"] $blocks)
+        KeyLength=(Get-AdaptiveLayerDimension $info["$arch.attention.key_length"] $blocks)
+        ValueLength=(Get-AdaptiveLayerDimension $info["$arch.attention.value_length"] $blocks)}
+    $heads=Get-AdaptiveGeometryInteger $info["$arch.attention.head_count"]
+    $embedding=Get-AdaptiveGeometryInteger $info["$arch.embedding_length"]
+    if ($heads -gt 0 -and $embedding -gt 0 -and $embedding%$heads -eq 0){
+        if (!$info.ContainsKey("$arch.attention.key_length")){$row.KeyLength=[int]($embedding/$heads)}
+        if (!$info.ContainsKey("$arch.attention.value_length")){$row.ValueLength=[int]($embedding/$heads)}
+    }
+    $row.HybridGeometry=Get-AdaptiveQwenHybridGeometry $info $arch
+    $row.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
+    $estimate=Get-AdaptiveContextBufferEstimate $row 2048
+    if (!$estimate){return}
+    [ordered]@{Architecture=$arch;ContextBufferBytes=$estimate.Bytes;PrefixSha256=(Get-AdaptiveSha256 $Prefix)
+        PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method}
+}
+function New-AdaptiveAutomaticReviews {
+    param($Catalog,[string]$CatalogSha256,[datetime]$Deadline,[long]$TotalRamBytes,
+        [ValidateRange(1,5000)][int]$MaximumCandidates=250,[long]$MaximumPrefixBytes=512MB,
+        [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw},
+        [scriptblock]$PrefixFetcher={param($family,$desc,$until,$guard) Get-AdaptiveRegistryGgufPrefix $family $desc $until $guard},
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    $rows=[Collections.Generic.List[object]]::new();$reviews=[Collections.Generic.List[object]]::new()
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $attempts=0;$charged=0L
+    $groups=@{};foreach($item in $Catalog.Candidates){if(!$groups.ContainsKey($item.Family)){$groups[$item.Family]=[Collections.Generic.List[object]]::new()};$groups[$item.Family].Add($item)}
+    $families=@($groups.Keys|Sort-Object);$ordered=[Collections.Generic.List[object]]::new();$max=0
+    foreach($family in $families){$groups[$family]=@($groups[$family].ToArray()|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){1}else{0}}},{$_.Name});$max=[math]::Max($max,$groups[$family].Count)}
+    for($i=0;$i -lt $max;$i++){foreach($family in $families){if($i -lt $groups[$family].Count){$ordered.Add($groups[$family][$i])}}}
+    $guard={if ($Deadline -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes+64MB){throw 'REVIEW: resource or time budget.'}}
+    foreach($item in $ordered){
+        if($item.Status -cne 'REMOTE_REVIEW_REQUIRED'){continue}
+        $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED'}
+        $rows.Add($row)
+        if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
+        if ($item.SizeBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
+        if ($attempts -ge $MaximumCandidates -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
+        $attempts++
+        try {
+            & $guard
+            $manifest=& $ManifestFetcher $item.Family $item.Tag $Deadline
+            if ($manifest.Digest -cne $item.Digest -or $manifest.SizeBytes -ne $item.SizeBytes -or
+                (@($manifest.LicenseDigests|Sort-Object -Unique) -join ',') -cne (@($item.LicenseDigests|Sort-Object -Unique) -join ',')){$row.Status='REMOTE_MANIFEST_CHANGED';continue}
+            $license=Get-AdaptiveApprovedLicense $Catalog $manifest
+            if (!$license){$row.Status='LICENSE_REVIEW_REQUIRED';continue}
+            $model=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
+            if ($model.Count -ne 1 -or $model[0].Bytes -lt 24){$row.Status='UNSUPPORTED_STAGING_MANIFEST';continue}
+            $charge=[long][math]::Min(32MB,$model[0].Bytes)
+            if ($charge -gt $MaximumPrefixBytes-$charged){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
+            $charged+=$charge
+            $prefix=& $PrefixFetcher $item.Family $model[0] $Deadline $guard
+            if ($prefix -isnot [byte[]] -or $prefix.Length -ne $charge){throw 'REVIEW: prefix length mismatch.'}
+            $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $item
+            if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';continue}
+            if ($item.SizeBytes+$geometry.ContextBufferBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
+            $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+                GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
+                Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry})
+            $row.Status='AUTO_REVIEWED'
+        } catch {$row.Status='REMOTE_METADATA_REQUIRED'}
+    }
+    [ordered]@{Schema=1;CatalogSha256=$CatalogSha256;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=$reviews.ToArray()
+        Outcomes=$rows.ToArray();ManifestAttempts=$attempts;PrefixBytesCharged=$charged}
+}
