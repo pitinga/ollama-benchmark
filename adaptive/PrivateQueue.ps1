@@ -377,28 +377,41 @@ function Get-AdaptivePrivateQ5Headroom {
 
 
 function Get-AdaptivePrivateQ5AuthorizationRecord {
-    param([string]$Root,$Nodes,[string]$QueueIdentity,$Node)
-    if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $Node.Quantization -cne 'Q5_K_M' -or
-        $Node.InitialStatus -cne 'WAITING_Q4_EVIDENCE' -or $Node.Digest -cnotmatch '^[a-f0-9]{64}$'){return}
-    $key=Get-AdaptiveReviewedPairKey $Node
-    if (!$key){return}
-    $decisions=@(Get-AdaptivePrivateQ5Headroom $Root $Nodes $QueueIdentity | Where-Object {$_.PairKey -ceq $key -and $_.CandidateDigest -ceq $Node.Digest -and $_.Eligible -eq $true})
-    if ($decisions.Count -ne 1){return}
-    $decision=$decisions[0]
-    $refs=@($Nodes|Where-Object {$_.Digest -ceq $decision.ReferenceDigest -and $_.InitialStatus -ceq 'PENDING' -and $_.Quantization -ceq 'Q4_K_M'})
-    if ($refs.Count -ne 1){return}
-    $refProfiles=@($refs[0].Profiles)
-    if ($refProfiles.Count -ne 2 -or (@($refProfiles.Cache|Sort-Object) -join ',') -cne 'q4_0,q8_0'){return}
-    foreach($refProfile in $refProfiles){
-        $refData=Get-AdaptivePrivateQueueProfileEvidence $Root $refProfile $decision.ReferenceDigest $QueueIdentity
-        if ($refData.Completed -ne $true -or $refData.TraversalFinished -ne $true){return}
+    [CmdletBinding()]
+    param([string]$Root,$Nodes,[string]$QueueIdentity,$Q5Node)
+    if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $Q5Node.Quantization -cne 'Q5_K_M' -or
+        $Q5Node.InitialStatus -cne 'WAITING_Q4_EVIDENCE' -or $Q5Node.Digest -cnotmatch '^[a-f0-9]{64}$'){
+        Write-Verbose 'Q5: candidate identity not eligible.';return
     }
-    # A hash-bound complete two-cache traversal is required; the actual
-    # qualified cache with greatest minimum free memory supplies headroom.
-    [ordered]@{Schema=1;Method='CONDITIONAL_Q5_V1';Queue=$QueueIdentity;PairKey=$key;CandidateDigest=$Node.Digest
-        CandidateName=$Node.Name;CandidateReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Node.Review))
-        ReferenceDigest=$decision.ReferenceDigest;ReferenceReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $refs[0].Review))
-        ReferenceProfiles=@($refs[0].Profiles|Sort-Object Cache);Headroom=$decision}
+    $wantedPairKey=Get-AdaptiveReviewedPairKey $Q5Node
+    if (!$wantedPairKey){Write-Verbose 'Q5: no structural pair key.';return}
+    # Materialize downstream evidence first. Do not execute the filtering
+    # script block while nested helper functions have active local scopes.
+    $allHeadroom=@(Get-AdaptivePrivateQ5Headroom $Root $Nodes $QueueIdentity)
+    $matches=[Collections.Generic.List[object]]::new()
+    foreach($headroomRow in $allHeadroom){
+        if ($headroomRow.PairKey -ceq $wantedPairKey -and $headroomRow.CandidateDigest -ceq $Q5Node.Digest -and $headroomRow.Eligible -eq $true){$matches.Add($headroomRow)}
+    }
+    if ($matches.Count -ne 1){Write-Verbose "Q5: expected one eligible headroom record, found $($matches.Count).";return}
+    $selectedHeadroom=$matches[0]
+    $referenceNodes=[Collections.Generic.List[object]]::new()
+    foreach($referenceNode in $Nodes){
+        if ($referenceNode.Digest -ceq $selectedHeadroom.ReferenceDigest -and $referenceNode.InitialStatus -ceq 'PENDING' -and $referenceNode.Quantization -ceq 'Q4_K_M'){$referenceNodes.Add($referenceNode)}
+    }
+    if ($referenceNodes.Count -ne 1){Write-Verbose "Q5: expected one Q4 reference, found $($referenceNodes.Count).";return}
+    $referenceProfiles=@($referenceNodes[0].Profiles)
+    $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
+    if ($referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'){
+        Write-Verbose "Q5: incomplete dual-cache evidence: $($referenceCaches -join ',').";return
+    }
+    foreach($referenceProfile in $referenceProfiles){
+        $referenceData=Get-AdaptivePrivateQueueProfileEvidence $Root $referenceProfile $selectedHeadroom.ReferenceDigest $QueueIdentity
+        if ($referenceData.Completed -ne $true -or $referenceData.TraversalFinished -ne $true){Write-Verbose 'Q5: reference traversal incomplete.';return}
+    }
+    [ordered]@{Schema=1;Method='CONDITIONAL_Q5_V1';Queue=$QueueIdentity;PairKey=$wantedPairKey;CandidateDigest=$Q5Node.Digest
+        CandidateName=$Q5Node.Name;CandidateReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Q5Node.Review))
+        ReferenceDigest=$selectedHeadroom.ReferenceDigest;ReferenceReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $referenceNodes[0].Review))
+        ReferenceProfiles=@($referenceProfiles|Sort-Object Cache);Headroom=$selectedHeadroom}
 }
 function Get-AdaptivePrivateQ5Authorization {
     param([string]$Root,$Nodes,[string]$QueueIdentity,$Node,[switch]$Create)
