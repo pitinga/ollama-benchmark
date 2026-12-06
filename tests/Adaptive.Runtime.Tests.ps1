@@ -50,4 +50,12 @@ $failed=$false
 try {Get-AdaptiveOwnedRunner @{Data=@{models=@(@{name='other';digest=('b'*64)})}} $c|Out-Null}catch{$failed=$true}
 Assert-Equal $failed $true 'foreign runner rejected'
 Assert-Equal ((Get-AdaptivePhysicalFreeBytes) -gt 0) $true 'real host RAM API'
+$script:fail=$false;$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='UNVERIFIED'}}
+Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'unverified profile cannot qualify'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'unverified profile unloads without inference'
+$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true}}
+Assert-Equal $d.EffectiveProfile.EffectiveKvCache 'q8_0' 'verified profile recorded'
+Assert-Equal $d.Status 'OK' 'verified profile measurement'
 Write-Host "$script:Checks adaptive runtime assertions passed."

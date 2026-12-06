@@ -27,4 +27,18 @@ $plan=@(Get-AdaptiveAdvancedTrialPlan @{} @{MMapVerified=$true;MMapForced=$true;
 Assert-Equal $plan.Count 0 'no unsupported or forced alternatives'
 $plan=@(Get-AdaptiveAdvancedTrialPlan @{} @{MMapVerified=$true;MMapForced=$false;LocalDraftVerified=$true;DraftMemoryAdmitted=$true})
 Assert-Equal $plan.Count 6 'bounded independent advanced options'
+$tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+$null=[IO.Directory]::CreateDirectory($tmp)
+try {
+    $m=@{Stdout=(Join-Path $tmp 'out.log');Stderr=(Join-Path $tmp 'err.log')}
+    [IO.File]::WriteAllText($m.Stdout,'stale output')
+    [IO.File]::WriteAllText($m.Stderr,'old evidence')
+    $cursor=New-AdaptiveLogCursor $m
+    [IO.File]::AppendAllText($m.Stderr,$effective)
+    Assert-Equal (Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $m $cursor) q8_0).Status 'VERIFIED' 'only fresh log evidence'
+    [IO.File]::WriteAllText($m.Stderr,'')
+    $failed=$false
+    try {Read-AdaptiveFreshLog $m $cursor|Out-Null}catch{$failed=$true}
+    Assert-Equal $failed $true 'log rotation detected'
+} finally {Remove-Item -LiteralPath $tmp -Recurse -Force}
 Write-Host "$checks advanced profile assertions passed."

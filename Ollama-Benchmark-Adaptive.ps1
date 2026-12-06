@@ -1,13 +1,14 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param([switch]$PilotInstalledOnly,[switch]$ExclusiveOllama,[switch]$EnableFunctionalPilot,
-    [ValidateRange(0.1,12)][double]$Hours=12,[string]$ModelsDirectory,[string]$Python='python')
+    [ValidateRange(0.1,12)][double]$Hours=12,[string]$ModelsDirectory,[string]$Python='python',[string]$ControlledServerManifest)
 $ErrorActionPreference='Stop'
 if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
     throw 'Development pilot only. Explicitly use -PilotInstalledOnly -ExclusiveOllama after closing other Ollama clients. Not a V3.8 release.'
 }
 if (!$IsWindows) {throw 'Development pilot requires Windows.'}
-foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Runtime','Checkpoint','Campaign','Functional')) {
+if ($ControlledServerManifest -and $EnableFunctionalPilot) {throw 'PROFILE: functional replay of controlled profiles is not yet validated.'}
+foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 $deadline=[datetime]::UtcNow.AddHours($Hours)
@@ -25,6 +26,17 @@ try {
     $server=Get-AdaptivePilotServerIdentity
     $version=(Invoke-AdaptiveLocalRequest '/api/version' $null 15 $deadline).Data.version
     if (!$version) {throw 'PROFILE: missing Ollama version.'}
+    $controlled=$null
+    if ($ControlledServerManifest) {
+        $controlled=Read-AdaptiveControlledManifest $ControlledServerManifest $root $server $version $ModelsDirectory
+        $server.Mode='CONTROLLED_SERVER_PILOT'
+        $server.RequestedKvCache=$controlled.RequestedKvCache
+        $server.RequestedFlashAttention=$true
+        $server.ManifestSha256=(Get-FileHash -LiteralPath $ControlledServerManifest -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    $serverProcessIdentity=Get-AdaptivePilotServerIdentity
+    if ($serverProcessIdentity.ProcessId -ne $server.ProcessId -or $serverProcessIdentity.StartedUtc -cne $server.StartedUtc) {throw 'PROFILE: server changed during initialization.'}
+    $verifiedCacheByDigest=@{}
     $running=(Invoke-AdaptiveLocalRequest '/api/ps' $null 15 $deadline).Data.models
     if (($running -isnot [array] -and $running -isnot [System.Collections.IList]) -or $running.Count) {throw 'OWNERSHIP: Ollama must be idle.'}
     $hardware=Get-AdaptivePilotHardware
@@ -43,7 +55,9 @@ try {
     if ((Get-FileHash -LiteralPath $catalogPath -Algorithm SHA256).Hash -ine $catalogHash) {throw 'CATALOG: snapshot integrity mismatch.'}
     $admit={
         param($candidate,$probe)
-        $estimate=Get-AdaptiveContextBufferEstimate $candidate $probe.Context
+        $estimate=if ($controlled -and $verifiedCacheByDigest[$candidate.Digest] -ceq $controlled.RequestedKvCache) {
+            Get-AdaptiveContextBufferEstimate $candidate $probe.Context -EffectiveKvCache $controlled.RequestedKvCache -VerifiedFlashAttention
+        } else {Get-AdaptiveContextBufferEstimate $candidate $probe.Context}
         if (!$estimate) {return @{Status='METADATA_REQUIRED'}}
         $available=Get-AdaptivePhysicalFreeBytes
         $observed=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=$available
@@ -52,12 +66,19 @@ try {
         Get-AdaptiveHardwareAdmission $candidate $observed $estimate.Bytes
     }
     $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $store $state $candidate $probe}
+    $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $controlled}
+    $profileVerify={param($candidate,$probe,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $controlled $cursor) $controlled.RequestedKvCache}
     $measure={
         param($candidate,$probe)
         $now=Get-AdaptivePilotServerIdentity
-        if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $now)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $server))) {throw 'PROFILE: server changed.'}
+        if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $now)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $serverProcessIdentity))) {throw 'PROFILE: server changed.'}
         Write-Host "$($candidate.Name) | context $($probe.Context) | $($probe.Id)"
-        Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal
+        if ($controlled) {
+            $measurement=Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal -ProfileStart $profileStart -ProfileVerify $profileVerify
+            if ($measurement.Status -ceq 'OK' -and $measurement.EffectiveProfile.Status -ceq 'VERIFIED') {$verifiedCacheByDigest[$candidate.Digest]=$controlled.RequestedKvCache}
+            elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$verifiedCacheByDigest.Remove($candidate.Digest)}
+            $measurement
+        } else {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal}
     }
     $performance=Invoke-AdaptivePerformanceCampaign $catalog $store $hardware $deadline $measure
 } finally {

@@ -21,7 +21,7 @@ try {
     $logRoot=Join-Path (Join-Path $root 'controlled-server-logs') ([guid]::NewGuid().ToString('N'))
     $null=[IO.Directory]::CreateDirectory($logRoot)
     $stdout=Join-Path $logRoot 'stdout.log';$stderr=Join-Path $logRoot 'stderr.log'
-    $process=Start-Process -FilePath $exe -ArgumentList 'serve' -Environment $environment -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $process=Start-Process -FilePath $exe -ArgumentList 'serve' -Environment ([hashtable]$environment) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     # If startup is uncertain, do not kill an unrelated listener. The user
     # reviews the exact process/logs. Never modify registry or user env.
     $deadline=[datetime]::UtcNow.AddSeconds(45)

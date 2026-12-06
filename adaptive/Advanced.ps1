@@ -91,3 +91,61 @@ function Get-AdaptiveAdvancedTrialPlan {
         }
     }
 }
+
+function Read-AdaptiveControlledManifest {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)]$Server,[Parameter(Mandatory)][string]$OllamaVersion,
+        [Parameter(Mandatory)][string]$ModelsDirectory)
+    $full=[IO.Path]::GetFullPath($Path)
+    $dir=[IO.Path]::GetDirectoryName($full)
+    $expectedRoot=Join-Path ([IO.Path]::GetFullPath($Root)) 'controlled-server-logs'
+    if (![string]::Equals([IO.Path]::GetDirectoryName($dir),$expectedRoot,[StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($full) -cne 'server.json' -or [IO.Path]::GetFileName($dir) -cnotmatch '^[a-f0-9]{32}$') {
+        throw 'PROFILE: expected launcher-owned manifest path.'
+    }
+    $file=Get-Item -LiteralPath $full -ErrorAction Stop
+    if ($file.Length -gt 64KB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'PROFILE: invalid manifest file.'}
+    $m=Get-Content -LiteralPath $full -Raw|ConvertFrom-Json -AsHashtable
+    if ($m.Schema -ne 1 -or $m.Pid -ne $Server.ProcessId -or $m.StartedUtc -cne $Server.StartedUtc -or
+        $m.ExecutableSha256 -cne $Server.ExecutableSha256 -or $m.OllamaVersion -cne $OllamaVersion -or
+        $m.RequestedKvCache -cnotin @('q8_0','q4_0') -or $m.RequestedFlashAttention -ne $true -or
+        ![string]::Equals($m.ModelsDirectory,$ModelsDirectory,[StringComparison]::OrdinalIgnoreCase)) {throw 'PROFILE: manifest does not match running server/model storage.'}
+    foreach ($pair in @(@('Stdout','stdout.log'),@('Stderr','stderr.log'))) {
+        $expected=Join-Path $dir $pair[1]
+        if (![string]::Equals($m[$pair[0]],$expected,[StringComparison]::OrdinalIgnoreCase)) {throw 'PROFILE: unexpected log path.'}
+        $info=Get-Item -LiteralPath $expected -ErrorAction Stop
+        if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'PROFILE: unexpected log link.'}
+    }
+    $m
+}
+function New-AdaptiveLogCursor {
+    param([Parameter(Mandatory)]$Manifest)
+    $cursor=[ordered]@{}
+    foreach ($key in @('Stdout','Stderr')) {
+        $file=Get-Item -LiteralPath $Manifest[$key] -ErrorAction Stop
+        $cursor[$key]=[long]$file.Length
+    }
+    $cursor
+}
+function Read-AdaptiveFreshLog {
+    param([Parameter(Mandatory)]$Manifest,[Parameter(Mandatory)]$Cursor)
+    $parts=[Collections.Generic.List[string]]::new()
+    foreach ($key in @('Stdout','Stderr')) {
+        $stream=[IO.FileStream]::new($Manifest[$key],[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        try {
+            $offset=[long]$Cursor[$key]
+            $length=$stream.Length-$offset
+            if ($offset -lt 0 -or $length -lt 0 -or $length -gt 8MB) {throw 'PROFILE: log rotated or exceeds per-probe budget.'}
+            $stream.Position=$offset
+            $bytes=[byte[]]::new([int]$length)
+            $read=0
+            while ($read -lt $bytes.Length) {
+                $n=$stream.Read($bytes,$read,$bytes.Length-$read)
+                if (!$n) {throw 'PROFILE: log truncated during read.'}
+                $read+=$n
+            }
+            $parts.Add([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
+        } finally {$stream.Dispose()}
+    }
+    $parts -join [Environment]::NewLine
+}

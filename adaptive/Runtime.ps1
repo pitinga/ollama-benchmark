@@ -59,9 +59,12 @@ function Invoke-AdaptiveRuntimeProbe {
         [Parameter(Mandatory)][scriptblock]$Admit,
         [Parameter(Mandatory)][scriptblock]$Journal,
         [scriptblock]$Request={param($path,$body,$timeout,$deadline,$guard) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline $guard},
-        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes}
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
+        [scriptblock]$ProfileStart,
+        [scriptblock]$ProfileVerify
     )
     $policy=Get-AdaptivePolicy
+    if ([bool]$ProfileStart -ne [bool]$ProfileVerify) {throw 'PROFILE: both evidence callbacks required.'}
     if ($Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
         $Candidate.TextGeneration -ne $true -or !(ConvertTo-AdaptiveDigest $Candidate.Digest) -or
         $Candidate.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {throw 'ADMISSION: exact local installed model required.'}
@@ -92,8 +95,10 @@ function Invoke-AdaptiveRuntimeProbe {
     if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
     $samples=[Collections.Generic.List[object]]::new()
     $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
+    $profileCursor=$null;$effectiveProfile=$null
     try {
         & $reserve
+        if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
         $null=& $Journal 'OWNED_INTENT' $Candidate $Probe
         $owned=$true
         $opts=Get-AdaptiveRuntimeOptions $Probe $Probe.OutputTarget
@@ -105,6 +110,12 @@ function Invoke-AdaptiveRuntimeProbe {
         $allocation=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
         Assert-AdaptiveRunnerProfile $allocation $Probe
         & $reserve
+        if ($ProfileVerify) {
+            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+            if ($effectiveProfile.Status -cne 'VERIFIED') {
+                return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=@();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
+            }
+        }
         $timeout=[int][math]::Min(1800,[math]::Max(420,420*[math]::Ceiling($Probe.InputTarget/4000.0)))
         for ($i=0;$i -lt $Probe.Repeats;$i++) {
             & $reserve
@@ -124,6 +135,10 @@ function Invoke-AdaptiveRuntimeProbe {
             $samples.Add([pscustomobject]@{Status=if($valid){'OK'}else{'INVALID_SAMPLE'};InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;Rate=$rate;DoneReason=$m.done_reason;PromptRate=$promptRate;TtftSec=$r.FirstTextSec;WallSec=$r.WallSec;CachedInputTokens=$m.prompt_eval_cached_count})
             & $reserve
         }
+        if ($ProfileVerify) {
+            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+            if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during generation.'}
+        }
         $stable=$true
         $retrieval=!$Probe.Retrieval
         if ($Probe.Retrieval -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
@@ -138,6 +153,10 @@ function Invoke-AdaptiveRuntimeProbe {
                 $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
                 $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
             & $reserve
+        }
+        if ($ProfileVerify) {
+            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+            if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during retrieval.'}
         }
     } catch {$failure=$_} finally {
         if ($owned) {
@@ -162,5 +181,5 @@ function Invoke-AdaptiveRuntimeProbe {
     $orderedPrompt=@($samples.PromptRate|Sort-Object)
     [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
         MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
-        LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$allocation.size_vram}
+        LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
 }
