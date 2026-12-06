@@ -28,6 +28,10 @@ TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
 MAX_BODY = 4 * 1024 * 1024
 MAX_WORKER_OUTPUT = 64 * 1024
 BASE = "http://127.0.0.1:11434"
+RAM_RESERVE_GIB = 1.0
+RAM_EMERGENCY_GIB = 0.5
+# 768 MiB container limit plus a provisional 256 MiB host/engine allowance.
+EVALUATOR_BUDGET_GIB = 1.0
 
 
 class InfrastructureError(RuntimeError):
@@ -185,17 +189,30 @@ def bounded_attach(container, payload, timeout):
     threads = [threading.Thread(target=reader, daemon=True), threading.Thread(target=writer, daemon=True)]
     for thread in threads:
         thread.start()
+    deadline = time.monotonic() + timeout
+    timed_out = False
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=10)
-        return None, "EVAL_TIMEOUT"
+        while proc.poll() is None:
+            guard_emergency_memory()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                proc.wait(timeout=min(0.5, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+        guard_emergency_memory()
     finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
         for thread in threads:
             thread.join(timeout=2)
         if not threads[0].is_alive():
             proc.stdout.close()
+    if timed_out:
+        return None, "EVAL_TIMEOUT"
     if any(thread.is_alive() for thread in threads) or len(output) > MAX_WORKER_OUTPUT:
         raise InfrastructureError("Sandbox output exceeded limit or stream did not close.")
     if proc.returncode != 0:
@@ -254,6 +271,17 @@ def free_gib():
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) / 2**20
     raise InfrastructureError("Unsupported host memory probe.")
+
+
+def require_memory(extra_gib=0.0):
+    """Admission reserve plus explicit separate estimated workload budget."""
+    if free_gib() < RAM_RESERVE_GIB + extra_gib:
+        raise InfrastructureError("Insufficient physical RAM for reserve and planned workload.")
+
+
+def guard_emergency_memory():
+    if free_gib() < RAM_EMERGENCY_GIB:
+        raise InfrastructureError("Emergency physical RAM floor reached.")
 
 
 @contextlib.contextmanager
@@ -356,16 +384,16 @@ def guarded_generate_request(payload, timeout):
     data = json.dumps(payload).encode()
     try:
         while True:
-            if free_gib() < 1.5:
-                raise InfrastructureError("Emergency physical RAM floor reached during inference.")
+            guard_emergency_memory()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise InfrastructureError("Inference request timed out; inspect Ollama before resuming.")
             try:
-                raw, _ = proc.communicate(input=data, timeout=min(2, remaining))
+                raw, _ = proc.communicate(input=data, timeout=min(0.5, remaining))
                 break
             except subprocess.TimeoutExpired:
                 data = None
+        guard_emergency_memory()
         if proc.returncode != 0 or len(raw) > MAX_BODY:
             raise InfrastructureError("Local inference transport failed or exceeded response limit.")
         response = json.loads(raw)
@@ -425,8 +453,7 @@ def run(args):
     lock = (args.campaign.resolve().parent if args.campaign else args.hardware_output.resolve()) / "benchmark.lock"
     with exclusive_lock(lock), exclusive_lock(args.output / "quality.lock"):
         require_idle()
-        if free_gib() < 3:
-            raise InfrastructureError("Need at least 3 GiB free RAM before functional evaluation.")
+        require_memory()
         if docker("info", "--format", "{{.OSType}}") != "linux":
             raise InfrastructureError("Linux containers are required.")
         images = {}
@@ -459,7 +486,9 @@ def run(args):
                              "machine": platform.machine(), "processor": platform.processor(), "logical_cpus": os.cpu_count(),
                              "local_host_hash": hashlib.sha256(platform.node().encode()).hexdigest()},
                     "hardware_inventory": hardware,
-                    "generation_timeout": args.generation_timeout, "evaluation_timeout": args.evaluation_timeout}
+                    "generation_timeout": args.generation_timeout, "evaluation_timeout": args.evaluation_timeout,
+                    "memory_policy": {"reserve_gib": RAM_RESERVE_GIB, "emergency_gib": RAM_EMERGENCY_GIB,
+                                      "evaluator_budget_gib": EVALUATOR_BUDGET_GIB}}
         campaign = args.output / digest(manifest)
         campaign.mkdir(parents=True, exist_ok=True)
         write_json(campaign / "manifest.json", manifest)
@@ -487,8 +516,9 @@ def run(args):
                 print("Session budget reached; rerun the same command to resume.")
                 break
             require_idle()
-            if free_gib() < 3 or installed_digest(args.model) != model_digest:
-                raise InfrastructureError("Memory reserve or model identity changed.")
+            require_memory()
+            if installed_digest(args.model) != model_digest:
+                raise InfrastructureError("Model identity changed.")
             generated = generate(task, args.model, options, "thinking" in capabilities, args.generation_timeout)
             # Never evaluate code while the inference model is still loaded.
             for _ in range(20):
@@ -496,11 +526,16 @@ def run(args):
                     break
                 time.sleep(0.5)
             require_idle()
-            if free_gib() < 3 or installed_digest(args.model) != model_digest:
-                raise InfrastructureError("Memory reserve or model identity changed after generation.")
+            require_memory()
+            if installed_digest(args.model) != model_digest:
+                raise InfrastructureError("Model identity changed after generation.")
             code = extract_code(task, generated["answer"])
-            result = ({"status": "INVALID_OUTPUT"} if code is None or generated["done_reason"] != "stop"
-                      else evaluate(task, code, images[task["suite"]], args.evaluation_timeout))
+            if code is None or generated["done_reason"] != "stop":
+                result = {"status": "INVALID_OUTPUT"}
+            else:
+                require_memory(EVALUATOR_BUDGET_GIB)
+                result = evaluate(task, code, images[task["suite"]], args.evaluation_timeout)
+                require_memory()  # do not continue until reserve is recovered
             key = digest({"manifest": digest(manifest), "task": task})
             row = {"key": key, "suite": task["suite"], "task_id": task["id"],
                    "generation": generated, **result}

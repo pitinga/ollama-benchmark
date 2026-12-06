@@ -78,6 +78,20 @@ class QualityTests(unittest.TestCase):
         self.assertIsNone(run.extract_code(AIDER, ""))
         self.assertIsNone(run.extract_code(AIDER, "x" * 300000))
 
+    def test_v38_memory_boundaries_and_evaluator_budget(self):
+        for available, extra in ((1.0, 0.0), (2.0, 1.0), (3.0, 1.0)):
+            with patch.object(run, "free_gib", return_value=available):
+                run.require_memory(extra)
+        for available, extra in ((1.0 - 2**-30, 0.0), (2.0 - 2**-30, 1.0)):
+            with patch.object(run, "free_gib", return_value=available):
+                with self.assertRaises(run.InfrastructureError):
+                    run.require_memory(extra)
+        with patch.object(run, "free_gib", return_value=0.5):
+            run.guard_emergency_memory()
+        with patch.object(run, "free_gib", return_value=0.5 - 2**-30):
+            with self.assertRaises(run.InfrastructureError):
+                run.guard_emergency_memory()
+
     def test_sandbox_policy(self):
         args = run.sandbox_args(IMAGE, AIDER, "test")
         for value in ("--network=none", "--read-only", "--cap-drop=ALL", "--user=65534:65534",
