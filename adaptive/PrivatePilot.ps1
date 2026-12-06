@@ -47,6 +47,7 @@ function Invoke-AdaptivePrivatePilotLocked {
                 return @{Status='REMOTE_GEOMETRY_REVIEW_REQUIRED';ManifestDigest=$digest}
             }
         }
+        if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
         $source=@(Get-ChildItem (Join-Path $RepositoryRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
@@ -87,7 +88,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$privatePilotCacheEvidence.Verified=$false}
             $measurement
         }
-        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap
+        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization
     } finally {
         if ($privatePilotSession) {Stop-AdaptiveOwnedServer $privatePilotSession}
     }

@@ -104,7 +104,7 @@ function Get-AdaptivePilotServerIdentity {
 function Invoke-AdaptivePerformanceCampaign {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure,
-        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap)
+        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization)
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
@@ -116,7 +116,17 @@ function Invoke-AdaptivePerformanceCampaign {
     foreach ($node in $queue) {
         if ($node.Status -eq 'PENDING') {
             if ($node.Quantization -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {$node.Status='EXCLUDED_WEIGHT_QUANTIZATION'}
-            elseif ($node.Quantization -ieq 'Q5_K_M') {$node.Status='WAITING_Q4_EVIDENCE'}
+            elseif ($node.Quantization -ieq 'Q5_K_M') {
+                $authorized=$false
+                if ($PrivateQ5Authorization -and $Catalog.Coverage -ceq 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -and $queue.Count -eq 1){
+                    $id=Read-AdaptiveStageJson (Join-Path $Store.Directory 'identity.json')
+                    $authorized=($id.Q5AuthorizationSha256 -ceq $PrivateQ5Authorization.Sha256 -and
+                        $PrivateQ5Authorization.Record.CandidateDigest -ceq $node.Digest -and $id.ManifestDigest -ceq $node.Digest -and
+                        $id.QueueIdentity -ceq $PrivateQ5Authorization.Record.Queue -and
+                        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $PrivateQ5Authorization.Record)) -ceq $PrivateQ5Authorization.Sha256)
+                }
+                if (!$authorized){$node.Status='WAITING_Q4_EVIDENCE'}
+            }
         }
     }
     $history=[Collections.Generic.List[string]]::new()

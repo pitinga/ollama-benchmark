@@ -36,7 +36,7 @@ function New-AdaptivePrivateQueue {
                     ($licenses -join ',') -ceq ($reviewLicenses -join ',') -and
                     @($licenses|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -eq 0) {
                     $status=if($item.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}
-                    if ($status -ceq 'PENDING' -and !$digests.Add($digest)) {$status='DUPLICATE_DIGEST'}
+                    if ($status -cin @('PENDING','WAITING_Q4_EVIDENCE') -and !$digests.Add($digest)) {$status='DUPLICATE_DIGEST'}
                 }
             }
         }
@@ -346,7 +346,7 @@ function Get-AdaptivePrivateQ5Headroom {
         if ($delta -le 0){$decision.Reason='INVALID_WEIGHT_DELTA';$decision;continue}
         $decision.RequiredFreeBytes=[long][math]::Ceiling($delta*1.10+$policy.ReserveRamBytes+$policy.ConditionalWeightMarginBytes)
         $bestMinimum=-1L
-        foreach($profile in @($ref.Profiles)){
+        foreach($profile in @($ref.Profiles|Sort-Object Cache)){
             $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
             if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
             $qual=$data.Qualifications[0]

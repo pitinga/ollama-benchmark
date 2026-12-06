@@ -94,9 +94,14 @@ function Get-AdaptivePrivateQualityCompletion {
 function Invoke-AdaptivePrivateHeuristicReplayLocked {
     param([string]$Root,$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
         [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435,
-        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot)
+        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot,$ConditionalQ5)
     $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity
     if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
+    $q5Authorization=$null
+    if ($Node.Quantization -ceq 'Q5_K_M'){
+        $q5Authorization=Assert-AdaptivePrivateQ5Authorization $ConditionalQ5 $Node.Candidate $Node.Review
+        if (!$q5Authorization -or $plan.Identity.Q5AuthorizationSha256 -cne $q5Authorization.Sha256){throw 'Q5: quality replay authorization mismatch.'}
+    }
     $completed=Get-AdaptivePrivateQualityCompletion $plan $TaskBundle $RepositoryRoot
     if ($completed){return $completed}
     $functionalAdmission=Write-AdaptivePrivateFunctionalAdmission $plan
@@ -123,6 +128,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         }
         $privateQualityRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0) Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
         $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest
+        if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)) -cne $plan.Identity.CatalogSha256 -or
             @($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Digest -cne $Node.Digest) {throw 'QUALITY: local catalog changed.'}
