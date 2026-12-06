@@ -7,7 +7,7 @@ if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
     throw 'Development pilot only. Explicitly use -PilotInstalledOnly -ExclusiveOllama after closing other Ollama clients. Not a V3.8 release.'
 }
 if (!$IsWindows) {throw 'Development pilot requires Windows.'}
-foreach ($module in @('Policy','Metadata','Hardware','Scheduler','Qualification','Transport','Runtime','Checkpoint','Campaign','Functional')) {
+foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Runtime','Checkpoint','Campaign','Functional')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 $deadline=[datetime]::UtcNow.AddHours($Hours)

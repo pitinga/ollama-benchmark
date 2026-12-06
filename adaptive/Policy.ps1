@@ -13,6 +13,11 @@ function Get-AdaptivePolicy {
         FunctionalMinContext = 16384
         CompressionComparisonQuantizations = @('Q3_K_M','Q2_K')
         ReferenceWeightQuantization = 'Q4_K_M'
+        ConditionalWeightQuantization = 'Q5_K_M'
+        AllowedWeightQuantizations = @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M')
+        ConditionalWeightMarginBytes = [long]256MB
+        PreferredKvCache = 'q8_0'
+        AlternativeKvCache = 'q4_0'
         RungTuningMaxAlternatives = 8
         MarginalGainFraction = 0.02
         MarginalStagnationLimit = 2

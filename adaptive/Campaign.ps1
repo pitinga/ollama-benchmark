@@ -29,7 +29,8 @@ function Get-AdaptiveInstalledPilotCatalog {
         $candidate=Merge-AdaptiveInstalledMetadata $candidate $m $show
         $arch=[string]$candidate.Architecture
         $info=$show.model_info
-        if ($candidate.TextGeneration -ne $true) {$candidate.Status='UNSUPPORTED_PROFILE'}
+        if ($candidate.Quantization -and $candidate.Quantization -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {$candidate.Status='EXCLUDED_WEIGHT_QUANTIZATION'}
+        elseif ($candidate.TextGeneration -ne $true) {$candidate.Status='UNSUPPORTED_PROFILE'}
         elseif ($arch -and $info."$arch.context_length" -ge 2048) {
             $candidate.MaxContext=[int][math]::Min(65536,[double]$info."$arch.context_length")
             $candidate.Blocks=$info."$arch.block_count"
@@ -41,14 +42,16 @@ function Get-AdaptiveInstalledPilotCatalog {
                 if (!$candidate.KeyLength) {$candidate.KeyLength=[int]($embedding/$heads)}
                 if (!$candidate.ValueLength) {$candidate.ValueLength=[int]($embedding/$heads)}
             }
-            if (Get-AdaptiveContextBufferEstimate $candidate 2048) {$candidate.Status='PENDING'}
+            if ($candidate.Quantization -and (Get-AdaptiveContextBufferEstimate $candidate 2048)) {
+                $candidate.Status=if($candidate.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}
+            }
         }
         $rows.Add($candidate)
     }
     $aliases=@(Get-AdaptiveDigestAliases $rows.ToArray())
     foreach ($alias in $aliases) {
         $row=$rows|Where-Object {$_.Name -ceq $alias.Name}|Select-Object -First 1
-        if ($row.Status -eq 'PENDING') {$row.Status='DUPLICATE_DIGEST';$row.CanonicalName=$alias.CanonicalName}
+        if ($row.Status -in @('PENDING','WAITING_Q4_EVIDENCE')) {$row.Status='DUPLICATE_DIGEST';$row.CanonicalName=$alias.CanonicalName}
     }
     [ordered]@{SchemaVersion=1;Method='installed-only-pilot-v1';Coverage='INSTALLED_ONLY';Candidates=$rows.ToArray()}
 }
@@ -97,20 +100,32 @@ function Invoke-AdaptivePerformanceCampaign {
     # dynamically scoped Measure/Store parameters shadowing the callback.
     $campaignMeasureService=$Measure
     $campaignEvidenceStore=$Store
+    # Enforce the allowlist even when a future remote catalog supplies rows.
+    foreach ($node in $queue) {
+        if ($node.Status -eq 'PENDING') {
+            if ($node.Quantization -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {$node.Status='EXCLUDED_WEIGHT_QUANTIZATION'}
+            elseif ($node.Quantization -ieq 'Q5_K_M') {$node.Status='WAITING_Q4_EVIDENCE'}
+        }
+    }
     $history=[Collections.Generic.List[string]]::new()
     $results=[Collections.Generic.List[object]]::new()
     $summaryPath=Join-Path $Store.Directory 'performance-summary.json'
     $save={
         $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
             Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray()
-            TraversalFinished=(@($queue|Where-Object Status -eq 'PENDING').Count -eq 0)
-            Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','UNCONFIRMED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.DeferredProbes -gt 0}).Count -eq 0)
+            TraversalFinished=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE')}).Count -eq 0)
+            Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE','UNCONFIRMED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.DeferredProbes -gt 0}).Count -eq 0)
             UpdatedUtc=[datetime]::UtcNow.ToString('o')}
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $snapshot) -Replace
     }
     & $save
     while ($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(60)) {
         $candidate=Get-AdaptiveNextCandidate $queue $history.ToArray()
+        if (!$candidate -and @($queue|Where-Object Status -eq 'WAITING_Q4_EVIDENCE').Count) {
+            Resolve-AdaptiveQ5Queue $queue $results.ToArray()
+            & $save
+            $candidate=Get-AdaptiveNextCandidate $queue $history.ToArray()
+        }
         if (!$candidate) {break}
         $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $campaignEvidenceStore $c $p $campaignMeasureService}
         $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback

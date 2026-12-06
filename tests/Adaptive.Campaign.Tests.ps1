@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach ($module in @('Policy','Metadata','Hardware','Scheduler','Qualification','Checkpoint','Campaign')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Checkpoint','Campaign')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 $script:checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"};$script:checks++}
 $tag=@{name='example:2b';digest=('a'*64);size=2GB;details=@{quantization_level='Q4_K_M';parameter_size='2B'}}
@@ -15,7 +15,12 @@ Assert-Equal $c.Status 'PENDING' 'verified installed metadata'
 Assert-Equal $catalog.Candidates[1].Status 'EXCLUDED_REMOTE' 'remote excluded'
 Assert-Equal $c.KeyLength 128 'key length from embedding and heads'
 $estimate=Get-AdaptiveContextBufferEstimate $c 2048
-Assert-Equal $estimate.KvBytes (2048L*24*4*256*2) 'f16 cache calculation'
+Assert-Equal $estimate.KvBytes (2048L*24*4*256*2) 'unverified conservative cache bound'
+$q8=Get-AdaptiveContextBufferEstimate $c 2048 -EffectiveKvCache q8_0 -VerifiedFlashAttention
+$q4=Get-AdaptiveContextBufferEstimate $c 2048 -EffectiveKvCache q4_0 -VerifiedFlashAttention
+Assert-Equal $q8.KvBytes (2048L*24*4*8*34) 'q8 block storage'
+Assert-Equal $q4.KvBytes (2048L*24*4*8*18) 'q4 block storage'
+Assert-Equal ($null -eq (Get-AdaptiveContextBufferEstimate $c 2048 -EffectiveKvCache q8_0)) $true 'no unverified cache credit'
 Assert-Equal ((Get-AdaptiveContextBufferEstimate $c 8192).Bytes -gt $estimate.Bytes) $true 'context buffer increases'
 $root=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {

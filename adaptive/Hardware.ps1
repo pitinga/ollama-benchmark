@@ -34,9 +34,11 @@ function Get-AdaptiveHardwareAdmission {
 }
 
 function Get-AdaptiveContextBufferEstimate {
-    param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][int]$Context)
-    # Conservative f16 KV estimate from explicit transformer metadata, using
-    # all layers and KV heads (no credit for sliding windows or quantization).
+    param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][int]$Context,
+        [ValidateSet('UNVERIFIED','q8_0','q4_0')][string]$EffectiveKvCache='UNVERIFIED',
+        [switch]$VerifiedFlashAttention)
+    # Unknown server profile uses a conservative upper estimate only, not a
+    # selected f16 test profile. Quantization credit requires verified FA.
     # Runtime buffers are a provisional estimate, not a measured hard limit.
     if ($Context -lt 2048 -or $Context -gt 65536 -or $Candidate.SizeBytes -le 0) {return}
     $blocks=$Candidate.Blocks;$heads=$Candidate.KvHeads
@@ -47,8 +49,16 @@ function Get-AdaptiveContextBufferEstimate {
     # Some hybrid/recurrent architectures require additional state. Admit
     # only explicitly supported conventional transformer architectures here.
     if ($Candidate.Architecture -notin @('llama','qwen2','qwen3','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
-    $kv=[double]$Context*$blocks*$heads*($key+$value)*2
+    if ($EffectiveKvCache -ne 'UNVERIFIED' -and !$VerifiedFlashAttention) {return}
+    # GGML block storage includes scale overhead; round each head dimension
+    # up separately, avoiding optimistic fractional block estimates.
+    $headBytes=switch ($EffectiveKvCache) {
+        'q8_0' {([math]::Ceiling($key/32.0)+[math]::Ceiling($value/32.0))*34}
+        'q4_0' {([math]::Ceiling($key/32.0)+[math]::Ceiling($value/32.0))*18}
+        default {($key+$value)*2}
+    }
+    $kv=[double]$Context*$blocks*$heads*$headBytes
     $buffer=[math]::Ceiling($kv*1.25+1GB+0.10*$Candidate.SizeBytes)
     if ($buffer -gt 10TB -or $buffer -le 0) {return}
-    [pscustomobject]@{Bytes=[long]$buffer;KvBytes=[long]$kv;Method='f16-full-kv-plus-25pct-and-1gib-plus-10pct-weights-v1';EstimatedOnly=$true}
+    [pscustomobject]@{Bytes=[long]$buffer;KvBytes=[long]$kv;Method='full-kv-plus-25pct-and-1gib-plus-10pct-weights-v2';EffectiveKvCache=$EffectiveKvCache;ConservativeUnverifiedBound=($EffectiveKvCache -eq 'UNVERIFIED');EstimatedOnly=$true}
 }
