@@ -5,7 +5,7 @@
 function New-AdaptiveStagingPlan {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][byte[]]$RawManifest,
         [Parameter(Mandatory)]$Reviewed,[Parameter(Mandatory)]$Hardware,
-        [Parameter(Mandatory)][long]$ContextBufferBytes,[long]$AdditionalDiskBytes=-1)
+        [Parameter(Mandatory)][long]$ContextBufferBytes,[long]$AdditionalDiskBytes=-1,$ConditionalQ5)
     $p=Get-AdaptivePolicy
     $result=[ordered]@{Status='REMOTE_REVIEW_REQUIRED';ManifestDigest=$null;ReservedBytes=$null;Descriptors=@()}
     if ($Candidate.Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Candidate.Tag -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or
@@ -36,9 +36,11 @@ function New-AdaptiveStagingPlan {
         $Reviewed.GeometryVerified -ne $true -or $Reviewed.Context -ne 2048 -or
         $Reviewed.ContextBufferBytes -ne $ContextBufferBytes -or $ContextBufferBytes -le 0) {return $result}
     if ($Candidate.Quantization -ieq $p.ConditionalWeightQuantization) {
-        # Q5 cannot stage on a generic review receipt. Requires separate
-        # qualification of the matching Q4 variant in the eventual scheduler.
-        $result.Status='WAITING_Q4_EVIDENCE';return $result
+        # Generic review alone cannot authorize Q5. Recompute the exact
+        # file-backed Q4 evidence and verify the durable per-pair receipt.
+        if (!$ConditionalQ5 -or !(Assert-AdaptivePrivateQ5Authorization $ConditionalQ5 $Candidate $Reviewed)){
+            $result.Status='WAITING_Q4_EVIDENCE';return $result
+        }
     }
     $copy=[ordered]@{Locality='LOCAL_VERIFIED';TextGeneration=$true;SizeBytes=$manifest.SizeBytes;Digest=$digest;Installed=$false}
     $admission=Get-AdaptiveHardwareAdmission $copy $Hardware $ContextBufferBytes -AdditionalDiskBytes $AdditionalDiskBytes
@@ -143,7 +145,7 @@ function Invoke-AdaptiveStagedDownload {
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$Fetch={param($family,$descriptor,$destination,$until,$guard) Receive-AdaptivePinnedBlob $family $descriptor $destination $until $guard},
-        [scriptblock]$ResourceGuard,
+        [scriptblock]$ResourceGuard,$ConditionalQ5,
         [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
     # This service is intentionally not called by the production pilot yet.
     # The caller must hold both campaign locks and pass the real disk/physical
@@ -181,7 +183,7 @@ function Invoke-AdaptiveStagedDownload {
         $inventory.SharedDiskVolume=$true
         # First validate identity, license, RAM, and current disk floors.
         # Calculate additional bytes only after verifying existing blobs.
-        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0
+        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0 -ConditionalQ5 $ConditionalQ5
         if ($staging.Status -cnotin @('STAGING_ADMITTED','DISK_ADMISSION_DEFERRED')) {return $staging}
         # Validated candidate identity and RAM first. No current-target eviction.
         $targetDigest=ConvertTo-AdaptiveDigest $Candidate.Digest
@@ -205,7 +207,7 @@ function Invoke-AdaptiveStagedDownload {
         $null=Invoke-AdaptiveStageReclamationLocked $root 0 $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
         $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
-        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0
+        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0 -ConditionalQ5 $ConditionalQ5
         if ($staging.Status -cne 'STAGING_ADMITTED') {return $staging}
         $directory=Assert-AdaptiveStagePath (Join-Path $root $staging.ManifestDigest) -MayNotExist
         $null=[IO.Directory]::CreateDirectory($directory)
@@ -226,12 +228,12 @@ function Invoke-AdaptiveStagedDownload {
         $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
         $needed=$charge+[long]$RawManifest.Length+1MB
-        $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed
+        $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed -ConditionalQ5 $ConditionalQ5
         if ($admission.Status -ceq 'DISK_ADMISSION_DEFERRED') {
             $null=Invoke-AdaptiveStageReclamationLocked $root $needed $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
             $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
             $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
-            $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed
+            $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed -ConditionalQ5 $ConditionalQ5
         }
         if ($admission.Status -cne 'STAGING_ADMITTED') {return $admission}
         Initialize-AdaptiveStageOwnership $directory $staging.ManifestDigest $RawManifest

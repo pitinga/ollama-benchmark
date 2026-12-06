@@ -7,8 +7,18 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
-        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview)
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5)
     $privatePilotSession=$null
+    $allowed=@('Q4_K_M','Q3_K_M','Q2_K')
+    $q5Authorization=$null
+    if ($ExpectedQuantization -ceq 'Q5_K_M'){
+        if (!$ConditionalQ5 -or $ConditionalQ5.QueueIdentity -cne $QueueIdentity){throw 'Q5: conditional queue authorization required.'}
+        $node=@($ConditionalQ5.Nodes|Where-Object {$_.Digest -ceq $digest -and $_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE' -and $_.Quantization -ceq 'Q5_K_M'})
+        if ($node.Count -ne 1){throw 'Q5: conditional candidate not unique.'}
+        $q5Authorization=Assert-AdaptivePrivateQ5Authorization $ConditionalQ5 $node[0].Candidate $AutomaticReview
+        if (!$q5Authorization){throw 'Q5: durable authorization missing.'}
+        $allowed+=@('Q5_K_M')
+    }
     Assert-AdaptiveNoOutstandingOwnership $root
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}
     if (!(& $offline $null)) {throw 'SERVER: previous private server or listener requires review.'}
@@ -28,9 +38,9 @@ function Invoke-AdaptivePrivatePilotLocked {
         $catalog=Get-AdaptiveInstalledPilotCatalog $deadline -Request $privatePilotRequest
         if (@($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Name -cne 'benchmark-model:latest' -or
             (ConvertTo-AdaptiveDigest $catalog.Candidates[0].Digest) -cne $digest -or
-            $catalog.Candidates[0].Quantization -notin @('Q4_K_M','Q3_K_M','Q2_K')) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
+            $catalog.Candidates[0].Quantization -notin $allowed) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
         if ($QueueIdentity) {
-            if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedQuantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K') -or
+            if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedQuantization -cnotin $allowed -or
                 $catalog.Candidates[0].Quantization -ine $ExpectedQuantization) {throw 'CATALOG: runtime quantization differs from reviewed candidate.'}
             $actualEstimate=Get-AdaptiveContextBufferEstimate $catalog.Candidates[0] 2048
             if (!$actualEstimate -or $ReviewedContextBufferBytes -lt $actualEstimate.Bytes) {
@@ -49,6 +59,7 @@ function Invoke-AdaptivePrivatePilotLocked {
                 RequestedFlashAttention=$true;Backend='OBSERVED_ALLOCATION_ONLY';ProfileVerificationRequired=$true}
             ManifestDigest=$digest;ModelsDirectory=$privatePilotSession.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
         if ($QueueIdentity) {$identity.QueueIdentity=$QueueIdentity}
+        if ($q5Authorization){$identity.Q5AuthorizationSha256=$q5Authorization.Sha256}
         $privatePilotStore=New-AdaptiveCampaignStore $root $identity
         $catalogPath=Join-Path $privatePilotStore.Directory 'campaign-catalog.json'
         if (![IO.File]::Exists($catalogPath)) {Write-AdaptiveAtomicBytes $catalogPath (Get-AdaptiveJsonBytes $catalog)}

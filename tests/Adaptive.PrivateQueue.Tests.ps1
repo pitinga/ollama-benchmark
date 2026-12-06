@@ -224,5 +224,24 @@ try {
     $duplicate=@{};foreach($key in $q5.Keys){$duplicate[$key]=$q5[$key]}
     $duplicate.Digest='c'*64;$duplicate.Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=$duplicate.Digest;PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}}
     Assert-Equal @(Get-AdaptivePrivateWeightComparisons @($ref,$q5,$duplicate)).Count 0 'ambiguous Q5 pair rejected'
+    # Admission needs complete Q4 evidence from both caches and a durable
+    # receipt. The diagnostic alone never changes eligibility.
+    Resolve-AdaptivePrivateQ5Admissions $root $rows $queueId
+    Assert-Equal $q5.Status 'WAITING_Q4_EVIDENCE' 'single completed profile does not authorize Q5'
+    $ref.Profiles+=@((New-Q5ReferenceProfile 'q4_0' 3GB))
+    $q5.Candidate=@{Name=$q5.Name;Digest=$q5.Digest;SizeBytes=$q5.SizeBytes}
+    $context=@{Root=$root;Nodes=$rows;QueueIdentity=$queueId}
+    Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review)) $true 'no durable permission'
+    Resolve-AdaptivePrivateQ5Admissions $root $rows $queueId
+    Assert-Equal $q5.Status 'PENDING' 'approved Q5 admitted independently'
+    $auth=Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review
+    Assert-Equal $auth.Sha256 $q5.Q5AuthorizationSha256 'same durable permission'
+    $again=Get-AdaptivePrivateQ5Authorization $root $rows $queueId $q5 -Create
+    Assert-Equal $again.Sha256 $auth.Sha256 'idempotent resume'
+    $wrong=@{Name=$q5.Name;Digest=$q5.Digest;SizeBytes=4GB}
+    Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $wrong $q5.Review)) $true 'changed candidate size refused'
+    $receipt=Join-Path $root "private-queues/$queueId/q5-authorizations/$($auth.Record.PairKey).json"
+    [IO.File]::AppendAllText($receipt,' ')
+    Assert-Throws {Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review} 'tampered authorization refused'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'

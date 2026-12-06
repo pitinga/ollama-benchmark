@@ -112,7 +112,7 @@ function Invoke-AdaptivePrivateQueue {
     param([Parameter(Mandatory)]$Nodes,[Parameter(Mandatory)][datetime]$DeadlineUtc,
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
-        [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality)
+        [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional)
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
     $history=[Collections.Generic.List[string]]::new()
@@ -129,7 +129,12 @@ function Invoke-AdaptivePrivateQueue {
     }
     while($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
         $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
-        $node=Get-AdaptiveNextCandidate $eligible $history.ToArray()
+        $ordinary=@($eligible|Where-Object {$_.Quantization -ine 'Q5_K_M'})
+        if (!$ordinary.Count -and $ResolveConditional){
+            $null=& $ResolveConditional $Nodes
+            $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
+        }
+        $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $history.ToArray()
         if (!$node) {break}
         $node.Attempted=$true;$history.Add($node.Family)
         & $Save $Nodes
@@ -364,8 +369,59 @@ function Get-AdaptivePrivateQ5Headroom {
         }
         if ($bestMinimum -ge 0){
             $decision.Eligible=$bestMinimum -ge $decision.RequiredFreeBytes
-            $decision.Reason=if($decision.Eligible){'Q4_HEADROOM_CONFIRMED_STAGING_NOT_ENABLED'}else{'Q4_HEADROOM_INSUFFICIENT'}
+            $decision.Reason=if($decision.Eligible){'Q4_HEADROOM_CONFIRMED'}else{'Q4_HEADROOM_INSUFFICIENT'}
         }
         $decision
+    }
+}
+
+
+function Get-AdaptivePrivateQ5AuthorizationRecord {
+    param([string]$Root,$Nodes,[string]$QueueIdentity,$Node)
+    if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $Node.Quantization -cne 'Q5_K_M' -or
+        $Node.InitialStatus -cne 'WAITING_Q4_EVIDENCE' -or $Node.Digest -cnotmatch '^[a-f0-9]{64}$'){return}
+    $key=Get-AdaptiveReviewedPairKey $Node
+    if (!$key){return}
+    $decisions=@(Get-AdaptivePrivateQ5Headroom $Root $Nodes $QueueIdentity | Where-Object {$_.PairKey -ceq $key -and $_.CandidateDigest -ceq $Node.Digest -and $_.Eligible -eq $true})
+    if ($decisions.Count -ne 1){return}
+    $decision=$decisions[0]
+    $refs=@($Nodes|Where-Object {$_.Digest -ceq $decision.ReferenceDigest -and $_.InitialStatus -ceq 'PENDING' -and $_.Quantization -ceq 'Q4_K_M'})
+    if ($refs.Count -ne 1 -or (Get-AdaptivePrivateQueueOutcome $Root $refs[0] $QueueIdentity) -cne 'QUALITY_PENDING'){return}
+    # A hash-bound complete two-cache traversal is required; the actual
+    # qualified cache with greatest minimum free memory supplies headroom.
+    [ordered]@{Schema=1;Method='CONDITIONAL_Q5_V1';Queue=$QueueIdentity;PairKey=$key;CandidateDigest=$Node.Digest
+        CandidateName=$Node.Name;CandidateReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Node.Review))
+        ReferenceDigest=$decision.ReferenceDigest;ReferenceReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $refs[0].Review))
+        ReferenceProfiles=@($refs[0].Profiles|Sort-Object Cache);Headroom=$decision}
+}
+function Get-AdaptivePrivateQ5Authorization {
+    param([string]$Root,$Nodes,[string]$QueueIdentity,$Node,[switch]$Create)
+    $record=Get-AdaptivePrivateQ5AuthorizationRecord $Root $Nodes $QueueIdentity $Node
+    if (!$record){return}
+    $bytes=Get-AdaptiveJsonBytes $record;$sha=Get-AdaptiveSha256 $bytes
+    $dir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/q5-authorizations") -MayNotExist
+    $path=Assert-AdaptiveStagePath (Join-Path $dir "$($record.PairKey).json") -MayNotExist
+    if (![IO.File]::Exists($path)){
+        if (!$Create){return}
+        $null=[IO.Directory]::CreateDirectory($dir)
+        Write-AdaptiveAtomicBytes $path $bytes
+    }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha){throw 'Q5: existing group authorization differs; explicit review required.'}
+    [ordered]@{Sha256=$sha;Record=$record}
+}
+function Assert-AdaptivePrivateQ5Authorization {
+    param($Context,$Candidate,$Review)
+    if (!$Context -or $Context.QueueIdentity -cnotmatch '^[a-f0-9]{64}$'){return}
+    $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
+    $nodes=@($Context.Nodes|Where-Object {$_.Digest -ceq $digest -and $_.Name -ceq $Candidate.Name -and $_.Quantization -ceq 'Q5_K_M' -and $_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE'})
+    if ($nodes.Count -ne 1 -or $nodes[0].SizeBytes -ne $Candidate.SizeBytes -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $nodes[0].Review)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Review))){return}
+    Get-AdaptivePrivateQ5Authorization $Context.Root $Context.Nodes $Context.QueueIdentity $nodes[0]
+}
+function Resolve-AdaptivePrivateQ5Admissions {
+    param([string]$Root,$Nodes,[string]$QueueIdentity)
+    foreach($node in @($Nodes|Where-Object {$_.Status -ceq 'WAITING_Q4_EVIDENCE' -and !$_.Attempted})){
+        $auth=Get-AdaptivePrivateQ5Authorization $Root $Nodes $QueueIdentity $node -Create
+        if ($auth){$node.Q5AuthorizationSha256=$auth.Sha256;$node.Status='PENDING'}
     }
 }

@@ -72,6 +72,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     if (![IO.File]::Exists($idPath)){Write-AdaptiveAtomicBytes $idPath $identityBytes}
     if ((Get-FileHash -LiteralPath $idPath -Algorithm SHA256).Hash -ine $queueId){throw 'QUEUE: identity changed.'}
     $summaryPath=Join-Path $directory 'queue-summary.json'
+    $conditionalQ5=@{Root=$root;Nodes=$nodes;QueueIdentity=$queueId}
     if ([IO.File]::Exists($summaryPath)) {
         # Resume only same immutable identity. Re-run incomplete profiles
         # from their own checkpoints; completed profiles are hash-verified.
@@ -85,6 +86,21 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
                 if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true) {$node.Profiles+=@($profile)}
             }
             if ($node.Profiles.Count -eq 2) {$node.Status=Get-AdaptivePrivateQueueOutcome $root $node $queueId}
+        }
+        # Restore Q5 only after its Q4 references have been reconstructed.
+        foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE'})){
+            $auth=Get-AdaptivePrivateQ5Authorization $root $nodes $queueId $node
+            if (!$auth){continue}
+            $node.Q5AuthorizationSha256=$auth.Sha256;$node.Status='PENDING'
+            $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
+            if ($old.Count -ne 1){throw 'Q5: missing saved candidate.'}
+            foreach($profile in @($old[0].Profiles)){
+                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
+                $profileIdentity=Read-AdaptiveStageJson (Join-Path $root "$($profile.Campaign)/identity.json")
+                if ($profileIdentity.Q5AuthorizationSha256 -cne $auth.Sha256){throw 'Q5: saved profile authorization mismatch.'}
+                if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true){$node.Profiles+=@($profile)}
+            }
+            if ($node.Profiles.Count -eq 2){$node.Status=Get-AdaptivePrivateQueueOutcome $root $node $queueId}
         }
     }
     $verifyCompletedQuality={
@@ -104,7 +120,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         param($queueRows)
         $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
-            Quality=$row.Quality;StorageStatus=$row.StorageStatus;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
+            Quality=$row.Quality;StorageStatus=$row.StorageStatus;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
             GlobalCoverageComplete=$false;QualityComplete=$false;UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
             WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
@@ -132,6 +148,9 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $prepare={
         param($queueNode,$until)
         Assert-AdaptiveNoOutstandingOwnership $root
+        if ($queueNode.Quantization -ceq 'Q5_K_M' -and !(Assert-AdaptivePrivateQ5Authorization $conditionalQ5 $queueNode.Candidate $queueNode.Review)){
+            return @{Status='WAITING_Q4_EVIDENCE'}
+        }
         if (!(& $offline $null)) {throw 'QUEUE: offline proof required before preparation.'}
         $stageDir=Join-Path $root "download-staging/$($queueNode.Digest)"
         $promotionPath=Join-Path $stageDir 'promotion.json'
@@ -159,7 +178,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         $disk=Get-AdaptiveDiskBytes $root
         $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
             ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
-        $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until
+        $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5
         # First staging tries exact missing bytes and staging reclamation.
         # Only then reclaim installed private stores. Recheck real disk space
         # and retry at most twice (initial floor then exact missing bytes).
@@ -167,7 +186,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             $required=if($null -ne $staged.AdditionalDiskBytes){[long]$staged.AdditionalDiskBytes}else{[long]$queueNode.SizeBytes+$fresh.RawBytes.Length+1MB}
             $reclaimed=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId $queueNode.Digest $required $until $evictForSpace -VerifyCompletedQuality $verifyCompletedQuality
             if ($reclaimed.Status -cne 'SPACE_AVAILABLE'){break}
-            $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until
+            $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5
         }
         if ($staged.Status -cne 'STAGED_NOT_INSTALLED') {return @{Status=$staged.Status}}
         $queueNode.StorageStatus='STAGED_NOT_INSTALLED'
@@ -175,7 +194,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     }
     $run={
         param($queueNode,$cache,$until)
-        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
         $path=Join-Path $out.Store.Directory 'performance-summary.json'
         $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
@@ -203,6 +222,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         }
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot
     }
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality
+    $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5
     Write-Host "Reviewed private queue results: $summaryPath"
 } finally {foreach($lock in $locks){$lock.Dispose()}}
