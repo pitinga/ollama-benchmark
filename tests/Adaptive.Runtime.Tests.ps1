@@ -5,6 +5,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../adaptive/Qualification.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Transport.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Runtime.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Heuristic.ps1')
 $script:Checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
 $c=@{Name='example:2b';Digest=('a'*64);Installed=$true;Locality='LOCAL_VERIFIED';TextGeneration=$true}
@@ -23,6 +24,7 @@ $request={
             if ($script:fail) {throw 'mock transport failure'}
             $script:events.Add('generate')
             $answer='valid output';$output=$p.OutputTarget
+            if ($p.Kind -eq 'HeuristicReview') {$answer='{"issues":["one"],"patch":"Write-Host 1","tests":["verify"]}'}
             if ($body.prompt -match 'policyCode: POLICY-([a-f0-9]+)') {$answer="POLICY-$($Matches[1]) LAST-$($Matches[1])";$output=24}
             @{Data=@{done=$true;done_reason='stop';eval_count=$output;eval_duration=$output*1e9/12;prompt_eval_count=$p.InputTarget;prompt_eval_duration=$p.InputTarget*1e9/100};Answer=$answer;FirstTextSec=1.0;ThinkingObserved=$false;WallSec=2}
         }
@@ -58,4 +60,12 @@ $script:events.Clear()
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true}}
 Assert-Equal $d.EffectiveProfile.EffectiveKvCache 'q8_0' 'verified profile recorded'
 Assert-Equal $d.Status 'OK' 'verified profile measurement'
+$case=Get-AdaptiveReviewCases|Where-Object Id -eq 'powershell'
+$p=New-AdaptiveProbe 'review-powershell' 0 8 16384
+$p.Kind='HeuristicReview';$p.OutputTarget=$case.Output
+$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ReviewCase $case
+Assert-Equal $d.Status 'OK' 'heuristic review valid'
+Assert-Equal $d.CaseId 'powershell' 'review case identity'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,unload,CLEARED' 'review runtime cleanup'
 Write-Host "$script:Checks adaptive runtime assertions passed."

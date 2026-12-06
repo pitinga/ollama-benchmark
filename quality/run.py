@@ -169,7 +169,7 @@ def sandbox_args(image, task, name):
             "--cpus=1", "--pids-limit=64", "--ulimit", "fsize=16777216:16777216",
             "--log-driver=none", "--env", "HOME=/tmp", "--env", "XDG_CACHE_HOME=/tmp",
             "--env", "OPENBLAS_NUM_THREADS=1", "--env", "OMP_NUM_THREADS=1",
-            "--entrypoint", "node" if is_js else "python", image,
+            "--entrypoint", "node" if is_js else ("python3" if task["suite"] == "multipl-e-java" else "python"), image,
             *(["-e", worker] if is_js else ["-I", "-c", worker])]
 
 

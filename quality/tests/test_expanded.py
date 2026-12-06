@@ -36,7 +36,7 @@ class ExpandedTests(unittest.TestCase):
             self.assertEqual(run.extract_code(task, task["prompt"]+"return x+1;"), "return x+1;")
             args = run.sandbox_args("sha256:"+"a"*64, task, "test")
             self.assertIn("--network=none", args)
-            self.assertIn("node" if task is TS else "python", args)
+            self.assertIn("node" if task is TS else "python3", args)
         self.assertEqual(len(run.summarize([JAVA,TS,MBPP], {})), 3)
 
     def test_multipl_e_language_configs(self):
