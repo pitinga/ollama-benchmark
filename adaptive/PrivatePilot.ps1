@@ -6,7 +6,8 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$digest,[Parameter(Mandatory)][string]$ProtectedModelsDirectory,
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
-        [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected)
+        [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0)
     $privatePilotSession=$null
     Assert-AdaptiveNoOutstandingOwnership $root
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}
@@ -25,6 +26,14 @@ function Invoke-AdaptivePrivatePilotLocked {
         if (@($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Name -cne 'benchmark-model:latest' -or
             (ConvertTo-AdaptiveDigest $catalog.Candidates[0].Digest) -cne $digest -or
             $catalog.Candidates[0].Quantization -notin @('Q4_K_M','Q3_K_M','Q2_K')) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
+        if ($QueueIdentity) {
+            if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedQuantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K') -or
+                $catalog.Candidates[0].Quantization -ine $ExpectedQuantization) {throw 'CATALOG: runtime quantization differs from reviewed candidate.'}
+            $actualEstimate=Get-AdaptiveContextBufferEstimate $catalog.Candidates[0] 2048
+            if (!$actualEstimate -or $ReviewedContextBufferBytes -lt $actualEstimate.Bytes) {
+                return @{Status='REMOTE_GEOMETRY_REVIEW_REQUIRED';ManifestDigest=$digest}
+            }
+        }
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
         $source=@(Get-ChildItem (Join-Path $RepositoryRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
@@ -36,6 +45,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             RuntimeProfile=[ordered]@{Mode='PRIVATE_STAGED_MODEL_PILOT';ExecutableSha256=$privatePilotSession.ExecutableSha256;RequestedKvCache=$Cache
                 RequestedFlashAttention=$true;Backend='OBSERVED_ALLOCATION_ONLY';ProfileVerificationRequired=$true}
             ManifestDigest=$digest;ModelsDirectory=$privatePilotSession.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
+        if ($QueueIdentity) {$identity.QueueIdentity=$QueueIdentity}
         $privatePilotStore=New-AdaptiveCampaignStore $root $identity
         $catalogPath=Join-Path $privatePilotStore.Directory 'campaign-catalog.json'
         if (![IO.File]::Exists($catalogPath)) {Write-AdaptiveAtomicBytes $catalogPath (Get-AdaptiveJsonBytes $catalog)}

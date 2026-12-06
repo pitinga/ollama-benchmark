@@ -21,7 +21,10 @@ $started=[datetime]::UtcNow;$deadline=$started.AddHours($Hours)
 $catalog=Read-AdaptiveRemoteCatalog $CatalogPath $CatalogSha256 '0.40.21'
 $null=Assert-AdaptiveStagePath $ReviewPath
 if ($ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $ReviewPath -Algorithm SHA256).Hash -ine $ReviewSha256) {throw 'QUEUE: review snapshot digest mismatch.'}
-$reviews=Read-AdaptiveStageJson $ReviewPath
+if ([IO.FileInfo]::new($ReviewPath).Length -gt 4MB) {throw 'QUEUE: review document exceeds metadata budget.'}
+$reviewBytes=[IO.File]::ReadAllBytes($ReviewPath)
+if ((Get-AdaptiveSha256 $reviewBytes) -cne $ReviewSha256) {throw 'QUEUE: review document changed.'}
+$reviews=[Text.UTF8Encoding]::new($false,$true).GetString($reviewBytes)|ConvertFrom-Json -AsHashtable
 if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot not bound to catalog.'}
 $nodes=New-AdaptivePrivateQueue $catalog $reviews
 $locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
@@ -53,14 +56,14 @@ try {
         # from their own checkpoints; completed profiles are hash-verified.
         $prior=Read-AdaptiveStageJson $summaryPath
         if ($prior.Queue -cne $queueId -or @($prior.Candidates).Count -ne $nodes.Count) {throw 'QUEUE: resume identity mismatch.'}
-        foreach($node in @($nodes|Where-Object InitialStatus -ceq 'PENDING')) {
+        foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'PENDING'})) {
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
             foreach($profile in @($old[0].Profiles)){
-                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest
+                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
                 if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true) {$node.Profiles+=@($profile)}
             }
-            if ($node.Profiles.Count -eq 2) {$node.Status=Get-AdaptivePrivateQueueOutcome $root $node}
+            if ($node.Profiles.Count -eq 2) {$node.Status=Get-AdaptivePrivateQueueOutcome $root $node $queueId}
         }
     }
     $save={
@@ -81,7 +84,7 @@ try {
         }
     }
     # Recover interrupted/unfinished rejection cleanup before new downloads.
-    foreach($node in @($nodes|Where-Object Status -ceq 'CONFIRMED_REJECTED')){& $reject $node $deadline}
+    foreach($node in @($nodes|Where-Object {$_.Status -ceq 'CONFIRMED_REJECTED'})){& $reject $node $deadline}
     $prepare={
         param($queueNode,$until)
         Assert-AdaptiveNoOutstandingOwnership $root
@@ -94,7 +97,8 @@ try {
         }
         # Resolve the tag again, then refuse any change of immutable digest
         # or size. Native Ollama pull is intentionally not used.
-        $fresh=Get-AdaptiveRegistryManifest $queueNode.Family $queueNode.Tag $until -IncludeRaw
+        try {$fresh=Get-AdaptiveRegistryManifest $queueNode.Family $queueNode.Tag $until -IncludeRaw}
+        catch {return @{Status='REMOTE_MANIFEST_UNAVAILABLE'}}
         if ($fresh.Digest -cne $queueNode.Digest -or $fresh.SizeBytes -ne $queueNode.SizeBytes) {return @{Status='REMOTE_MANIFEST_CHANGED'}}
         $disk=Get-AdaptiveDiskBytes $root
         $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
@@ -105,14 +109,14 @@ try {
     }
     $run={
         param($queueNode,$cache,$until)
-        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
         $path=Join-Path $out.Store.Directory 'performance-summary.json'
         $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
-        $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest
+        $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest $queueId
         @{Status='PERFORMANCE_RECORDED';Profile=$ref}
     }
-    $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode}
+    $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode $queueId}
     Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject
     Write-Host "Reviewed private queue results: $summaryPath"
 } finally {foreach($lock in $locks){$lock.Dispose()}}

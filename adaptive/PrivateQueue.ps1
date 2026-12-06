@@ -45,11 +45,11 @@ function New-AdaptivePrivateQueue {
             Candidate=$item;Review=$review;Attempted=$false})
     }
     # Unknown review digests cannot silently authorize a future catalog.
-    foreach($digest in $reviews.Keys){if (!@($rows|Where-Object Digest -ceq $digest).Count){throw 'QUEUE: review digest absent from catalog.'}}
+    foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
     return ,$rows.ToArray()
 }
 function Get-AdaptivePrivateQueueProfileEvidence {
-    param([string]$Root,$Profile,[string]$Digest)
+    param([string]$Root,$Profile,[string]$Digest,[string]$QueueIdentity)
     if ($Profile.Cache -cnotin @('q8_0','q4_0') -or $Profile.Campaign -cnotmatch '^[a-f0-9]{64}$' -or
         $Profile.SummarySha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'QUEUE: invalid profile reference.'}
     $directory=Join-Path $Root $Profile.Campaign
@@ -59,16 +59,23 @@ function Get-AdaptivePrivateQueueProfileEvidence {
         (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Profile.SummarySha256) {throw 'QUEUE: profile evidence changed.'}
     $identity=Read-AdaptiveStageJson $identityPath
     $data=Read-AdaptiveStageJson $path
-    if ($identity.ManifestDigest -cne $Digest -or $identity.RuntimeProfile.RequestedKvCache -cne $Profile.Cache -or
+    if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $identity.QueueIdentity -cne $QueueIdentity -or
+        $identity.Protocol -cne '3.8' -or $identity.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT' -or
+        $identity.ManifestDigest -cne $Digest -or $identity.RuntimeProfile.RequestedKvCache -cne $Profile.Cache -or
         $data.Campaign -cne $Profile.Campaign -or $data.Coverage -cne 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -or
         @($data.Candidates).Count -ne 1 -or (ConvertTo-AdaptiveDigest $data.Candidates[0].Digest) -cne $Digest) {throw 'QUEUE: profile not bound to candidate.'}
+    foreach($measurement in @($data.Qualifications|ForEach-Object {$_.Measurements}|Where-Object {$_.Status -ceq 'OK'})) {
+        if ($measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
+            $measurement.EffectiveProfile.EffectiveKvCache -cne $Profile.Cache -or
+            $measurement.EffectiveProfile.FlashAttention -ne $true) {throw 'QUEUE: measured cache/FA evidence mismatch.'}
+    }
     $data
 }
 function Get-AdaptivePrivateQueueOutcome {
-    param([string]$Root,$Node)
+    param([string]$Root,$Node,[string]$QueueIdentity)
     $profiles=@($Node.Profiles)
     if (@($profiles|Group-Object Cache|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate cache evidence.'}
-    $evidence=@(foreach($profile in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest})
+    $evidence=@(foreach($profile in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity})
     if ($profiles.Count -ne 2) {return 'PROFILE_PENDING'}
     # Never label a model rejected on a single cache profile.
     $rejections=@(foreach($data in $evidence){Get-AdaptivePrivatePilotRejection $data $Node.Digest})
@@ -80,7 +87,7 @@ function Get-AdaptivePrivateQueueOutcome {
 }
 function Write-AdaptivePrivateQueueRejection {
     param([string]$Root,$Node,[string]$QueueIdentity)
-    if ((Get-AdaptivePrivateQueueOutcome $Root $Node) -cne 'CONFIRMED_REJECTED') {throw 'QUEUE: incomplete rejection evidence.'}
+    if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'CONFIRMED_REJECTED') {throw 'QUEUE: incomplete rejection evidence.'}
     $directory=Assert-AdaptiveStagePath (Join-Path $Root 'download-staging/retention-decisions') -MayNotExist
     $null=[IO.Directory]::CreateDirectory($directory)
     $evidenceDir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/rejections") -MayNotExist
@@ -120,7 +127,7 @@ function Invoke-AdaptivePrivateQueue {
         if ($prepared.Status -cne 'READY') {$node.Status=$prepared.Status;& $Save $Nodes;continue}
         foreach($cache in @('q8_0','q4_0')) {
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
-            if (@($node.Profiles|Where-Object Cache -ceq $cache).Count) {continue}
+            if (@($node.Profiles|Where-Object {$_.Cache -ceq $cache}).Count) {continue}
             $out=& $RunProfile $node $cache $DeadlineUtc
             if ($out.Status -cne 'PERFORMANCE_RECORDED') {$node.Status=$out.Status;break}
             if ($out.Profile.Cache -cne $cache) {throw 'QUEUE: profile result mismatch.'}

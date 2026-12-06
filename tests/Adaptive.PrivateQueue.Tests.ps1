@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Scheduler','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Scheduler','Checkpoint','Download','OwnedServer','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Candidate($Family,$Tag,$Digest,$Size,$Quant='Q4_K_M'){
     [ordered]@{Name="$Family"+':'+$Tag;Family=$Family;Tag=$Tag;Digest=$Digest;ParametersB=$Size;SizeBytes=$Size*1GB
@@ -17,10 +17,10 @@ $q5=Candidate two q5 ('e'*64) 3 'Q5_K_M'
 $catalog=@{Candidates=@($a,$b,$c,$d,$alias,$q5)}
 $review=@{Schema=1;Reviews=@((Review $a.Digest),(Review $b.Digest),(Review $c.Digest),(Review $q5.Digest))}
 $nodes=New-AdaptivePrivateQueue $catalog $review
-Assert-Equal (@($nodes|Where-Object Status -ceq 'PENDING').Count) 3 'three reviewed digests only'
-Assert-Equal ($nodes|Where-Object Name -ceq 'one:latest').Status 'DUPLICATE_DIGEST' 'alias not repeated'
-Assert-Equal ($nodes|Where-Object Name -ceq 'three:8b').Status 'REMOTE_REVIEW_REQUIRED' 'unreviewed not admitted'
-Assert-Equal ($nodes|Where-Object Name -ceq 'two:q5').Status 'WAITING_Q4_EVIDENCE' 'Q5 blocked'
+Assert-Equal (@($nodes|Where-Object {$_.Status -ceq 'PENDING'}).Count) 3 'three reviewed digests only'
+Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'one:latest'}).Status 'DUPLICATE_DIGEST' 'alias not repeated'
+Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'three:8b'}).Status 'REMOTE_REVIEW_REQUIRED' 'unreviewed not admitted'
+Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'two:q5'}).Status 'WAITING_Q4_EVIDENCE' 'Q5 blocked'
 $script:events=[Collections.Generic.List[string]]::new()
 $prepare={param($node,$until)
     $script:events.Add("prepare:$($node.Name)")
@@ -39,9 +39,50 @@ $evaluate={param($node)
 $reject={param($node,$until) $script:events.Add("reject:$($node.Name)")}
 Invoke-AdaptivePrivateQueue $nodes ([datetime]::UtcNow.AddMinutes(5)) $prepare $run $save $evaluate $reject
 Assert-Equal ($script:events -join ',') 'prepare:one:2b,one:2b:q8_0,one:2b:q4_0,reject:one:2b,prepare:two:3b,prepare:one:4b,one:4b:q8_0,one:4b:q4_0' 'fair queue and cleanup before next download'
-Assert-Equal ($nodes|Where-Object Name -ceq 'two:3b').Status 'DISK_ADMISSION_DEFERRED' 'disk deferral not failure'
-Assert-Equal ($nodes|Where-Object Name -ceq 'one:4b').Status 'QUALITY_PENDING' 'quality pending not removed'
+Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'two:3b'}).Status 'DISK_ADMISSION_DEFERRED' 'disk deferral not failure'
+Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'one:4b'}).Status 'QUALITY_PENDING' 'quality pending not removed'
 $script:events.Clear()
 Invoke-AdaptivePrivateQueue (New-AdaptivePrivateQueue $catalog $review) ([datetime]::UtcNow.AddSeconds(5)) $prepare $run $save $evaluate $reject
 Assert-Equal $script:events.Count 0 'absolute deadline prevents new work'
+# Real file-backed profile linkage and two-profile rejection logic, with
+# synthetic measurements only. No actual model or network activity.
+function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('private-queue-evidence-'+[guid]::NewGuid())
+$queueId='9'*64
+$digest='a'*64
+function Make-Profile([string]$Cache,[double]$Rate,[bool]$Complete=$true,[string]$Effective=$Cache) {
+    $identity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';QueueIdentity=$queueId;ManifestDigest=$digest;RuntimeProfile=@{RequestedKvCache=$Cache}}
+    $bytes=Get-AdaptiveJsonBytes $identity;$id=Get-AdaptiveSha256 $bytes
+    $dir=Join-Path $root $id;$null=[IO.Directory]::CreateDirectory($dir)
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'identity.json') $bytes -Replace
+    $summary=@{Protocol='3.8';Campaign=$id;Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT';Completed=$Complete;TraversalFinished=$Complete
+        Candidates=@(@{Name='benchmark-model:latest';Digest=$digest;DeferredProbes=0})
+        Qualifications=@(@{Name='benchmark-model:latest';Digest=$digest;Status='BELOW_PERFORMANCE_FLOOR';StopReason='BELOW_PERFORMANCE_FLOOR'
+            Prune=$true;QualityEligible=$false;Measurements=@(@{Status='OK';EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$Effective;FlashAttention=$true}})
+            Screen=@{Context=2048;AllProbesConfirmed=$true;ProbeCount=1;MaximumObservedRate=$Rate}})}
+    $data=Get-AdaptiveJsonBytes $summary
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'performance-summary.json') $data -Replace
+    @{Cache=$Cache;Campaign=$id;SummarySha256=(Get-AdaptiveSha256 $data)}
+}
+try {
+    $null=[IO.Directory]::CreateDirectory($root)
+    $n=@{Digest=$digest;Profiles=@((Make-Profile 'q8_0' 4.8))}
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PROFILE_PENDING' 'single cache does not reject'
+    $n.Profiles+=@((Make-Profile 'q4_0' 5))
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PERFORMANCE_RECORDED' '5 t/s never definitively rejected'
+    $n.Profiles[1]=Make-Profile 'q4_0' 4.9 $false
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PERFORMANCE_DEFERRED' 'incomplete profile not rejected'
+    $n.Profiles[1]=Make-Profile 'q4_0' 4.9 $true 'q8_0'
+    Assert-Throws {Get-AdaptivePrivateQueueOutcome $root $n $queueId} 'incorrect effective cache rejected'
+    $n.Profiles[1]=Make-Profile 'q4_0' 4.9
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'CONFIRMED_REJECTED' 'both exact cache profiles below floor'
+    Assert-Throws {Get-AdaptivePrivateQueueOutcome $root $n ('8'*64)} 'different queue identity rejected'
+    Write-AdaptivePrivateQueueRejection $root $n $queueId
+    Write-AdaptivePrivateQueueRejection $root $n $queueId
+    $decision=Get-AdaptiveStageRetentionDecision (Join-Path $root 'download-staging') $digest
+    Assert-Equal $decision.Decision.State 'REJECTED' 'durable dual-profile decision'
+    $path=Join-Path $root "$($n.Profiles[1].Campaign)/performance-summary.json"
+    [IO.File]::AppendAllText($path,' ')
+    Assert-Throws {Get-AdaptivePrivateQueueOutcome $root $n $queueId} 'mutated summary rejected'
+} finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'
