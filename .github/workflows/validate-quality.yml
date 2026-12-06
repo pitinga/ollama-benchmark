@@ -35,6 +35,13 @@ jobs:
       - run: docker build -f quality/Dockerfile.java -t ollama-quality-java:25 quality
       - run: docker build -f quality/Dockerfile.typescript -t ollama-quality-typescript:24 quality
       - run: docker build -f quality/Dockerfile.exercise-node -t ollama-quality-exercise-node:24 quality
+      - name: Build Godot evaluator with official asset digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest=$(gh api repos/godotengine/godot-builds/releases/tags/4.7.2-stable --jq '.assets[] | select(.name == "Godot_v4.7.2-stable_linux.x86_64.zip") | .digest')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker build --build-arg GODOT_SHA256="${digest#sha256:}" -f quality/Dockerfile.godot -t ollama-quality-godot:4.7.2 quality
       - name: Exercise supported adapters inside restricted Linux containers
         env:
           RUN_DOCKER_TESTS: '1'

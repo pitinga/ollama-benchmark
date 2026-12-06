@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import exercise
+import godot
 
 AIDER_REVISION = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 EVALPLUS_VERSION = "0.3.1"
@@ -124,6 +125,7 @@ def main():
     p.add_argument("--exercism-java", type=Path)
     p.add_argument("--exercism-javascript", type=Path)
     p.add_argument("--exercism-typescript", type=Path)
+    p.add_argument("--godot", action="store_true", help="Include both 15-task Godot cohorts")
     p.add_argument("--output", type=Path, default=Path("quality-data/tasks.json"))
     args = p.parse_args()
     tasks = evalplus_tasks() + aider_tasks(args.aider_checkout, args.aider_revision) + multiple_tasks(args.multipl_e_revision)
@@ -143,6 +145,11 @@ def main():
                                                 excluded={t["id"] for t in rows}))
         tasks.extend(exercise.exercise_tasks(tracks["typescript"], exercise.REVISIONS["typescript"], "exercism-typescript", git_text))
         bundle["cohort_profile"] = "expanded-v2"
+    if args.godot:
+        if bundle.get("cohort_profile") != "expanded-v2":
+            p.error("Godot profile requires preceding expanded-v2 cohorts.")
+        tasks.extend(godot.all_tasks())
+        bundle["cohort_profile"] = "expanded-v3"
     bundle["sha256"] = digest(bundle)
     write_json(args.output, bundle)
     print(f"Prepared {len(tasks)} upstream tasks; SHA256 {bundle['sha256']}")

@@ -24,12 +24,14 @@ import uuid
 from prepare import digest, write_json
 import adaptive_policy
 import exercise
+import godot
 
 HERE = Path(__file__).resolve().parent
 SUITES = ("evalplus", "aider-polyglot", "multipl-e")
 EXPANDED_SUITES = SUITES + ("evalplus-mbpp", "multipl-e-java", "multipl-e-typescript")
 EXERCISE_SUITES = tuple(exercise.SUITES)
-ALL_SUITES = EXPANDED_SUITES + EXERCISE_SUITES
+EXERCISE_PROFILE_SUITES = EXPANDED_SUITES + EXERCISE_SUITES
+ALL_SUITES = EXERCISE_PROFILE_SUITES + godot.SUITES
 EVALPLUS_SUITES = ("evalplus", "evalplus-mbpp")
 MULTIPLE_SUITES = ("multipl-e", "multipl-e-java", "multipl-e-typescript")
 TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
@@ -95,6 +97,8 @@ def load_bundle(path):
                 raise ValueError("Invalid Aider task.")
         elif task["suite"] in EXERCISE_SUITES:
             exercise.validate(task)
+        elif task["suite"] in godot.SUITES:
+            godot.validate(task)
         else:
             languages = {"multipl-e": "javascript", "multipl-e-java": "java", "multipl-e-typescript": "typescript"}
             if (task["language"] != languages[task["suite"]] or not task["tests"].strip()
@@ -120,6 +124,8 @@ def select_tasks(bundle, suites, limit):
 
 
 def make_prompt(task):
+    if task["suite"] in godot.SUITES:
+        return task["prompt"]+"\nReturn only complete GDScript source for "+task["file"]+"; no prose or other files."
     if task["suite"] in EXERCISE_SUITES:
         return ("Implement this "+task["language"]+" exercise. Return the entire replacement source file only; preserve its public API.\n\n"+task["prompt"]+"\n\nInitial source:\n"+task["stub"])
     if task["suite"] == "aider-polyglot":
@@ -136,7 +142,7 @@ def extract_code(task, answer):
     if not isinstance(answer, str) or not answer.strip() or len(answer.encode()) > 256 * 1024:
         return None
     # Only strip a single surrounding fenced block. Never extract arbitrary code from prose.
-    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts)?[ \t]*\r?\n(.*?)\r?\n" +
+    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts|gdscript|gd)?[ \t]*\r?\n(.*?)\r?\n" +
                           chr(96)*3 + r"\s*", answer, re.S)
     code = fenced.group(1) if fenced else answer
     if task["suite"] in MULTIPLE_SUITES:
@@ -169,7 +175,8 @@ def sandbox_args(image, task, name):
         raise ValueError("Use an inspected local image ID.")
     is_js = task["suite"] in ("multipl-e", "multipl-e-typescript")
     is_exercise = task["suite"] in EXERCISE_SUITES
-    worker = (HERE / ("exercise_worker.py" if is_exercise else "worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
+    is_godot = task["suite"] in godot.SUITES
+    worker = (HERE / ("godot_worker.py" if is_godot else "exercise_worker.py" if is_exercise else "worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
     return ["create", "--name", name, "--interactive", "--pull=never",
             "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
             "--workdir=/tmp", "--user=65534:65534", "--cap-drop=ALL",
@@ -658,7 +665,7 @@ def run(args):
     if adaptive and (args.limit != 15 or args.suite):
         raise InfrastructureError("V3.8 initial cohort requires exactly 15 tasks per supported suite.")
     profile = bundle.get("cohort_profile", "initial")
-    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": ALL_SUITES}
+    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": EXERCISE_PROFILE_SUITES, "expanded-v3": ALL_SUITES}
     if profile not in profiles:
         raise InfrastructureError("Unknown cohort profile.")
     required = profiles[profile]
@@ -685,6 +692,8 @@ def run(args):
                      "multipl-e-typescript": getattr(args, "ts_image", "ollama-quality-typescript:24")}.get(suite, args.python_image)
             if suite in EXERCISE_SUITES:
                 image = getattr(args, "java_image", "ollama-quality-java:25") if exercise.SUITES[suite] == "java" else getattr(args, "exercise_node_image", "ollama-quality-exercise-node:24")
+            if suite in godot.SUITES:
+                image = getattr(args,"godot_image","ollama-quality-godot:4.7.2")
             images[suite] = image_id(image)
         model_digest = installed_digest(args.model)
         options, provenance = settings(args, model_digest)
@@ -697,7 +706,7 @@ def run(args):
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
         code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py")}
+                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py", "godot.py", "godot_worker.py", "godot_upstream.json", "godot_mobile.json")}
         hardware = {}
         if args.campaign:
             hardware_file = args.campaign / "hardware.json"
@@ -798,6 +807,7 @@ def main():
     p.add_argument("--java-image", default="ollama-quality-java:25")
     p.add_argument("--ts-image", default="ollama-quality-typescript:24")
     p.add_argument("--exercise-node-image", default="ollama-quality-exercise-node:24")
+    p.add_argument("--godot-image", default="ollama-quality-godot:4.7.2")
     p.add_argument("--ctx", type=int)
     p.add_argument("--gpu", type=int)
     p.add_argument("--threads", type=int)
