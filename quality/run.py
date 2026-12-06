@@ -26,6 +26,7 @@ import adaptive_policy
 import exercise
 import godot
 import gradle_fixtures
+import swe
 
 HERE = Path(__file__).resolve().parent
 SUITES = ("evalplus", "aider-polyglot", "multipl-e")
@@ -34,7 +35,8 @@ EXERCISE_SUITES = tuple(exercise.SUITES)
 EXERCISE_PROFILE_SUITES = EXPANDED_SUITES + tuple(s for s in EXERCISE_SUITES if s != "exercism-groovy")
 GODOT_PROFILE_SUITES = EXERCISE_PROFILE_SUITES + godot.SUITES
 GROOVY_PROFILE_SUITES = GODOT_PROFILE_SUITES + ("exercism-groovy",)
-ALL_SUITES = GROOVY_PROFILE_SUITES + (gradle_fixtures.SUITE,)
+GRADLE_PROFILE_SUITES = GROOVY_PROFILE_SUITES + (gradle_fixtures.SUITE,)
+ALL_SUITES = GRADLE_PROFILE_SUITES + swe.SUITES
 EVALPLUS_SUITES = ("evalplus", "evalplus-mbpp")
 MULTIPLE_SUITES = ("multipl-e", "multipl-e-java", "multipl-e-typescript")
 TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
@@ -50,10 +52,14 @@ GRADLE_EVALUATION_MIN_SECONDS = 240
 
 
 def evaluator_budget(task):
+    if task["suite"] in swe.SUITES:
+        return swe.BUDGET_GIB
     return GRADLE_EVALUATOR_BUDGET_GIB if task["suite"] == gradle_fixtures.SUITE else EVALUATOR_BUDGET_GIB
 
 
 def evaluation_timeout(args, task):
+    if task["suite"] in swe.SUITES:
+        return max(args.evaluation_timeout,swe.MIN_TIMEOUT)
     return max(args.evaluation_timeout, GRADLE_EVALUATION_MIN_SECONDS) if task["suite"] == gradle_fixtures.SUITE else args.evaluation_timeout
 
 
@@ -114,6 +120,8 @@ def load_bundle(path):
             godot.validate(task)
         elif task["suite"] == gradle_fixtures.SUITE:
             gradle_fixtures.validate(task)
+        elif task["suite"] in swe.SUITES:
+            swe.validate(task)
         else:
             languages = {"multipl-e": "javascript", "multipl-e-java": "java", "multipl-e-typescript": "typescript"}
             if (task["language"] != languages[task["suite"]] or not task["tests"].strip()
@@ -139,6 +147,8 @@ def select_tasks(bundle, suites, limit):
 
 
 def make_prompt(task):
+    if task["suite"] in swe.SUITES:
+        return swe.make_prompt(task)
     if task["suite"] == gradle_fixtures.SUITE:
         return ("Write a complete Gradle 9.1.0 "+task["dsl"]+" DSL build script for Java 25. No external dependencies or plugins; offline execution. Return only the full build script.\n"+task["prompt"])
     if task["suite"] in godot.SUITES:
@@ -159,7 +169,7 @@ def extract_code(task, answer):
     if not isinstance(answer, str) or not answer.strip() or len(answer.encode()) > 256 * 1024:
         return None
     # Only strip a single surrounding fenced block. Never extract arbitrary code from prose.
-    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts|gdscript|gd|groovy|kotlin|kts|gradle)?[ \t]*\r?\n(.*?)\r?\n" +
+    fenced = re.fullmatch(r"\s*" + chr(96)*3 + r"(?:python|javascript|js|java|typescript|ts|gdscript|gd|groovy|kotlin|kts|gradle|diff|patch)?[ \t]*\r?\n(.*?)\r?\n" +
                           chr(96)*3 + r"\s*", answer, re.S)
     code = fenced.group(1) if fenced else answer
     if task["suite"] in MULTIPLE_SUITES:
@@ -194,15 +204,16 @@ def sandbox_args(image, task, name):
     is_exercise = task["suite"] in EXERCISE_SUITES
     is_godot = task["suite"] in godot.SUITES
     is_gradle = task["suite"] == gradle_fixtures.SUITE
-    worker = (HERE / ("gradle_worker.py" if is_gradle else "godot_worker.py" if is_godot else "exercise_worker.py" if is_exercise else "worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
+    is_swe = task["suite"] in swe.SUITES
+    worker = (HERE / ("swe_worker.py" if is_swe else "gradle_worker.py" if is_gradle else "godot_worker.py" if is_godot else "exercise_worker.py" if is_exercise else "worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
     return ["create", "--name", name, "--interactive", "--pull=never",
-            "--network=none", "--read-only", "--tmpfs", ("/tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777" if is_gradle else "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"),
+            "--network=none", "--read-only", "--tmpfs", (f"/tmp:rw,noexec,nosuid,nodev,size={swe.TMPFS_MIB}m,mode=1777" if is_swe else "/tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777" if is_gradle else "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"),
             "--workdir=/tmp", "--user=65534:65534", "--cap-drop=ALL",
-            "--security-opt=no-new-privileges", ("--memory=1536m" if is_gradle else "--memory=768m"), ("--memory-swap=1536m" if is_gradle else "--memory-swap=768m"),
-            "--cpus=1", ("--pids-limit=128" if is_gradle else "--pids-limit=64"), "--ulimit", ("fsize=536870912:536870912" if is_gradle else "fsize=16777216:16777216"),
+            "--security-opt=no-new-privileges", (f"--memory={swe.MEMORY_MIB}m" if is_swe else "--memory=1536m" if is_gradle else "--memory=768m"), (f"--memory-swap={swe.MEMORY_MIB}m" if is_swe else "--memory-swap=1536m" if is_gradle else "--memory-swap=768m"),
+            "--cpus=1", ("--pids-limit=128" if is_gradle or is_swe else "--pids-limit=64"), "--ulimit", ("fsize=536870912:536870912" if is_gradle or is_swe else "fsize=16777216:16777216"),
             "--log-driver=none", "--env", "HOME=/tmp", "--env", "XDG_CACHE_HOME=/tmp",
             "--env", "OPENBLAS_NUM_THREADS=1", "--env", "OMP_NUM_THREADS=1",
-            "--entrypoint", "node" if is_js else ("python3" if is_gradle or is_exercise or task["suite"] == "multipl-e-java" else "python"), image,
+            "--entrypoint", "node" if is_js else ("python3" if is_swe or is_gradle or is_exercise or task["suite"] == "multipl-e-java" else "python"), image,
             *(["-e", worker] if is_js else ["-I", "-c", worker])]
 
 
@@ -272,6 +283,11 @@ def bounded_attach(container, payload, timeout):
 
 def evaluate(task, solution, image, timeout=120):
     name = "ollama-quality-" + uuid.uuid4().hex
+    if task["suite"] in swe.SUITES:
+        if image!=task["image_id"]:
+            raise InfrastructureError("SWE image does not match verified task.")
+        swe.inspect_image(docker,image)
+        task={k:v for k,v in task.items() if k not in ("reference","controls")}
     payload = json.dumps({"task": task, "solution": solution}).encode()
     if len(payload) > MAX_BODY:
         raise InfrastructureError("Sandbox payload too large.")
@@ -593,6 +609,10 @@ def unload_owned(model, model_digest):
     raise InfrastructureError("Unable to confirm owned model unload.")
 
 
+def evaluation_image(task, images):
+    return task["image_id"] if task["suite"] in swe.SUITES else images[task["suite"]]
+
+
 def adaptive_batches(tasks, records, campaign, manifest, args, options, model_digest,
                      capabilities, images, deadline, save_summary):
     def task_key(task):
@@ -666,7 +686,7 @@ def adaptive_batches(tasks, records, campaign, manifest, args, options, model_di
                 result = {"status": "INVALID_OUTPUT"}
             else:
                 require_memory(evaluator_budget(task))
-                result = evaluate(task, code, images[task["suite"]], evaluation_timeout(args,task))
+                result = evaluate(task, code, evaluation_image(task,images), evaluation_timeout(args,task))
                 require_memory()
             key = task_key(task)
             row = {"key": key, "suite": task["suite"], "task_id": task["id"],
@@ -683,7 +703,7 @@ def run(args):
     if adaptive and (args.limit != 15 or args.suite):
         raise InfrastructureError("V3.8 initial cohort requires exactly 15 tasks per supported suite.")
     profile = bundle.get("cohort_profile", "initial")
-    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": EXERCISE_PROFILE_SUITES, "expanded-v3": GODOT_PROFILE_SUITES, "expanded-v4": GROOVY_PROFILE_SUITES, "expanded-v5": ALL_SUITES}
+    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": EXERCISE_PROFILE_SUITES, "expanded-v3": GODOT_PROFILE_SUITES, "expanded-v4": GROOVY_PROFILE_SUITES, "expanded-v5": GRADLE_PROFILE_SUITES, "expanded-v6": ALL_SUITES}
     if profile not in profiles:
         raise InfrastructureError("Unknown cohort profile.")
     required = profiles[profile]
@@ -706,6 +726,11 @@ def run(args):
             raise InfrastructureError("Linux containers are required.")
         images = {}
         for suite in {t["suite"] for t in tasks}:
+            if suite in swe.SUITES:
+                # No automatic pull or requirement to keep all 105 images installed simultaneously.
+                for task in (t for t in tasks if t["suite"]==suite):
+                    images[suite+"/"+task["id"]]=task["image_id"]
+                continue
             image = {"multipl-e": args.js_image, "multipl-e-java": getattr(args, "java_image", "ollama-quality-java:25"),
                      "multipl-e-typescript": getattr(args, "ts_image", "ollama-quality-typescript:24")}.get(suite, args.python_image)
             if suite in EXERCISE_SUITES:
@@ -728,7 +753,7 @@ def run(args):
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
         code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py", "godot.py", "godot_worker.py", "godot_upstream.json", "godot_mobile.json", "gradle_fixtures.py", "gradle_worker.py", "gradle_fixtures.json", "TestKitHarness.java")}
+                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py", "godot.py", "godot_worker.py", "godot_upstream.json", "godot_mobile.json", "gradle_fixtures.py", "gradle_worker.py", "gradle_fixtures.json", "TestKitHarness.java", "swe.py", "swe_catalog.py", "swe_worker.py", "verify_swe.py")}
         hardware = {}
         if args.campaign:
             hardware_file = args.campaign / "hardware.json"
@@ -749,7 +774,8 @@ def run(args):
                     "generation_timeout": args.generation_timeout, "evaluation_timeout": args.evaluation_timeout,
                     "memory_policy": {"reserve_gib": RAM_RESERVE_GIB, "emergency_gib": RAM_EMERGENCY_GIB,
                                       "evaluator_budget_gib": EVALUATOR_BUDGET_GIB, "gradle_evaluator_budget_gib": GRADLE_EVALUATOR_BUDGET_GIB,
-                                      "gradle_evaluation_min_seconds": GRADLE_EVALUATION_MIN_SECONDS}}
+                                      "gradle_evaluation_min_seconds": GRADLE_EVALUATION_MIN_SECONDS,
+                                      "swe_evaluator_budget_gib":swe.BUDGET_GIB,"swe_evaluation_min_seconds":swe.MIN_TIMEOUT}}
         if adaptive:
             manifest["adaptive_quality_policy"] = adaptive_policy.POLICY
         campaign = args.output / digest(manifest)
@@ -802,7 +828,7 @@ def run(args):
                 result = {"status": "INVALID_OUTPUT"}
             else:
                 require_memory(evaluator_budget(task))
-                result = evaluate(task, code, images[task["suite"]], evaluation_timeout(args,task))
+                result = evaluate(task, code, evaluation_image(task,images), evaluation_timeout(args,task))
                 require_memory()  # do not continue until reserve is recovered
             key = digest({"manifest": digest(manifest), "task": task})
             row = {"key": key, "suite": task["suite"], "task_id": task["id"],

@@ -1,0 +1,101 @@
+"""Local reviewed SWE instance contract. Missing controls never become a score."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import swe_catalog
+
+SUITES=swe_catalog.SUITES
+BUDGET_GIB=3.5
+MEMORY_MIB=3072
+TMPFS_MIB=1024
+MIN_TIMEOUT=600
+MAX_CONTEXT_BYTES=32*1024
+MAX_IMAGE_BYTES=8*1024**3
+
+def safe_path(value):
+    return (isinstance(value,str) and len(value)<=240
+            and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*",value)
+            and all(p not in (".","..",".git") for p in value.split("/")))
+
+def key(task):
+    value={k:v for k,v in task.items() if k!="controls"}
+    value["worker_sha256"]=hashlib.sha256(Path(__file__).with_name("swe_worker.py").read_bytes()).hexdigest()
+    value["sandbox_policy"]={"memory_mib":MEMORY_MIB,"tmpfs_mib":TMPFS_MIB,"timeout":MIN_TIMEOUT}
+    return swe_catalog.digest(value)
+
+def validate(task, require_controls=True):
+    suite=task.get("suite")
+    source=task.get("source",{})
+    dataset,rev=(swe_catalog.POLY_DATASET,swe_catalog.POLY_REVISION) if suite in SUITES[:4] else (swe_catalog.MULTI_DATASET,swe_catalog.MULTI_REVISION)
+    if (suite not in SUITES or task.get("language")!=suite.rsplit("-",1)[-1]
+            or source.get("dataset")!=dataset or source.get("revision")!=rev
+            or not re.fullmatch(r"[a-f0-9]{64}",source.get("asset_sha256",""))
+            or not re.fullmatch(r"[a-f0-9]{40}",task.get("base_commit",""))
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}",task.get("image_id",""))
+            or not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+",task.get("repo",""))
+            or not isinstance(task.get("pull_number"),int) or task["pull_number"]<=0):
+        raise ValueError("Invalid SWE identity.")
+    context=task.get("context")
+    editable=task.get("editable_paths")
+    if (not isinstance(context,dict) or not 1<=len(context)<=12
+            or not all(safe_path(p) and isinstance(v,str) for p,v in context.items())
+            or sum(len(v.encode()) for v in context.values())+len(task["prompt"].encode())>MAX_CONTEXT_BYTES
+            or not isinstance(editable,list) or not editable or len(set(editable))!=len(editable)
+            or not all(p in context and safe_path(p) for p in editable)):
+        raise ValueError("Invalid reviewed context or editable paths.")
+    if any(re.search(r"(?i)(^|/)(test|tests|__tests__|spec|specs|\.github|\.git)(/|$)|(?:^|/)(?:pom\.xml|build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|package(?:-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|pyproject\.toml|setup\.py|conftest\.py|jest\.config\.[a-z]+)$|(?:\.test|\.spec)\.",p) for p in editable):
+        raise ValueError("Test/build/config paths are not editable in this restricted protocol.")
+    baseline=task.get("baseline")
+    if (not isinstance(baseline,dict) or not baseline or len(baseline)>swe_catalog.MAX_TEST_NAMES
+            or not all(isinstance(k,str) and k and v in ("PASS","FAIL","SKIP","MISSING") for k,v in baseline.items())
+            or all(v=="PASS" for v in baseline.values())):
+        raise ValueError("Missing verified test transitions.")
+    if not all(isinstance(task.get(k),str) and task[k].strip() and len(task[k].encode())<=swe_catalog.MAX_PATCH for k in ("reference","test_patch")):
+        raise ValueError("Invalid patch assets.")
+    if require_controls:
+        controls=task.get("controls",{})
+        if controls.get("identity")!=key(task) or controls.get("base")!="FAIL" or controls.get("base_transitions_verified") is not True or controls.get("reference")!="PASS":
+            raise ValueError("SWE instance requires exact image-bound base and reference controls.")
+
+def make_prompt(task):
+    # File selection is separately reviewed against the base commit, never
+    # derived from the gold patch. No test patch, gold, expected test names or
+    # upstream hints are sent to the model.
+    parts=["Fix this repository issue. Return only a unified git diff (diff --git a/... b/...).",
+           "Edit only these existing source files: "+", ".join(task["editable_paths"]),
+           "Repository: "+task["repo"]+" at "+task["base_commit"],"Issue/description:\n"+task["prompt"]]
+    parts.extend("Base source "+p+":\n"+v for p,v in sorted(task["context"].items()))
+    return "\n\n".join(parts)
+
+def inspect_image(docker,image):
+    info=json.loads(docker("image","inspect",image))
+    if len(info)!=1 or info[0].get("Id")!=image:
+        raise ValueError("Repository image identity mismatch")
+    item=info[0]
+    if (item.get("Os")!="linux" or item.get("Architecture")!="amd64"
+            or item.get("Config",{}).get("Volumes")
+            or type(item.get("Size")) is not int or not 0<item["Size"]<=MAX_IMAGE_BYTES):
+        raise ValueError("Repository image exceeds reviewed sandbox contract")
+    return image
+
+def load_verified(path):
+    raw=json.loads(path.read_text(encoding="utf-8"))
+    checksum=raw.pop("sha256")
+    if raw.get("schema")!=1 or swe_catalog.digest(raw)!=checksum or not isinstance(raw.get("tasks"),list):
+        raise ValueError("Invalid verified SWE bundle.")
+    rows=raw["tasks"]
+    ids=set()
+    for task in rows:
+        validate(task)
+        identity=(task["repo"],task["pull_number"])
+        if identity in ids:
+            raise ValueError("Duplicate repository PR in SWE cohorts.")
+        ids.add(identity)
+    chosen=[]
+    for suite in SUITES:
+        group=sorted((t for t in rows if t["suite"]==suite),key=lambda t:swe_catalog.digest([suite,t["id"]]))
+        if len(group)<15:
+            raise ValueError("Incomplete verified SWE cohort: "+suite)
+        chosen.extend(group[:15])
+    return chosen

@@ -1,0 +1,139 @@
+"""Model-only patch evaluation inside an explicit, offline prepared image."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+BASE=Path("/opt/quality-repo")
+RUNNER=Path("/opt/quality/run-tests.sh")
+MAX_SOURCE=512*1024**2
+MAX_PATCH=256*1024
+
+def safe(value):
+    return (isinstance(value,str) and len(value)<=240
+            and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*",value)
+            and all(p not in (".","..",".git") for p in value.split("/")))
+
+def git_base(*args):
+    return subprocess.check_output(["git","-c","safe.directory=/opt/quality-repo","-C",str(BASE),*args],timeout=20)
+
+def snapshot(root, commit):
+    if git_base("rev-parse","HEAD").decode().strip()!=commit:
+        raise RuntimeError("Image base commit mismatch")
+    proc=subprocess.Popen(["git","-c","safe.directory=/opt/quality-repo","-C",str(BASE),"archive","--format=tar",commit],
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    try:
+        total=0
+        count=0
+        with tarfile.open(fileobj=proc.stdout,mode="r|") as tar:
+            for member in tar:
+                name=member.name.rstrip("/")
+                count+=1
+                total+=member.size
+                if not safe(name) or count>100000 or total>MAX_SOURCE or not (member.isdir() or member.isfile()):
+                    raise RuntimeError("Unsupported source archive layout/budget")
+                path=root/name
+                if member.isdir():
+                    path.mkdir(parents=True,exist_ok=True)
+                else:
+                    path.parent.mkdir(parents=True,exist_ok=True)
+                    with tar.extractfile(member) as src, path.open("xb") as dst:
+                        shutil.copyfileobj(src,dst)
+                    path.chmod(0o755 if member.mode&0o111 else 0o644)
+        if proc.wait(timeout=20)!=0:
+            raise RuntimeError("Git archive failed")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+def paths_in_patch(root, patch):
+    if len(patch.encode())>MAX_PATCH or not patch.startswith("diff --git "):
+        raise ValueError("Invalid unified diff")
+    raw=subprocess.run(["git","apply","--numstat","-z","-"],cwd=root,input=patch.encode(),
+                       capture_output=True,timeout=15,check=False)
+    if raw.returncode or len(raw.stdout)>MAX_PATCH:
+        raise ValueError("Invalid patch path metadata")
+    paths=set()
+    for record in raw.stdout.split(b"\0"):
+        if not record:
+            continue
+        parts=record.decode().split("\t",2)
+        if len(parts)!=3 or not parts[0].isdigit() or not parts[1].isdigit() or not safe(parts[2]):
+            raise ValueError("Unsupported patch path or binary/rename")
+        if parts[2] in paths:
+            raise ValueError("Duplicate patch path")
+        paths.add(parts[2])
+    if not paths:
+        raise ValueError("Empty patch")
+    return paths
+
+def apply(root, patch):
+    for opts in (["--check"],[]):
+        result=subprocess.run(["git","apply","--whitespace=nowarn",*opts,"-"],cwd=root,input=patch.encode(),
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
+        if result.returncode:
+            return False
+    return True
+
+def score(baseline, observed):
+    expected=set(baseline)
+    if not isinstance(observed,dict) or not all(isinstance(k,str) and v in ("PASS","FAIL","SKIP") for k,v in observed.items()):
+        raise RuntimeError("Invalid normalized test result")
+    baseline_ok=all(observed.get(n,"MISSING")==status for n,status in baseline.items())
+    passed=all(observed.get(n)=="PASS" for n in expected)
+    return {"status":"PASS" if passed else "FAIL","baseline_ok":baseline_ok,
+            "expected_tests":len(expected),"passed_tests":sum(observed.get(n)=="PASS" for n in expected)}
+
+def evaluate(payload):
+    task,patch=payload["task"],payload["solution"]
+    if not RUNNER.is_file() or not BASE.is_dir():
+        raise RuntimeError("Prepared image lacks trusted repository runner")
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+        root=Path(temp)/"source"
+        root.mkdir()
+        snapshot(root,task["base_commit"])
+        for path,content in task["context"].items():
+            if not safe(path) or not (root/path).is_file() or (root/path).read_bytes()!=content.encode():
+                raise RuntimeError("Reviewed prompt context differs from image base")
+        test_patch=task["test_patch"]
+        protected=paths_in_patch(root,test_patch)
+        if not apply(root,test_patch):
+            raise RuntimeError("Trusted test patch did not apply")
+        if patch.strip():
+            try:
+                paths=paths_in_patch(root,patch)
+            except (ValueError,UnicodeError):
+                return {"status":"FAIL","reason":"INVALID_PATCH"}
+            allowed=set(task["editable_paths"])
+            if (not paths<=allowed or paths&protected or any(not (root/p).is_file() or (root/p).is_symlink() for p in paths)
+                    or re.search(r"(?m)^(?:new file mode|deleted file mode|old mode|new mode|rename (?:from|to)|copy (?:from|to)|GIT binary patch)\b",patch)):
+                return {"status":"FAIL","reason":"PATCH_OUTSIDE_REVIEWED_SOURCE"}
+            if not apply(root,patch):
+                return {"status":"FAIL","reason":"PATCH_DID_NOT_APPLY"}
+        output=Path(temp)/"test-results.json"
+        # Trusted image-local adapter runs with explicit project/output args;
+        # it must normalize actual test results, never infer a pass from exit 0.
+        proc=subprocess.run(["/bin/bash",str(RUNNER),str(root),str(output)],cwd=root,
+                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=540,check=False)
+        if proc.returncode or not output.is_file() or output.stat().st_size>16*1024**2:
+            raise RuntimeError("Trusted runner failed or did not produce bounded evidence")
+        data=json.loads(output.read_text())
+        if data.get("candidate_build_failed") is True:
+            if not patch.strip():
+                raise RuntimeError("Baseline failed to build")
+            return {"status":"FAIL","reason":"CANDIDATE_BUILD_FAILED"}
+        return score(task["baseline"],data["tests"])
+
+try:
+    result=evaluate(json.load(sys.stdin))
+except subprocess.TimeoutExpired:
+    result={"status":"EVAL_TIMEOUT"}
+except Exception as exc:
+    result={"status":"HARNESS_ERROR","reason":type(exc).__name__}
+print(json.dumps(result),flush=True)

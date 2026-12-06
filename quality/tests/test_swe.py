@@ -1,0 +1,91 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import run
+import swe
+import swe_catalog as cat
+import verify_swe
+
+BASE="a"*40
+IMAGE="sha256:"+"b"*64
+PATCH="diff --git a/answer.py b/answer.py\n--- a/answer.py\n+++ b/answer.py\n@@ -1 +1 @@\n-returned = 1\n+returned = 2\n"
+TEST_PATCH="diff --git a/test_answer.py b/test_answer.py\nnew file mode 100644\n--- /dev/null\n+++ b/test_answer.py\n@@ -0,0 +1 @@\n+assert True\n"
+def normalized(suite="swe-polybench-python"):
+    return {"suite":suite,"id":"demo__repo-1","language":suite.rsplit("-",1)[-1],"repo":"demo/repo","pull_number":1,
+            "base_commit":BASE,"prompt":"Fix the wrong answer","reference":PATCH,"test_patch":TEST_PATCH,
+            "baseline":{"fix":"FAIL","regression":"PASS"},"source":{"dataset":cat.POLY_DATASET if suite.startswith("swe-polybench") else cat.MULTI_DATASET,
+            "revision":cat.POLY_REVISION if suite.startswith("swe-polybench") else cat.MULTI_REVISION,"asset_sha256":"c"*64},
+            "image_id":IMAGE,"context":{"answer.py":"returned = 1\n"},"editable_paths":["answer.py"]}
+
+class SWETests(unittest.TestCase):
+    def test_dataset_normalization_all_seven(self):
+        for lang in cat.LANGUAGES:
+            row={"language":lang,"repo":"demo/repo","pull_number":"1.0","base_commit":BASE,"problem_statement":"Issue",
+                 "patch":PATCH,"test_patch":TEST_PATCH,"P2P":'["regression"]',"F2P":'["fix"]',"instance_id":"demo__repo-1"}
+            t=cat.normalize(row,cat.POLY_DATASET,cat.POLY_REVISION,"c"*64,"test.csv")
+            self.assertEqual(t["suite"],"swe-polybench-"+lang)
+            self.assertEqual(t["baseline"],{"fix":"FAIL","regression":"PASS"})
+        for lang,repos in cat.MULTI_REPOS.items():
+            org,repo=repos[0].split("/")
+            row={"org":org,"repo":repo,"number":1,"base":{"sha":BASE},"title":"PR title","body":"PR description",
+                 "resolved_issues":[{"title":"Issue","body":"Fix"}],"fix_patch":PATCH,"test_patch":TEST_PATCH,
+                 "p2p_tests":{"regression":{}},"f2p_tests":{"fix":{}},"s2p_tests":{"skip":{}},"n2p_tests":{"new":{}},
+                 "instance_id":org+"__"+repo+"-1"}
+            t=cat.normalize(row,cat.MULTI_DATASET,cat.MULTI_REVISION,"c"*64,"asset.jsonl",lang)
+            self.assertEqual(t["suite"],"multi-swe-bench-"+lang)
+            self.assertEqual(t["baseline"]["new"],"MISSING")
+            self.assertNotIn("PR description",t["prompt"])
+
+    def test_controls_and_prompt_separation(self):
+        task=normalized()
+        swe.validate(task,require_controls=False)
+        with self.assertRaises(ValueError):
+            swe.validate(task)
+        task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS"}
+        swe.validate(task)
+        prompt=run.make_prompt(task)
+        for secret in (PATCH,TEST_PATCH,"regression"):
+            self.assertNotIn(secret,prompt)
+        self.assertIn(task["context"]["answer.py"],prompt)
+        self.assertIn("--memory=3072m",run.sandbox_args(IMAGE,task,"test"))
+        self.assertIn("--network=none",run.sandbox_args(IMAGE,task,"test"))
+        self.assertEqual(run.evaluator_budget(task),3.5)
+        task["context"]["answer.py"]="changed"
+        with self.assertRaises(ValueError):
+            swe.validate(task)
+        task=normalized()
+        task["context"]["tests/test_answer.py"]="bad"
+        task["editable_paths"]=["tests/test_answer.py"]
+        with self.assertRaises(ValueError):
+            swe.validate(task,require_controls=False)
+
+    def test_preflight_requires_baseline_transition_not_just_fail(self):
+        task=normalized()
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
+                patch.object(run,"evaluate",side_effect=[{"status":"FAIL","baseline_ok":False}]):
+            with self.assertRaises(run.InfrastructureError):
+                verify_swe.verify_task(task)
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
+                patch.object(run,"evaluate",side_effect=[{"status":"FAIL","baseline_ok":True},{"status":"PASS"}]):
+            verified=verify_swe.verify_task(task)
+            swe.validate(verified)
+
+    @unittest.skipUnless(os.environ.get("RUN_SWE_TESTS")=="1","SWE Docker opt-in")
+    def test_repository_sandbox_base_gold_negative_and_protected(self):
+        image=run.image_id("ollama-quality-swe-fixture:1")
+        task=normalized()
+        task["image_id"]=image
+        # Inspect trusted synthetic base; no candidate code executed.
+        task["base_commit"]=run.docker("run","--rm","--pull=never","--network=none","--read-only","--cap-drop=ALL",
+            "--security-opt=no-new-privileges","--user=65534:65534","--entrypoint","git",image,
+            "-c","safe.directory=/opt/quality-repo","-C","/opt/quality-repo","rev-parse","HEAD")
+        self.assertEqual(run.evaluate(task,"",image,120)["baseline_ok"],True)
+        self.assertEqual(run.evaluate(task,PATCH,image,120)["status"],"PASS")
+        self.assertEqual(run.evaluate(task,PATCH.replace("+returned = 2","+returned = 3"),image,120)["status"],"FAIL")
+        self.assertEqual(run.evaluate(task,TEST_PATCH,image,120)["status"],"FAIL")

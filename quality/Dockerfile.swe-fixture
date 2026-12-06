@@ -1,0 +1,4 @@
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/quality-repo /opt/quality && cd /opt/quality-repo && git init -q && git config user.name Fixture && git config user.email fixture@example.invalid && printf 'returned = 1\n' > answer.py && git add answer.py && git commit -qm base
+COPY swe-fixture-tests.sh /opt/quality/run-tests.sh
