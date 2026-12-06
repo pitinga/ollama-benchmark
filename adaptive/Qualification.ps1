@@ -1,32 +1,50 @@
 #requires -Version 7.2
-# Model-level adaptive orchestration. The injected measurement service must
-# enforce deadline, exact digest/options, ownership, checkpointing and resource
-# guards. No generated code is executed by this module.
+# Pure model-level ladder orchestration. Injected measurement service must
+# enforce exact digest/options, resource admission, deadline, ownership,
+# checkpoints and cancellation. No generated code executes in this module.
 function New-AdaptiveProbe {
-    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,[string]$Kind='Screen')
+    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0)
+    $screen=($Context -eq 2048)
     [pscustomobject]@{
-        Id=$Id;Gpu=$Gpu;Threads=$Threads;Context=$Context;Batch=$Batch;Kind=$Kind
-        InputTarget=if($Kind -eq 'Screen'){512}else{[int][math]::Floor($Context*0.65)}
-        OutputTarget=if($Kind -eq 'Screen'){64}else{192}
-        Repeats=2;Retrieval=($Kind -eq 'Context');Thinking=$false
+        Id=$Id;Gpu=$Gpu;Threads=$Threads;Context=$Context;Batch=$Batch
+        Kind=if($screen){'Screen'}else{'Context'}
+        InputTarget=if($screen){512}else{[int][math]::Floor($Context*0.65)}
+        OutputTarget=if($screen){64}else{192}
+        Repeats=2;Retrieval=(!$screen);Thinking=$false
     }
 }
 function Get-AdaptiveContextDecision {
     param([Parameter(Mandatory)]$Probe,[Parameter(Mandatory)]$Measurement)
-    $valid=$Measurement.Status -ceq 'OK' -and $Measurement.Id -ceq $Probe.Id -and $Measurement.Context -eq $Probe.Context -and
-        $Measurement.RetrievalPassed -eq $true -and $Measurement.Stable -eq $true
     $samples=@($Measurement.Samples)
-    if ($samples.Count -lt 2) {$valid=$false}
-    foreach ($s in $samples) {
-        # Actual input count must represent the target: accept tokenizer variation,
-        # never a short prompt masquerading as a long-context workload.
-        if ($s.Status -cne 'OK' -or $s.InputTokens -lt [math]::Floor($Probe.InputTarget*0.8) -or
-            $s.OutputTokens -lt $Probe.OutputTarget -or $s.DoneReason -cnotin @('stop','length')) {$valid=$false}
+    $valid=$Measurement.Status -ceq 'OK' -and $Measurement.Id -ceq $Probe.Id -and
+        $Measurement.Context -eq $Probe.Context -and $Measurement.Stable -eq $true -and $samples.Count -ge $Probe.Repeats
+    foreach ($sample in $samples) {
+        if ($sample.Status -cne 'OK' -or $sample.InputTokens -lt [math]::Floor($Probe.InputTarget*0.8) -or
+            $sample.OutputTokens -lt $Probe.OutputTarget -or $sample.DoneReason -cnotin @('stop','length')) {$valid=$false}
     }
-    $d=Get-AdaptiveRateDecision -Samples $samples -RepresentativeContext:$valid -RetrievalPassed:$valid -Stable:$valid
-    $d.ContextEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
-    if (!$d.ContextEvidenceValid) {$d.QualityEligible=$false}
+    $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
+    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context
+    $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
+    $d.ContextEvidenceValid=[bool]($d.RateEvidenceValid -and $retrieval)
+    $d.ContextQualified=[bool]($d.ContextEvidenceValid -and $d.MinimumRate -ge (Get-AdaptivePolicy).QualityMinTokensPerSecond)
+    $d.QualityEligible=[bool]($d.QualityEligible -and $d.ContextQualified)
+    if (!$d.RateEvidenceValid) {$d.Prune=$false;$d.Status='UNCONFIRMED'}
     $d
+}
+function Invoke-AdaptiveRungProbe {
+    param($Candidate,$Probe,[scriptblock]$Measure)
+    $m=& $Measure $Candidate $Probe
+    if ($null -eq $m -or $m.Id -cne $Probe.Id -or $m.Context -ne $Probe.Context) {throw 'Measurement identity mismatch.'}
+    [pscustomobject]@{Probe=$Probe;Measurement=$m;Decision=(Get-AdaptiveContextDecision $Probe $m)}
+}
+function Get-AdaptiveRungBest {
+    param([object[]]$Rows)
+    # Prefer a retrieval-valid workload, then the greatest confirmed minimum
+    # generation speed; failed measurements never replace a valid baseline.
+    $Rows|Sort-Object -Property @{Expression={[int]$_.Decision.ContextEvidenceValid};Descending=$true},
+        @{Expression={[int]$_.Decision.RateEvidenceValid};Descending=$true},
+        @{Expression={if($_.Decision.RateEvidenceValid){$_.Decision.MinimumRate}else{-1}};Descending=$true},
+        @{Expression={$_.Probe.Id};Descending=$false}|Select-Object -First 1
 }
 function Invoke-AdaptiveModelQualification {
     param(
@@ -35,120 +53,85 @@ function Invoke-AdaptiveModelQualification {
         [Parameter(Mandatory)][scriptblock]$Measure,
         [switch]$GpuAvailable
     )
+    $policy=Get-AdaptivePolicy
     $maxContext=[int]$Candidate.MaxContext
     $initial=@(Get-AdaptiveInitialConfigurations $LogicalCpus $maxContext -GpuAvailable:$GpuAvailable)
-    $probes=[System.Collections.Generic.List[object]]::new()
-    $measurements=[System.Collections.Generic.List[object]]::new()
-    $result=[ordered]@{Name=$Candidate.Name;Digest=$Candidate.Digest;Status='UNSUPPORTED_PROFILE';Prune=$false;QualityEligible=$false;QualityContext=$null;QualitySettings=$null;Screen=$null;ContextResults=@();RepresentativeTuningAttempts=0;RepresentativeBestDecision=$null;RepresentativeBestSettings=$null;Probes=@();Measurements=@()}
+    $all=[System.Collections.Generic.List[object]]::new()
+    $result=[ordered]@{Name=$Candidate.Name;Digest=$Candidate.Digest;Status='UNSUPPORTED_PROFILE';StopReason='NO_SUPPORTED_2K_CONTEXT';Prune=$false;MinimumRate=$null;MaximumRate=$null;QualityEligible=$false;QualityContext=$null;QualitySettings=$null;MaximumQualifiedContext=$null;Screen=$null;ContextResults=@();Probes=@();Measurements=@()}
     if (!$initial.Count) {return $result}
-    foreach ($c in $initial) {
-        $probe=New-AdaptiveProbe $c.Id $c.Gpu $c.Threads $c.Context
-        $m=& $Measure $Candidate $probe
-        if ($null -eq $m -or $m.Id -cne $probe.Id) {throw 'Measurement identity mismatch.'}
-        $probes.Add($probe);$measurements.Add($m)
-    }
-    $screen=Get-AdaptiveScreenDecision @($probes.Id) $measurements.ToArray()
-    # At most two additional configurations. Test auto threads and one
-    # representative hybrid (if available); no Cartesian product.
-    if ($screen.Status -ne 'NORMAL_ADAPTIVE') {
-        $ctx=$initial[0].Context
-        $rescue=@()
-        if ($GpuAvailable) {
-            $rescue+=New-AdaptiveProbe 'gpu-auto-threads' -1 0 $ctx
-            if ($Candidate.Blocks -gt 1) {
-                $rescue+=New-AdaptiveProbe 'hybrid-mid' ([int][math]::Floor($Candidate.Blocks/2)) ([math]::Min(8,$LogicalCpus)) $ctx
-            } else {$rescue+=New-AdaptiveProbe 'cpu-auto-threads' 0 0 $ctx}
-        } else {
-            $rescue+=New-AdaptiveProbe 'cpu-auto-threads' 0 0 $ctx
-            $threads=[math]::Min(4,$LogicalCpus)
-            if ($threads -ne $initial[0].Threads) {$rescue+=New-AdaptiveProbe 'cpu-low-threads' 0 $threads $ctx}
-        }
-        foreach ($probe in $rescue) {
-            $m=& $Measure $Candidate $probe
-            if ($null -eq $m -or $m.Id -cne $probe.Id) {throw 'Measurement identity mismatch.'}
-            $probes.Add($probe);$measurements.Add($m)
-            $screen=Get-AdaptiveScreenDecision @($probes.Id) $measurements.ToArray()
-            if ($screen.Status -eq 'NORMAL_ADAPTIVE') {break}
-        }
-    }
-    $screen=Get-AdaptiveScreenDecision @($probes.Id) $measurements.ToArray() -BoundedSearchFinished
-    $result.Screen=$screen;$result.Status=$screen.Status;$result.Prune=$screen.Prune
-    # A 5..10 t/s short-screen candidate deserves representative-context
-    # optimization, not just short-context rescue. A sub-floor or completely
-    # unconfirmed result does not authorize expensive context work.
-    if (!$screen.Prune -and $screen.WinnerId -and $screen.MaximumRate -ge 5) {
-        $policy=Get-AdaptivePolicy
-        $winner=$probes|Where-Object {$_.Id -ceq $screen.WinnerId}|Select-Object -First 1
-        $representative=if($maxContext -ge 8192){8192}elseif($maxContext -ge 4096){4096}else{2048}
-        $fallback=($representative -lt 8192)
-        $probe=New-AdaptiveProbe "context-$representative" $winner.Gpu $winner.Threads $representative $winner.Batch 'Context'
-        $m=& $Measure $Candidate $probe
-        if ($null -eq $m -or $m.Id -cne $probe.Id) {throw 'Measurement identity mismatch.'}
-        $probes.Add($probe);$measurements.Add($m)
-        $decision=Get-AdaptiveContextDecision $probe $m
-        $result.ContextResults+=@([pscustomobject]@{Context=$representative;ProbeId=$probe.Id;Decision=$decision;Fallback=$fallback})
-        $bestProbe=$probe;$bestDecision=$decision
-        # Compare one lever at a time at the same representative context and
-        # workload. Keep the best repeatable, valid baseline. Do not multiply
-        # thread, GPU and batch settings into a full matrix.
+    $previous=$null
+    foreach ($ctx in $policy.ContextSteps) {
+        if ($ctx -gt $maxContext) {$result.StopReason='MODEL_CONTEXT_LIMIT';break}
+        $rows=[System.Collections.Generic.List[object]]::new()
         $seen=[System.Collections.Generic.HashSet[string]]::new()
-        $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)")
+        $seeds=if ($ctx -eq 2048) {$initial}else{@($previous.Probe)}
+        foreach ($seed in $seeds) {
+            $id=if($ctx -eq 2048){$seed.Id}else{"context-$ctx"}
+            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch
+            $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)")
+            $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
+            $rows.Add($row);$all.Add($row)
+        }
         $attempts=0
-        if (!$decision.QualityEligible) {
-            foreach ($lever in @('threads-auto','threads-alternate','placement','batch-256','batch-512')) {
-                if ($attempts -ge $policy.RepresentativeTuningMaxAlternatives) {break}
-                $g=$bestProbe.Gpu;$threads=$bestProbe.Threads;$batch=$bestProbe.Batch
-                switch ($lever) {
-                    'threads-auto' {$threads=0}
-                    'threads-alternate' {
-                        $threads=if($bestProbe.Threads -eq [math]::Min(4,$LogicalCpus)){[math]::Min(8,$LogicalCpus)}else{[math]::Min(4,$LogicalCpus)}
-                    }
-                    'placement' {
-                        if (!$GpuAvailable) {continue}
-                        $g=if($bestProbe.Gpu -ne -1){-1}elseif($Candidate.Blocks -gt 1){[int][math]::Floor($Candidate.Blocks*0.75)}else{0}
-                    }
-                    'batch-256' {$batch=256}
-                    'batch-512' {$batch=512}
-                }
-                if (!$seen.Add("$g/$threads/$batch")) {continue}
-                $attempts++
-                $probe=New-AdaptiveProbe "tune-$representative-$lever" $g $threads $representative $batch 'Context'
-                $m=& $Measure $Candidate $probe
-                if ($null -eq $m -or $m.Id -cne $probe.Id) {throw 'Measurement identity mismatch.'}
-                $probes.Add($probe);$measurements.Add($m)
-                $decision=Get-AdaptiveContextDecision $probe $m
-                $result.ContextResults+=@([pscustomobject]@{Context=$representative;ProbeId=$probe.Id;Decision=$decision;Fallback=$fallback})
-                if ($decision.QualityEligible -or ($decision.ContextEvidenceValid -and
-                    (!$bestDecision.ContextEvidenceValid -or $decision.MinimumRate -gt $bestDecision.MinimumRate))) {
-                    $bestProbe=$probe;$bestDecision=$decision
-                }
-                if ($bestDecision.QualityEligible) {break}
+        # Bounded coordinate search, independent at every rung including 2K.
+        # Each lever changes one setting around the current best measurement.
+        # At a proven sub-floor higher rung, do not spend more work; at 2K
+        # allow up to two confirmation/rescue probes before branch pruning.
+        foreach ($lever in @('threads-auto','gpu-hybrid-mid','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')) {
+            $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
+            $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
+            $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
+            if ($confirmedLow -and ($ctx -ne 2048 -or $attempts -ge $policy.BelowFloorConfirmationMaxAlternatives)) {break}
+            if ($attempts -ge $policy.RungTuningMaxAlternatives) {break}
+            $best=Get-AdaptiveRungBest $rows.ToArray()
+            $g=$best.Probe.Gpu;$threads=$best.Probe.Threads;$batch=$best.Probe.Batch
+            switch ($lever) {
+                'threads-auto' {$threads=0}
+                'threads-alternate' {$threads=if($threads -eq [math]::Min(4,$LogicalCpus)){[math]::Min(8,$LogicalCpus)}else{[math]::Min(4,$LogicalCpus)}}
+                'gpu-hybrid-mid' {if($GpuAvailable -and $Candidate.Blocks -gt 1){$g=[int][math]::Floor($Candidate.Blocks/2)}}
+                'gpu-hybrid-high' {if($GpuAvailable -and $Candidate.Blocks -gt 1){$g=[int][math]::Max(1,[math]::Floor($Candidate.Blocks*0.75))}}
+                'gpu-auto' {if($GpuAvailable){$g=-1}}
+                'gpu-cpu' {$g=0}
+                'batch-256' {$batch=256}
+                'batch-512' {$batch=512}
             }
+            if (!$seen.Add("$g/$threads/$batch")) {continue}
+            $attempts++
+            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch
+            $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
+            $rows.Add($row);$all.Add($row)
         }
-        $result.RepresentativeTuningAttempts=$attempts
-        $result.RepresentativeBestDecision=$bestDecision
-        $result.RepresentativeBestSettings=$bestProbe
-        if ($bestDecision.QualityEligible) {
+        $best=Get-AdaptiveRungBest $rows.ToArray()
+        $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
+        $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
+        $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
+        $outcome=if($best.Decision.ContextQualified){'QUALIFIED'}elseif($confirmedLow){'BELOW_PERFORMANCE_FLOOR'}elseif(!$validRows.Count -or $validRows.Count -ne $rows.Count){'UNCONFIRMED'}else{'NOT_QUALIFIED'}
+        $rung=[pscustomobject]@{Context=$ctx;Outcome=$outcome;Decision=$best.Decision;BestSettings=$best.Probe;TuningAttempts=$attempts;ProbeCount=$rows.Count;MaximumObservedRate=$highest;AllProbesConfirmed=($validRows.Count -eq $rows.Count)}
+        $result.ContextResults+=@($rung)
+        if ($ctx -eq 2048) {
+            $result.Screen=$rung
+            $result.Prune=$confirmedLow
+            $result.MinimumRate=if($best.Decision.RateEvidenceValid){$best.Decision.MinimumRate}else{$null}
+            $result.MaximumRate=$highest
+        }
+        if (!$best.Decision.ContextQualified) {
+            $result.StopReason=$outcome
+            $result.Status=if($result.QualityEligible){'QUALIFIED'}elseif($outcome -eq 'NOT_QUALIFIED'){'REDUCED_TUNING_EXHAUSTED'}else{$outcome}
+            break
+        }
+        $result.MaximumQualifiedContext=$ctx
+        $result.Status=if($ctx -ge $policy.FunctionalMinContext){'QUALIFIED'}else{'PERFORMANCE_QUALIFIED'}
+        $result.StopReason=if($ctx -eq $policy.ContextSteps[-1]){'MAX_CONTEXT_REACHED'}else{'NEXT_CONTEXT_PENDING'}
+        if (!$result.QualityEligible -and $best.Decision.QualityEligible) {
+            # First qualified 16K settings are a stable functional cohort.
+            # Higher-rung failures cannot revoke earlier qualification.
             $result.QualityEligible=$true
-            $result.QualityContext=$representative
-            $result.QualitySettings=$bestProbe
-            $result.Status='QUALIFIED'
-            # Only a qualified representative workload unlocks larger contexts.
-            if (!$fallback) {
-                foreach ($ctx in @(16384,32768)|Where-Object {$_ -le $maxContext}) {
-                    $probe=New-AdaptiveProbe "context-$ctx" $bestProbe.Gpu $bestProbe.Threads $ctx $bestProbe.Batch 'Context'
-                    $m=& $Measure $Candidate $probe
-                    if ($null -eq $m -or $m.Id -cne $probe.Id) {throw 'Measurement identity mismatch.'}
-                    $probes.Add($probe);$measurements.Add($m)
-                    $decision=Get-AdaptiveContextDecision $probe $m
-                    $result.ContextResults+=@([pscustomobject]@{Context=$ctx;ProbeId=$probe.Id;Decision=$decision;Fallback=$false})
-                    if (!$decision.QualityEligible) {break}
-                }
-            }
-        } else {
-            $result.Status=if ($screen.Status -eq 'NORMAL_ADAPTIVE'){'CONTEXT_NOT_QUALIFIED'}else{'REDUCED_TUNING_EXHAUSTED'}
+            $result.QualityContext=$ctx
+            $result.QualitySettings=$best.Probe
         }
+        $previous=$best
     }
-    $result.Probes=$probes.ToArray();$result.Measurements=$measurements.ToArray()
+    $result.Probes=@($all.ToArray()|ForEach-Object {$_.Probe})
+    $result.Measurements=@($all.ToArray()|ForEach-Object {$_.Measurement})
     $result
 }

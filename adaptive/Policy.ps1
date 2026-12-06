@@ -9,7 +9,10 @@ function Get-AdaptivePolicy {
         QualityMinTokensPerSecond = 10.0
         MinimumConfirmationSamples = 2
         QuickOutputTokens = 64
-        RepresentativeTuningMaxAlternatives = 5
+        ContextSteps = @(2048,4096,8192,16384,32768,65536)
+        FunctionalMinContext = 16384
+        RungTuningMaxAlternatives = 8
+        BelowFloorConfirmationMaxAlternatives = 2
         OutputRoot = 'ollama-benchmark-adaptive'
         HistoricalRoot = 'ollama-benchmark-overnight'
     }
@@ -28,7 +31,8 @@ function Get-AdaptiveRateDecision {
         [switch]$ScreeningComplete,
         [switch]$RepresentativeContext,
         [switch]$RetrievalPassed,
-        [switch]$Stable
+        [switch]$Stable,
+        [int]$ContextTokens = 0
     )
     # Samples must describe repeated measurements of an identical configuration.
     # Do not use incomplete or failed measurements as zero-rate observations.
@@ -57,7 +61,7 @@ function Get-AdaptiveRateDecision {
         } else { $decision.Status = 'REDUCED_TUNING' }
     } elseif ($decision.MinimumRate -ge $policy.QualityMinTokensPerSecond) {
         $decision.Status = 'NORMAL_ADAPTIVE'
-        $decision.QualityEligible = [bool]($RepresentativeContext -and $RetrievalPassed -and $Stable)
+        $decision.QualityEligible = [bool]($ContextTokens -ge $policy.FunctionalMinContext -and $ContextTokens -in $policy.ContextSteps -and $RepresentativeContext -and $RetrievalPassed -and $Stable)
     } else { $decision.Status = 'REDUCED_TUNING' }
     return $decision
 }

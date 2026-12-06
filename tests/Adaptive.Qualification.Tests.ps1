@@ -10,78 +10,83 @@ function New-TestMeasurement($Probe,[double]$Rate,[bool]$Retrieval=$true,[bool]$
         @{Status='OK';InputTokens=if($ShortInput){100}else{$Probe.InputTarget};OutputTokens=$Probe.OutputTarget;DoneReason='length';Rate=$Rate}
     })}
 }
-$c=@{Name='example:2b';Digest=('a'*64);MaxContext=32768;Blocks=24}
+$c=@{Name='example:2b';Digest=('a'*64);MaxContext=65536;Blocks=24}
 $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 4.9}
-Assert-Equal $d.Prune $true 'all endpoints and rescue confirmed slow'
-Assert-Equal $d.Probes.Count 4 'bounded probes'
-Assert-Equal $d.QualityEligible $false 'no quality for slow'
-Assert-Equal $d.ContextResults.Count 0 'no context escalation for slow'
+Assert-Equal $d.Prune $true 'confirmed 2K below floor'
+Assert-Equal $d.Probes.Count 4 'two endpoints plus two confirmation probes'
+Assert-Equal $d.Status 'BELOW_PERFORMANCE_FLOOR' 'stop at 2K'
+Assert-Equal ($d.ContextResults.Context -join ',') '2048' 'no escalation'
+Assert-Equal $d.QualityEligible $false 'no quality for slow model'
 $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 5}
-Assert-Equal $d.Status 'REDUCED_TUNING_EXHAUSTED' 'exact floor gets representative tuning'
-Assert-Equal $d.Prune $false 'exact five'
-$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 9.9}
-Assert-Equal $d.QualityEligible $false 'no quality below ten'
-Assert-Equal $d.Status 'REDUCED_TUNING_EXHAUSTED' 'limited representative tuning exhausted'
-Assert-Equal ($d.RepresentativeTuningAttempts -gt 0) $true 'intermediate receives additional tuning'
-Assert-Equal ($d.RepresentativeTuningAttempts -le 5) $true 'bounded alternatives'
-Assert-Equal (@($d.ContextResults|Where-Object {$_.Context -gt 8192}).Count) 0 'no larger contexts below gate'
-Assert-Equal (@($d.ContextResults|Where-Object {$_.Context -ne 8192}).Count) 0 'fixed 8K tuning'
-$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe)
+Assert-Equal $d.Status 'REDUCED_TUNING_EXHAUSTED' 'exact five optimized'
+Assert-Equal $d.Prune $false 'exact five not pruned'
+Assert-Equal ($d.ContextResults.Context -join ',') '2048' 'no jump at five'
+Assert-Equal ($d.ContextResults[0].TuningAttempts -gt 2) $true 'intermediate receives more alternatives'
+Assert-Equal ($d.ContextResults[0].TuningAttempts -le 8) $true 'bounded tuning'
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
+    param($candidate,$probe)
     if($probe.Id -eq 'auto-gpu'){New-TestMeasurement $probe 4.8 $true $false 'RAM_LIMIT'}else{New-TestMeasurement $probe 4.8}
 }
-Assert-Equal $d.Prune $false 'RAM failure is not proof of low rate'
-$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe)
-    if($probe.Kind -eq 'Context' -and $probe.Context -eq 16384){New-TestMeasurement $probe 9.8}else{New-TestMeasurement $probe 10}
-}
-Assert-Equal $d.Status 'QUALIFIED' 'representative context confirmed'
-Assert-Equal $d.QualityContext 8192 'quality at representative not larger context'
-Assert-Equal $d.Probes.Count 4 'two endpoints then 8K and 16K'
-Assert-Equal $d.ContextResults.Count 2 'no escalation after failed 16K'
-Assert-Equal $d.ContextResults[1].Decision.QualityEligible $false 'failed large context'
-$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 11 $false}
-Assert-Equal $d.Status 'CONTEXT_NOT_QUALIFIED' 'retrieval failure'
-Assert-Equal $d.QualityEligible $false 'no quality without retrieval'
-$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 11 $true ($probe.Kind -eq 'Context')}
-Assert-Equal $d.QualityEligible $false 'short actual context rejected'
-# Intermediate short-screen result can be rescued at 8K, then unlock
-# quality and larger contexts using the exact winning options.
+Assert-Equal $d.Prune $false 'failed endpoint not proof of low rate'
+Assert-Equal $d.Status 'UNCONFIRMED' 'failure reported'
 $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
     param($candidate,$probe)
-    if($probe.Kind -eq 'Screen'){New-TestMeasurement $probe 8.8}
-    elseif($probe.Id -eq 'tune-8192-batch-256'){New-TestMeasurement $probe 10}
-    elseif($probe.Context -gt 8192){New-TestMeasurement $probe 9.5}
-    else{New-TestMeasurement $probe 9.2}
+    if($probe.Context -eq 2048 -and $probe.Batch -eq 256){New-TestMeasurement $probe 10}
+    elseif($probe.Context -eq 2048){New-TestMeasurement $probe 8.5}
+    elseif($probe.Context -eq 4096 -and $probe.Batch -eq 512){New-TestMeasurement $probe 10.5}
+    elseif($probe.Context -eq 4096){New-TestMeasurement $probe 9.2}
+    elseif($probe.Context -eq 8192 -or $probe.Context -eq 16384){New-TestMeasurement $probe 10}
+    else{New-TestMeasurement $probe 9.5}
 }
-Assert-Equal $d.Status 'QUALIFIED' 'intermediate rescued at 8K'
-Assert-Equal $d.QualityEligible $true 'quality unlocked only after rescue'
-Assert-Equal $d.QualitySettings.Batch 256 'winning batch retained'
-Assert-Equal ($d.QualitySettings.Context) 8192 'quality context unchanged'
-Assert-Equal (@($d.Probes|Where-Object {$_.Context -eq 16384})[0].Batch) 256 'larger context uses winner'
-Assert-Equal (@($d.Probes|Where-Object {$_.Context -eq 32768}).Count) 0 'stop after slower 16K'
-# Short-screen fast model with slow 8K also gets the bounded rescue.
+Assert-Equal ($d.ContextResults.Context -join ',') '2048,4096,8192,16384,32768' 'sequential rescue and stop'
+Assert-Equal $d.ContextResults[0].BestSettings.Batch 256 '2K winner'
+Assert-Equal (@($d.Probes|Where-Object {$_.Id -eq 'context-4096'})[0].Batch) 256 'winner seeds 4K'
+Assert-Equal $d.ContextResults[1].BestSettings.Batch 512 'independent 4K optimization'
+Assert-Equal (@($d.Probes|Where-Object {$_.Id -eq 'context-8192'})[0].Batch) 512 '4K winner seeds 8K'
+Assert-Equal $d.MaximumQualifiedContext 16384 '16K remains highest'
+Assert-Equal $d.QualityEligible $true '16K unlocks functional'
+Assert-Equal $d.QualityContext 16384 'fixed qualified functional cohort'
+Assert-Equal $d.StopReason 'NOT_QUALIFIED' '32K failed gate'
+Assert-Equal $d.Prune $false 'later context failure not family pruning'
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 10}
+Assert-Equal ($d.ContextResults.Context -join ',') '2048,4096,8192,16384,32768,65536' 'all six rungs'
+Assert-Equal $d.MaximumQualifiedContext 65536 '64K qualified'
+Assert-Equal $d.StopReason 'MAX_CONTEXT_REACHED' '64K ceiling'
+Assert-Equal $d.QualityContext 16384 'quality starts at 16K'
+Assert-Equal (@($d.ContextResults|Where-Object {$_.TuningAttempts -eq 0}).Count) 0 'optimize each rung even when already fast'
+Assert-Equal (@($d.ContextResults|Where-Object {$_.TuningAttempts -gt 8}).Count) 0 'per-rung cap'
 $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
     param($candidate,$probe)
-    if($probe.Kind -eq 'Screen'){New-TestMeasurement $probe 11}
-    elseif($probe.Id -eq 'tune-8192-batch-512'){New-TestMeasurement $probe 10.2}
-    else{New-TestMeasurement $probe 9.1}
+    if($probe.Context -eq 8192){New-TestMeasurement $probe 4.9}else{New-TestMeasurement $probe 11}
 }
-Assert-Equal $d.QualityEligible $true 'fast short screen rescued at representative context'
-Assert-Equal $d.QualitySettings.Batch 512 'second batch alternative'
-# An invalid high-speed result must not replace a valid baseline or unlock quality.
+Assert-Equal ($d.ContextResults.Context -join ',') '2048,4096,8192' 'stop on slow higher rung'
+Assert-Equal $d.ContextResults[-1].TuningAttempts 0 'confirmed sub-floor stops higher rung'
+Assert-Equal $d.MaximumQualifiedContext 4096 'previous qualified rung preserved'
+Assert-Equal $d.Prune $false 'no family pruning at higher context'
+Assert-Equal $d.QualityEligible $false '4K not functional'
 $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
     param($candidate,$probe)
-    if($probe.Id -like 'tune-*'){New-TestMeasurement $probe 15 $false}
-    else{New-TestMeasurement $probe 8.5}
+    New-TestMeasurement $probe 15 ($probe.Context -lt 16384)
 }
-Assert-Equal $d.QualityEligible $false 'fast retrieval failures do not qualify'
-Assert-Equal $d.RepresentativeBestDecision.MinimumRate 8.5 'valid baseline retained'
-Assert-Equal (@($d.Probes|Where-Object {$_.Context -gt 8192}).Count) 0 'no escalation on invalid result'
-$c.MaxContext=4096
-$d=Invoke-AdaptiveModelQualification $c 12 -Measure {param($candidate,$probe);New-TestMeasurement $probe 11}
-Assert-Equal $d.QualityContext 4096 'explicit fallback'
-Assert-Equal $d.ContextResults[0].Fallback $true 'fallback labeled'
-Assert-Equal $d.Probes.Count 2 'CPU endpoint and representative fallback'
+Assert-Equal $d.MaximumQualifiedContext 8192 'retrieval gate at 16K'
+Assert-Equal $d.QualityEligible $false 'fast retrieval failure not functional'
+Assert-Equal ($d.ContextResults.Context -join ',') '2048,4096,8192,16384' 'no jump after invalid retrieval'
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
+    param($candidate,$probe)
+    New-TestMeasurement $probe 15 $true ($probe.Context -eq 4096)
+}
+Assert-Equal $d.MaximumQualifiedContext 2048 'short actual workload invalid'
+Assert-Equal $d.QualityEligible $false 'no short input quality'
+$c.MaxContext=8192
+$d=Invoke-AdaptiveModelQualification $c 12 -Measure {param($candidate,$probe);New-TestMeasurement $probe 12}
+Assert-Equal $d.MaximumQualifiedContext 8192 'native 8K limit'
+Assert-Equal $d.QualityEligible $false 'no quality fallback'
+Assert-Equal $d.StopReason 'MODEL_CONTEXT_LIMIT' 'native limit explicit'
+$c.MaxContext=16384
+$d=Invoke-AdaptiveModelQualification $c 12 -Measure {param($candidate,$probe);New-TestMeasurement $probe 10}
+Assert-Equal $d.QualityEligible $true 'native 16K qualifies'
+Assert-Equal $d.StopReason 'MODEL_CONTEXT_LIMIT' 'no unsupported rung'
 $c.MaxContext=1024
 $d=Invoke-AdaptiveModelQualification $c 12 -Measure {throw 'must not measure'}
-Assert-Equal $d.Status 'UNSUPPORTED_PROFILE' 'unsupported model context'
-Write-Host "$script:Checks adaptive qualification assertions passed."
+Assert-Equal $d.Status 'UNSUPPORTED_PROFILE' 'unsupported 2K context'
+Write-Host "$script:Checks adaptive ladder assertions passed."

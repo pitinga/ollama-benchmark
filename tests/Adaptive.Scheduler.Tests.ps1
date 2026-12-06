@@ -35,6 +35,8 @@ Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'METADATA_REQUIRED
 $configs=@(Get-AdaptiveInitialConfigurations 12 8192 -GpuAvailable)
 Assert-Equal ($configs.Id -join ',') 'auto-gpu,cpu' 'endpoints first'
 Assert-Equal $configs[0].Threads 6 'GPU prior'
+Assert-Equal $configs[0].Context 2048 'always start at 2K'
+Assert-Equal $configs[1].Context 2048 'CPU also starts at 2K'
 Assert-Equal $configs[1].Threads 8 'CPU prior'
 Assert-Equal @(Get-AdaptiveInitialConfigurations 4 2048).Count 1 'CPU only'
 Assert-Equal @(Get-AdaptiveInitialConfigurations 4 1024).Count 0 'unsupported context'

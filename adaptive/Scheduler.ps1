@@ -4,7 +4,7 @@
 function Get-AdaptiveInitialConfigurations {
     param([Parameter(Mandatory)][int]$LogicalCpus,[Parameter(Mandatory)][int]$MaxContext,[switch]$GpuAvailable)
     if ($LogicalCpus -lt 1 -or $MaxContext -lt 2048) { return }
-    $ctx = if ($MaxContext -ge 4096) {4096} else {2048}
+    $ctx = 2048
     # CPU 8 / auto GPU 6 are capped starting priors, not universal optima.
     if ($GpuAvailable) {
         [pscustomobject]@{Id='auto-gpu';Gpu=-1;Threads=[math]::Min(6,$LogicalCpus);Context=$ctx;Batch=0}
