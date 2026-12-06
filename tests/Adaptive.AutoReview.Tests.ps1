@@ -63,4 +63,46 @@ try{
 $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -MaximumPrefixBytes 1 -ManifestFetcher {param($f,$t,$until)$manifest} -PrefixFetcher {throw 'unexpected range'} -FreeBytes {8GB}
 Assert-Equal $review.Reviews.Count 0 'metadata budget respected'
 Assert-Equal $review.Outcomes[0].Status 'REVIEW_BUDGET_DEFERRED' 'bounded deferral'
+# Full metadata and tensor directory evidence; quantization type and
+# offsets differ while tokenizer, source and dimensions remain identical.
+function New-PairPrefix([uint32]$Type,[string]$Revision,[uint64]$Dimension,[string]$Tokenizer){
+    $stream=[IO.MemoryStream]::new();$writer=[IO.BinaryWriter]::new($stream)
+    function Put([string]$value){$data=[Text.Encoding]::UTF8.GetBytes($value);$writer.Write([uint64]$data.Length);$writer.Write($data)}
+    try{
+        $writer.Write([uint32]0x46554747);$writer.Write([uint32]3);$writer.Write([uint64]1);$writer.Write([uint64]9)
+        Put 'general.architecture';$writer.Write([uint32]8);Put 'qwen2'
+        Put 'general.source.repo_url';$writer.Write([uint32]8);Put $Revision
+        Put 'tokenizer.ggml.model';$writer.Write([uint32]8);Put $Tokenizer
+        foreach($kv in @(@('general.file_type',$Type),@('qwen2.context_length',32768),@('qwen2.block_count',24),
+            @('qwen2.attention.head_count_kv',4),@('qwen2.attention.head_count',16),@('qwen2.embedding_length',2048))){
+            Put $kv[0];$writer.Write([uint32]4);$writer.Write([uint32]$kv[1])
+        }
+        Put 'blk.0.attn_q.weight';$writer.Write([uint32]2);$writer.Write($Dimension);$writer.Write([uint64]2048)
+        $writer.Write($Type);$writer.Write([uint64]($Type*32));$writer.Flush()
+        return ,$stream.ToArray()
+    }finally{$writer.Dispose();$stream.Dispose()}
+}
+$rev='https://huggingface.co/example/model/tree/'+('1'*40)
+$c4=[ordered]@{Family='one';Tag='4b-instruct-q4_K_M';Quantization='Q4_K_M';SizeBytes=2GB;ParametersB=4;ConfigModelFamily='qwen2';ConfigCapabilities=@('completion')}
+$c5=[ordered]@{};foreach($key in $c4.Keys){$c5[$key]=$c4[$key]}
+$c5.Tag='4b-instruct-q5_K_M';$c5.Quantization='Q5_K_M';$c5.SizeBytes=3GB
+$m4=@{Descriptors=@(@{MediaType='application/vnd.ollama.image.model';Digest=('1'*64);Bytes=2GB},@{MediaType='application/vnd.ollama.image.template';Digest=('2'*64);Bytes=100})}
+$m5=@{Descriptors=@(@{MediaType='application/vnd.ollama.image.model';Digest=('3'*64);Bytes=3GB},$m4.Descriptors[1])}
+$g4=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 15 $rev 2048 'bpe') $c4
+$g5=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 17 $rev 2048 'bpe') $c5
+$p4=Get-AdaptiveRemotePairEvidence $c4 $m4 $g4;$p5=Get-AdaptiveRemotePairEvidence $c5 $m5 $g5
+Assert-Equal ($p4.Key -cmatch '^[a-f0-9]{64}$') $true 'complete structural pair evidence'
+Assert-Equal $p4.Key $p5.Key 'same declared revision and structure across quantization'
+foreach($alter in @(@{Rev=($rev -replace '1{40}$',('2'*40));Dim=2048;Tokenizer='bpe'},@{Rev=$rev;Dim=4096;Tokenizer='bpe'},@{Rev=$rev;Dim=2048;Tokenizer='other'})){
+    $g=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 17 $alter.Rev $alter.Dim $alter.Tokenizer) $c5
+    Assert-Equal ((Get-AdaptiveRemotePairEvidence $c5 $m5 $g).Key -cne $p4.Key) $true 'different source, shapes or tokenizer not equivalent'
+}
+$g=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 17 'https://huggingface.co/example/model' 2048 'bpe') $c5
+Assert-Equal ($null -eq (Get-AdaptiveRemotePairEvidence $c5 $m5 $g)) $true 'mutable source not enough'
+$m5.Descriptors[1]=@{MediaType='application/vnd.ollama.image.template';Digest=('4'*64);Bytes=100}
+Assert-Equal ((Get-AdaptiveRemotePairEvidence $c5 $m5 $g5).Key -cne $p4.Key) $true 'different template not equivalent'
+$full=New-PairPrefix 17 $rev 2048 'bpe'
+$partial=[byte[]]$full[0..($full.Length-5)]
+$g=Get-AdaptiveRemoteGgufGeometry $partial $c5
+Assert-Equal ($null -eq $g.Comparison) $true 'truncated tensor directory only permits geometry'
 Write-Host 'Automatic remote review controls passed.'

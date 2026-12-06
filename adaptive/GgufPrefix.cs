@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
 namespace AdaptiveBenchmark {
@@ -40,6 +41,65 @@ namespace AdaptiveBenchmark {
                 default:throw new InvalidDataException("GGUF scalar type");
             }
         }
+
+        // Comparison is optional. A prefix may cover all metadata but not
+        // every tensor descriptor; such a model is still independently
+        // eligible for geometry review, never for quantization equivalence.
+        public static Dictionary<string,object> Compare(byte[] prefix) {
+            Parse(prefix); // validate every metadata value/length first
+            using(var r=new BinaryReader(new MemoryStream(prefix,false),Utf8)) {
+                r.ReadUInt32(); uint version=r.ReadUInt32();
+                ulong tensors=r.ReadUInt64(), count=r.ReadUInt64();
+                var entries=new SortedDictionary<string,string>(StringComparer.Ordinal);
+                var shapes=new SortedDictionary<string,string>(StringComparer.Ordinal);
+                string source=null;
+                for(ulong i=0;i<count;i++){
+                    string key=Str(r,true,256);
+                    int start=(int)r.BaseStream.Position;
+                    uint t=r.ReadUInt32();
+                    if(t==9){
+                        uint et=r.ReadUInt32();ulong n=r.ReadUInt64();
+                        if(et==8){for(ulong j=0;j<n;j++)Scalar(r,et,false);}
+                        else Skip(r,n*(ulong)Width(et));
+                    }else if((key=="general.source.repo_url" || key=="general.source.url") && t==8){
+                        string value=(string)Scalar(r,t,true);
+                        // Only an explicit immutable source revision, not a
+                        // repository homepage, name, base-model or tag.
+                        if(Regex.IsMatch(value,@"^https://(?:huggingface\.co|github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[a-f0-9]{40}$")){
+                            if(source!=null && source!=value)throw new InvalidDataException("GGUF conflicting source revision");
+                            source=value;
+                        }
+                    }else Scalar(r,t,false);
+                    if(key!="general.file_type" && key!="general.quantization_version"){
+                        int length=(int)r.BaseStream.Position-start;
+                        entries.Add(key,Convert.ToHexString(SHA256.HashData(new ReadOnlySpan<byte>(prefix,start,length))).ToLowerInvariant());
+                    }
+                }
+                if(source==null)return null;
+                for(ulong i=0;i<tensors;i++){
+                    string name=Str(r,true,64);
+                    if(name.Length==0)throw new InvalidDataException("GGUF empty tensor name");
+                    uint rank=r.ReadUInt32();if(rank==0 || rank>4)throw new InvalidDataException("GGUF tensor rank");
+                    var dims=new List<string>();
+                    for(uint j=0;j<rank;j++){ulong n=r.ReadUInt64();if(n==0 || n>Int64.MaxValue)throw new InvalidDataException("GGUF tensor dimension");dims.Add(n.ToString(System.Globalization.CultureInfo.InvariantCulture));}
+                    r.ReadUInt32();r.ReadUInt64(); // quantized type and byte offset deliberately excluded
+                    shapes.Add(name,String.Join(",",dims));
+                }
+                string Fingerprint(SortedDictionary<string,string> items){
+                    using(var memory=new MemoryStream())
+                    using(var writer=new BinaryWriter(memory,Utf8,true)){
+                        foreach(var pair in items){writer.Write(pair.Key);writer.Write(pair.Value);}
+                        writer.Flush();
+                        return Convert.ToHexString(SHA256.HashData(memory.ToArray())).ToLowerInvariant();
+                    }
+                }
+                return new Dictionary<string,object>(StringComparer.Ordinal){
+                    {"SourceRevision",source},{"GgufVersion",version},{"TensorCount",tensors},
+                    {"MetadataSha256",Fingerprint(entries)},{"TensorShapeSha256",Fingerprint(shapes)}
+                };
+            }
+        }
+
         public static Dictionary<string,object> Parse(byte[] prefix) {
             if(prefix==null || prefix.Length>32*1024*1024 || prefix.Length<24) throw new InvalidDataException("GGUF prefix size");
             using(var r=new BinaryReader(new MemoryStream(prefix,false),Utf8)) {

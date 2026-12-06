@@ -307,3 +307,64 @@ function Invoke-AdaptivePrivateQueueReclamation {
     [ordered]@{Status=if($free -ge $floor -and $AdditionalBytes -le $free-$floor){'SPACE_AVAILABLE'}else{'DISK_ADMISSION_DEFERRED'}
         FreeBytes=$free;Events=$events.ToArray()}
 }
+
+
+function Get-AdaptivePrivateWeightComparisons {
+    param($Nodes)
+    $eligible=@(foreach($node in $Nodes){
+        $key=Get-AdaptiveReviewedPairKey $node
+        if($key -and $node.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')){
+            [ordered]@{Key=$key;Node=$node}
+        }
+    })
+    foreach($group in @($eligible|Group-Object Key|Sort-Object Name)){
+        $members=@($group.Group|ForEach-Object {$_.Node}|Sort-Object Quantization,Name)
+        $refs=@($members|Where-Object {$_.Quantization -ceq 'Q4_K_M'})
+        if ($refs.Count -ne 1 -or @($members|Group-Object Quantization|Where-Object Count -gt 1).Count){continue}
+        if ($members.Count -lt 2 -or @($members|Group-Object Digest|Where-Object Count -gt 1).Count){continue}
+        [ordered]@{Key=$group.Name;Method='GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1';Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'
+            ReferenceDigest=$refs[0].Digest;ReferenceName=$refs[0].Name
+            Variants=@(foreach($m in $members){[ordered]@{Name=$m.Name;Digest=$m.Digest;Quantization=$m.Quantization;SizeBytes=$m.SizeBytes;Status=$m.Status}})
+            IndependentQualificationRequired=$true}
+    }
+}
+function Get-AdaptivePrivateQ5Headroom {
+    param([string]$Root,$Nodes,[string]$QueueIdentity)
+    $policy=Get-AdaptivePolicy
+    foreach($group in @(Get-AdaptivePrivateWeightComparisons $Nodes)){
+        $ref=@($Nodes|Where-Object {$_.Digest -ceq $group.ReferenceDigest})[0]
+        $q5=@($group.Variants|Where-Object {$_.Quantization -ceq 'Q5_K_M'})
+        if ($q5.Count -ne 1){continue}
+        $decision=[ordered]@{PairKey=$group.Key;ReferenceDigest=$ref.Digest;CandidateDigest=$q5[0].Digest;Eligible=$false
+            Reason='Q4_EVIDENCE_REQUIRED';RequiredFreeBytes=$null;MinimumMeasuredFreeBytes=$null;Profile=$null}
+        $delta=[long]$q5[0].SizeBytes-[long]$ref.SizeBytes
+        if ($delta -le 0){$decision.Reason='INVALID_WEIGHT_DELTA';$decision;continue}
+        $decision.RequiredFreeBytes=[long][math]::Ceiling($delta*1.10+$policy.ReserveRamBytes+$policy.ConditionalWeightMarginBytes)
+        $bestMinimum=-1L
+        foreach($profile in @($ref.Profiles)){
+            $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
+            if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
+            $qual=$data.Qualifications[0]
+            if ($qual.QualityEligible -ne $true -or $qual.QualityContext -ne 16384 -or $qual.MaximumQualifiedContext -lt 16384){continue}
+            $rungs=@($qual.ContextResults|Where-Object {$_.Outcome -ceq 'QUALIFIED'})
+            $expected=@($policy.ContextSteps|Where-Object {$_ -le $qual.MaximumQualifiedContext})
+            if (($rungs.Context -join ',') -cne ($expected -join ',')){continue}
+            $minimum=[long]::MaxValue;$valid=$true
+            foreach($rung in $rungs){
+                $m=@($qual.Measurements|Where-Object {$_.Id -ceq $rung.BestSettings.Id -and $_.Context -eq $rung.Context})
+                if ($m.Count -ne 1 -or !(Get-AdaptiveContextDecision $rung.BestSettings $m[0]).ContextQualified -or
+                    $null -eq $m[0].MinFreeRamBytes -or ![double]::IsFinite([double]$m[0].MinFreeRamBytes) -or
+                    $m[0].MinFreeRamBytes -lt $policy.ReserveRamBytes){$valid=$false;break}
+                $minimum=[math]::Min($minimum,[long]$m[0].MinFreeRamBytes)
+            }
+            if ($valid -and $minimum -gt $bestMinimum){
+                $bestMinimum=$minimum;$decision.MinimumMeasuredFreeBytes=$minimum;$decision.Profile=$profile
+            }
+        }
+        if ($bestMinimum -ge 0){
+            $decision.Eligible=$bestMinimum -ge $decision.RequiredFreeBytes
+            $decision.Reason=if($decision.Eligible){'Q4_HEADROOM_CONFIRMED_STAGING_NOT_ENABLED'}else{'Q4_HEADROOM_INSUFFICIENT'}
+        }
+        $decision
+    }
+}

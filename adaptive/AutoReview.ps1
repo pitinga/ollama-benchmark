@@ -128,8 +128,13 @@ function Get-AdaptiveRemoteGgufGeometry {
     $row.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
     $estimate=Get-AdaptiveContextBufferEstimate $row 2048
     if (!$estimate){return}
+    $comparison=$null
+    try{$comparison=[AdaptiveBenchmark.GgufPrefix]::Compare($Prefix)}catch{
+        # Metadata can fit while the complete tensor directory does not.
+        # No comparison or Q5 permission from a partial directory.
+    }
     [ordered]@{Architecture=$arch;ContextBufferBytes=$estimate.Bytes;PrefixSha256=(Get-AdaptiveSha256 $Prefix)
-        PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method}
+        PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method;Comparison=$comparison}
 }
 function New-AdaptiveAutomaticReviews {
     param($Catalog,[string]$CatalogSha256,[datetime]$Deadline,[long]$TotalRamBytes,
@@ -149,7 +154,7 @@ function New-AdaptiveAutomaticReviews {
         if($item.Status -cne 'REMOTE_REVIEW_REQUIRED'){continue}
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED'}
         $rows.Add($row)
-        if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
+        if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
         if ($item.SizeBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
         if ($attempts -ge $MaximumCandidates -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
         $attempts++
@@ -170,10 +175,11 @@ function New-AdaptiveAutomaticReviews {
             $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $item
             if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';continue}
             if ($item.SizeBytes+$geometry.ContextBufferBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
+            $pair=Get-AdaptiveRemotePairEvidence $item $manifest $geometry
             $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
                 GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
-                Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry})
-            $row.Status='AUTO_REVIEWED'
+                Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair})
+            $row.Status=if($item.Quantization -ceq 'Q5_K_M'){'AUTO_REVIEWED_WAITING_Q4_EVIDENCE'}else{'AUTO_REVIEWED'}
         } catch {$row.Status='REMOTE_METADATA_REQUIRED'}
     }
     [ordered]@{Schema=1;CatalogSha256=$CatalogSha256;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=$reviews.ToArray()
@@ -215,4 +221,46 @@ function Assert-AdaptiveAutomaticReviewStore {
     $layout=Get-AdaptivePrivateStoreLayout $Root $Digest
     $guard={if([long](Get-AdaptivePhysicalFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'REVIEW: RAM reserve.'}}
     Assert-AdaptiveAutomaticReviewBlob $Review $Digest (Join-Path $layout.Blobs "sha256-$($model[0].Digest)") $model[0].Bytes $Deadline $guard
+}
+
+
+function Get-AdaptiveRemotePairEvidence {
+    param($Candidate,$Manifest,$Geometry)
+    $c=$Geometry.Comparison
+    if (!$c -or $c.SourceRevision -cnotmatch '^https://(?:huggingface\.co|github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tree/[a-f0-9]{40}$' -or
+        $c.MetadataSha256 -cnotmatch '^[a-f0-9]{64}$' -or $c.TensorShapeSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $c.TensorCount -le 0 -or $c.GgufVersion -notin @(2,3) -or $Candidate.ParametersB -le 0){return}
+    $suffix='-'+$Candidate.Quantization.ToLowerInvariant()
+    if (!$Candidate.Tag.EndsWith($suffix,[StringComparison]::OrdinalIgnoreCase)){return}
+    $stem=$Candidate.Tag.Substring(0,$Candidate.Tag.Length-$suffix.Length)
+    if ($stem -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]*$'){return}
+    # Preserve order and exact digests of template, params, system,
+    # messages and licensing. Config itself differs by quantization;
+    # GGUF metadata and the separately verified config capabilities
+    # capture the relevant supported model profile.
+    $types=@('application/vnd.ollama.image.license','application/vnd.ollama.image.template','application/vnd.ollama.image.params',
+        'application/vnd.ollama.image.system','application/vnd.ollama.image.messages')
+    $allowed=@('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.model')+$types
+    if (@($Manifest.Descriptors|Where-Object {$_.MediaType -cnotin $allowed}).Count){return}
+    if (@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'}).Count -ne 1){return}
+    $aux=@(foreach($d in $Manifest.Descriptors){if($d.MediaType -cin $types){[ordered]@{Type=$d.MediaType;Digest=$d.Digest;Bytes=$d.Bytes}}})
+    if ($Candidate.ConfigModelFamily -isnot [string] -or !$Candidate.ConfigModelFamily -or
+        'completion' -cnotin @($Candidate.ConfigCapabilities) -or 'cloud' -cin @($Candidate.ConfigCapabilities)){return}
+    $record=[ordered]@{Method='GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1';Family=$Candidate.Family;TagStem=$stem
+        Architecture=$Geometry.Architecture;ParametersB=$Candidate.ParametersB;SourceRevision=$c.SourceRevision;GgufVersion=$c.GgufVersion
+        TensorCount=$c.TensorCount;MetadataSha256=$c.MetadataSha256;TensorShapeSha256=$c.TensorShapeSha256
+        AuxiliaryLayersSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $aux))
+        ConfigModelFamily=$Candidate.ConfigModelFamily;Capabilities=@($Candidate.ConfigCapabilities|Sort-Object -Unique)
+        Requires=$Candidate.Requires;ConfigContext=$Candidate.ConfigContext}
+    [ordered]@{Key=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record));Identity=$record
+        Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'}
+}
+function Get-AdaptiveReviewedPairKey {
+    param($Node)
+    $r=$Node.Review;$p=$r.PairEvidence
+    if ($r.Method -cne 'BOUNDED_AUTO_REVIEW_V1' -or !$p -or $p.Key -cnotmatch '^[a-f0-9]{64}$' -or
+        $p.Confidence -cne 'STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF' -or
+        $r.ManifestDigest -cne $Node.Digest -or $p.Identity.Method -cne 'GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1' -or
+        $p.Identity.Family -cne $Node.Family -or (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $p.Identity)) -cne $p.Key){return}
+    $p.Key
 }
