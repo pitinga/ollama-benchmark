@@ -1,14 +1,15 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param([switch]$PilotInstalledOnly,[switch]$ExclusiveOllama,[switch]$EnableFunctionalPilot,[switch]$EnableHeuristicPilot,[switch]$ExportSanitized,
-    [ValidateRange(0.1,12)][double]$Hours=12,[string]$ModelsDirectory,[string]$Python='python',[string]$ControlledServerManifest)
+    [ValidateRange(0.1,12)][double]$Hours=12,[string]$ModelsDirectory,[string]$Python='python',[string]$ControlledServerManifest,[string]$RemoteCatalogPath,[string]$RemoteCatalogSha256)
 $ErrorActionPreference='Stop'
 if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
     throw 'Development pilot only. Explicitly use -PilotInstalledOnly -ExclusiveOllama after closing other Ollama clients. Not a V3.8 release.'
 }
 if (!$IsWindows) {throw 'Development pilot requires Windows.'}
+if ([bool]$RemoteCatalogPath -ne [bool]$RemoteCatalogSha256) {throw 'CATALOG: both remote snapshot path and SHA256 required.'}
 if ($ControlledServerManifest -and $EnableFunctionalPilot) {throw 'PROFILE: functional replay of controlled profiles is not yet validated.'}
-foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports')) {
+foreach ($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 $sessionStartUtc=[datetime]::UtcNow
@@ -42,6 +43,10 @@ try {
     if (($running -isnot [array] -and $running -isnot [System.Collections.IList]) -or $running.Count) {throw 'OWNERSHIP: Ollama must be idle.'}
     $hardware=Get-AdaptivePilotHardware
     $catalog=Get-AdaptiveInstalledPilotCatalog $deadline
+    if ($RemoteCatalogPath) {
+        $remote=Read-AdaptiveRemoteCatalog $RemoteCatalogPath $RemoteCatalogSha256 $version
+        $catalog=Merge-AdaptiveRemoteCatalog $catalog $remote $RemoteCatalogSha256
+    }
     $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
     $source=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -Filter '*.ps1' -File|Sort-Object Name|ForEach-Object {
         [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
@@ -51,7 +56,7 @@ try {
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy)
         RuntimeProfile=$server;ModelsDirectory=$ModelsDirectory;Mode='INSTALLED_ONLY_PILOT'}
     $store=New-AdaptiveCampaignStore $root $identity
-    $catalogPath=Join-Path $store.Directory 'installed-catalog.json'
+    $catalogPath=Join-Path $store.Directory 'campaign-catalog.json'
     if (![IO.File]::Exists($catalogPath)) {Write-AdaptiveAtomicBytes $catalogPath (Get-AdaptiveJsonBytes $catalog)}
     if ((Get-FileHash -LiteralPath $catalogPath -Algorithm SHA256).Hash -ine $catalogHash) {throw 'CATALOG: snapshot integrity mismatch.'}
     $admit={

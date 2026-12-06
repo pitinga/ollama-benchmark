@@ -119,7 +119,7 @@ function New-AdaptiveReport {
         $rows.Add($row)
     }
     $pending=@($rows|Where-Object Status -in @('PENDING','WAITING_Q4_EVIDENCE')).Count
-    $blocked=@($rows|Where-Object {$_.Status -in @('METADATA_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.StopReason -eq 'UNCONFIRMED' -or $_.DeferredProbes -gt 0}).Count
+    $blocked=@($rows|Where-Object {$_.Status -in @('METADATA_REQUIRED','REMOTE_METADATA_REQUIRED','REMOTE_REVIEW_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.StopReason -eq 'UNCONFIRMED' -or $_.DeferredProbes -gt 0}).Count
     $range=$null
     if ($pending -eq 0) {$range=[ordered]@{LowerSec=0;UpperSec=0;MeasuredCandidates=$times.Count}}
     elseif ($times.Count -ge 2) {

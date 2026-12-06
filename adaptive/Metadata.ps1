@@ -21,17 +21,18 @@ function ConvertFrom-AdaptiveRegistryManifest {
     if ($m.schemaVersion -ne 2 -or $m.mediaType -cne 'application/vnd.docker.distribution.manifest.v2+json' -or !$m.config -or !$m.layers.Count) {
         throw 'Unsupported manifest layout.'
     }
-    $unique=@{};$modelLayers=0;$licenses=@()
+    $unique=@{};$modelLayers=0;$licenses=@();$descriptors=[Collections.Generic.List[object]]::new()
     foreach ($item in @($m.config)+@($m.layers)) {
         $d=ConvertTo-AdaptiveDigest $item.digest
         if (!$d -or $null -eq $item.size -or $item.size -is [string] -or $item.size -lt 0 -or $item.size -gt 10TB -or [math]::Floor([double]$item.size) -ne $item.size) { throw 'Invalid manifest descriptor.' }
         if ($unique.ContainsKey($d) -and $unique[$d] -ne [long]$item.size) { throw 'Inconsistent descriptor size.' }
         $unique[$d]=[long]$item.size
+        $descriptors.Add([ordered]@{Digest=$d;Bytes=[long]$item.size;MediaType=[string]$item.mediaType})
         if ($item.mediaType -ceq 'application/vnd.ollama.image.model' -and $item.size -gt 0) {$modelLayers++}
         if ($item.mediaType -ceq 'application/vnd.ollama.image.license') {$licenses+=$d}
     }
     $size=[long](($unique.Values|Measure-Object -Sum).Sum)
-    [ordered]@{Digest=$hash;SizeBytes=$size;HasLocalWeightLayer=($modelLayers -gt 0);ConfigDigest=(ConvertTo-AdaptiveDigest $m.config.digest);ConfigBytes=[long]$m.config.size;LicenseDigests=@($licenses|Sort-Object -Unique);Source='registry-manifest-v2';TextGeneration=$null;Locality='UNVERIFIED'}
+    [ordered]@{Digest=$hash;SizeBytes=$size;HasLocalWeightLayer=($modelLayers -gt 0);ConfigDigest=(ConvertTo-AdaptiveDigest $m.config.digest);ConfigBytes=[long]$m.config.size;LicenseDigests=@($licenses|Sort-Object -Unique);Descriptors=$descriptors.ToArray();Source='registry-manifest-v2';TextGeneration=$null;Locality='UNVERIFIED'}
 }
 function Get-AdaptiveRegistryManifest {
     param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)][string]$Tag,[datetime]$Deadline=([datetime]::UtcNow.AddSeconds(30)))
