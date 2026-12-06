@@ -11,6 +11,7 @@ $discoveryDeadline=[datetime]::UtcNow.AddMinutes($Minutes/2)
 $discovery=Get-OfficialLibraryDiscovery -Deadline $discoveryDeadline
 $catalog=Get-AdaptiveRemoteCatalog $discovery $OllamaVersion $deadline $MaximumManifests
 $bytes=Get-AdaptiveJsonBytes $catalog
+if ($bytes.Length -gt 64MB) {throw 'CATALOG: snapshot exceeds 64 MiB local metadata budget.'}
 $sha=Get-AdaptiveSha256 $bytes
 $path=Join-Path $root "$sha.json"
 if (![IO.File]::Exists($path)) {Write-AdaptiveAtomicBytes $path $bytes}

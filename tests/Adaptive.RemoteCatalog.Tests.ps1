@@ -30,6 +30,8 @@ $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddM
 } -BlobFetcher {param($family,$descriptor,$deadline);if($descriptor.Digest -ceq $cd){return ,$cfg};return ,$license}
 Assert-Equal ($script:requested -join ',') 'one:latest,two:latest' 'fair family budget'
 Assert-Equal $catalog.Candidates.Count 4 'unvisited tags retained'
+Assert-Equal $catalog.LicenseTexts.Count 1 'license stored only once per digest'
+Assert-Equal $catalog.LicenseBlobBytes $license.Length 'deduplicated license metadata budget'
 Assert-Equal (@($catalog.Candidates|Where-Object Status -eq 'REMOTE_REVIEW_REQUIRED').Count) 2 'verified config candidates'
 Assert-Equal (@($catalog.Candidates|Where-Object Status -eq 'REMOTE_METADATA_REQUIRED').Count) 1 'budget unknown retained'
 Assert-Equal (@($catalog.Candidates|Where-Object Status -eq 'EXCLUDED_REMOTE').Count) 1 'cloud excluded'

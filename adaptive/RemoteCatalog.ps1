@@ -109,17 +109,26 @@ function Get-AdaptiveRemoteCatalog {
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $groups=@($Discovery.Candidates|Group-Object Family|Sort-Object Name)
-    $queues=@(foreach($group in $groups){
-        $ordered=@($group.Group|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){0}elseif($_.Tag -match '(?i)(q4_k_m|q3_k_m|q2_k|q5_k_m)'){1}else{2}}},Tag)
-         ,([Collections.Generic.Queue[object]]::new([object[]]$ordered))
-    })
+    # Use explicit dictionary access and indexed rounds; avoid PowerShell
+    # collection enumeration/adapter behavior for nested generic queues.
+    $byFamily=@{}
+    foreach($item in $Discovery.Candidates) {
+        $family=[string]$item.Family
+        if (!$byFamily.ContainsKey($family)) {$byFamily[$family]=[Collections.Generic.List[object]]::new()}
+        $byFamily[$family].Add($item)
+    }
+    $families=@($byFamily.Keys|Sort-Object)
+    $roundCount=0
+    foreach($family in $families) {
+        $byFamily[$family]=@($byFamily[$family].ToArray()|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){0}elseif($_.Tag -match '(?i)(q4_k_m|q3_k_m|q2_k|q5_k_m)'){1}else{2}}},@{Expression={$_.Tag}})
+        $roundCount=[math]::Max($roundCount,$byFamily[$family].Count)
+    }
     # Preserve every discovered row, including metadata not attempted.
-    $attempts=0
-    while (@($queues|Where-Object Count -gt 0).Count) {
-        foreach ($queue in $queues) {
-            if (!$queue.Count) {continue}
-            $original=$queue.Dequeue()
+    $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{}
+    for($round=0;$round -lt $roundCount;$round++) {
+        foreach($family in $families) {
+            if ($round -ge $byFamily[$family].Count) {continue}
+            $original=$byFamily[$family][$round]
             if ($original.Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $original.Tag -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or
                 $original.Name -cne "$($original.Family):$($original.Tag)" -or !$seen.Add($original.Name)) {throw 'CATALOG: invalid or duplicate discovered tag.'}
             $row=[ordered]@{}
@@ -141,10 +150,16 @@ function Get-AdaptiveRemoteCatalog {
                 if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
                     $licenses=[Collections.Generic.List[object]]::new()
                     foreach($license in @($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.license'|Sort-Object Digest -Unique|Select-Object -First 4)) {
-                        $textBytes=& $BlobFetcher $row.Family $license $Deadline
-                        if ($textBytes.Length -ne $license.Bytes -or (Get-AdaptiveSha256 $textBytes) -cne $license.Digest) {throw 'METADATA: license digest mismatch.'}
-                        $licenseText=[Text.UTF8Encoding]::new($false,$true).GetString($textBytes)
-                        $licenses.Add([ordered]@{Digest=$license.Digest;Bytes=$license.Bytes;Text=$licenseText})
+                        if (!$licenseCache.Contains($license.Digest)) {
+                            if ($license.Bytes -le 0 -or $license.Bytes -gt 256KB -or $licenseBytes+$license.Bytes -gt 8MB) {
+                                $row.LicenseMetadataIssue='LICENSE_METADATA_BUDGET';continue
+                            }
+                            $textBytes=& $BlobFetcher $row.Family $license $Deadline
+                            if ($textBytes.Length -ne $license.Bytes -or (Get-AdaptiveSha256 $textBytes) -cne $license.Digest) {throw 'METADATA: license digest mismatch.'}
+                            $licenseCache[$license.Digest]=[Text.UTF8Encoding]::new($false,$true).GetString($textBytes)
+                            $licenseBytes+=$license.Bytes
+                        }
+                        $licenses.Add([ordered]@{Digest=$license.Digest;Bytes=$license.Bytes})
                     }
                     $row.LicenseEvidence=$licenses.ToArray()
                 }
@@ -156,7 +171,7 @@ function Get-AdaptiveRemoteCatalog {
     }
     [ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion=$OllamaVersion
         DiscoveryCoverage=$Discovery.Coverage;Coverage='OBSERVED_REMOTE_METADATA_ONLY';DiscoveredTags=$rows.Count
-        ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;Candidates=@($rows.ToArray()|Sort-Object Name)}
+        ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})}
 }
 function Read-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Sha256,[Parameter(Mandatory)][string]$OllamaVersion)
@@ -194,5 +209,5 @@ function Merge-AdaptiveRemoteCatalog {
         $all.Add($copy)
     }
     [ordered]@{SchemaVersion=1;Method='installed-and-remote-observation-v1';Coverage='INSTALLED_PLUS_REMOTE_OBSERVATION_ONLY'
-        RemoteSnapshotSha256=$RemoteSha256;RemoteDiscoveryCoverage=$Remote.DiscoveryCoverage;Candidates=@($all.ToArray()|Sort-Object Name)}
+        RemoteSnapshotSha256=$RemoteSha256;RemoteDiscoveryCoverage=$Remote.DiscoveryCoverage;Candidates=@($all.ToArray()|Sort-Object {$_.Name})}
 }
