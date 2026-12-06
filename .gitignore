@@ -3,3 +3,6 @@ ollama-benchmark/
 __pycache__/
 *.tmp
 ollama-benchmark-adaptive/
+quality-data/
+quality-results/
+.quality-venv/
