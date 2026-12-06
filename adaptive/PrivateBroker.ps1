@@ -220,9 +220,6 @@ function Get-AdaptivePrivateFunctionalCompletion {
     $bundle=Assert-AdaptiveStagePath $TaskBundle
     $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
     $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
-    $prior=Get-AdaptivePrivateFunctionalCompletion $Plan $Admission $Candidate $TaskBundle $RepositoryRoot
-    if ($prior){return $prior}.ToLowerInvariant()
-    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
     $out=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional/$($Admission.AdmissionSha256)") -MayNotExist
     $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($bundleHash,$sourceHash))
     $path=Assert-AdaptiveStagePath (Join-Path $out "completed-$key.json") -MayNotExist
@@ -260,7 +257,10 @@ function Invoke-AdaptivePrivateFunctionalChild {
     if ($remaining -lt 180){return @{Status='FUNCTIONAL_TIME_DEFERRED';Complete=$false}}
     if (!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return @{Status='FUNCTIONAL_TASK_BUNDLE_REQUIRED';Complete=$false}}
     $bundle=Assert-AdaptiveStagePath $TaskBundle
-    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash
+    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
+    $prior=Get-AdaptivePrivateFunctionalCompletion $Plan $Admission $Candidate $TaskBundle $RepositoryRoot
+    if ($prior){return $prior}
     $exe=Get-Command $Python -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
     if (!$exe){return @{Status='FUNCTIONAL_PYTHON_REQUIRED';Complete=$false}}
     $exePath=Assert-AdaptiveStagePath $exe.Source

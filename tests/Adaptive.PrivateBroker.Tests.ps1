@@ -103,8 +103,32 @@ try{
     $receipt.cohort_profile='expanded-v6'
     Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
     Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'false full coverage rejected'
+    Assert-Throws {Get-AdaptivePrivateFunctionalCompletion $plan $admission $c $bundle $repo} 'changed child receipt rejected by marker'
     $receipt.cohort_profile='initial'
     Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    # A full-profile fixture uses exactly the known 22 cohort names.
+    $cohorts=@('evalplus','aider-polyglot','multipl-e','evalplus-mbpp','multipl-e-java','multipl-e-typescript',
+        'aider-java','aider-javascript','exercism-java','exercism-javascript','exercism-typescript','exercism-groovy',
+        'godot-llm-bench','godot-mobile','gradle-testkit','swe-polybench-java','swe-polybench-javascript',
+        'swe-polybench-typescript','swe-polybench-python','multi-swe-bench-java','multi-swe-bench-javascript','multi-swe-bench-typescript')
+    $fullSelected=[Collections.Generic.List[object]]::new()
+    $fullResults=[ordered]@{}
+    foreach($suite in $cohorts){
+        foreach($i in 1..15){$fullSelected.Add(@($suite,"task-$i"))}
+        $fullResults[$suite]=@{scheduled=15;attempted=5;passed=0;decision='SUSPENDED_ZERO_FIRST_BLOCK'}
+    }
+    $summary.manifest.selected=$fullSelected.ToArray();$summary.results=$fullResults
+    Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
+    $receipt.cohort_profile='expanded-v6';$receipt.summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    $full=Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0
+    Assert-Equal $full.Complete $true 'all 22 terminal cohorts accepted'
+    Assert-Equal $full.Suites.Count 22 'full cohort count'
+    $summary.manifest.selected[1]=$summary.manifest.selected[0]
+    Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
+    $receipt.summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'duplicate selected task rejected even if receipt updated'
     [IO.File]::AppendAllText($summaryPath,' ')
     Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'tampered receipt rejected'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
