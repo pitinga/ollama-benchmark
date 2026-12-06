@@ -83,6 +83,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Runtime.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive runtime tests failed' }
+      - name: Run V3.8 checkpoint tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Checkpoint.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive checkpoint tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -121,3 +126,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version compression tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Runtime.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version runtime tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Checkpoint.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version checkpoint tests failed' }

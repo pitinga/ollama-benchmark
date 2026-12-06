@@ -1,0 +1,40 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../adaptive/Metadata.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Checkpoint.ps1')
+$script:checks=0
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"};$script:checks++}
+function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
+$root=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+try {
+    $identity=[ordered]@{Protocol='3.8';Hardware=@{CPU='mock'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};RuntimeProfile=@{Mode='mock'}}
+    $store=New-AdaptiveCampaignStore $root $identity
+    $c=@{Name='test:1b';Digest=('c'*64)}
+    $p=[ordered]@{Id='ctx';Context=2048;Gpu=0;Threads=8}
+    $script:calls=0
+    $measure={param($candidate,$probe);$script:calls++;[ordered]@{Id=$probe.Id;Context=$probe.Context;Status='OK';Samples=@(@{Rate=10})}}
+    $one=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
+    $two=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
+    Assert-Equal $script:calls 1 'checkpoint reused'
+    Assert-Equal $two.Samples[0].Rate 10 'checkpoint evidence'
+    $p.Threads=4
+    $null=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
+    Assert-Equal $script:calls 2 'different settings independent'
+    $p.Threads=2
+    $defer={param($candidate,$probe);$script:calls++;@{Id=$probe.Id;Context=$probe.Context;Status='RAM_ADMISSION_DEFERRED'}}
+    $null=Invoke-AdaptiveCheckpointedProbe $store $c $p $defer
+    $null=Invoke-AdaptiveCheckpointedProbe $store $c $p $defer
+    Assert-Equal $script:calls 4 'deferred work never terminal checkpoint'
+    Set-AdaptiveOwnershipJournal $store 'OWNED_INTENT' $c $p
+    Assert-Throws {New-AdaptiveCampaignStore $root $identity} 'unfinished journal blocks resume'
+    Set-AdaptiveOwnershipJournal $store 'CLEARED' $c $p
+    Assert-Equal (New-AdaptiveCampaignStore $root $identity).IdentityHash $store.IdentityHash 'clean journal permits resume'
+    $file=Get-ChildItem (Join-Path $store.Directory 'probes') -Filter '*.json'|Select-Object -First 1
+    $record=Get-Content $file.FullName -Raw|ConvertFrom-Json -AsHashtable
+    $record.Measurement.Samples[0].Rate=99
+    Write-AdaptiveAtomicBytes $file.FullName (Get-AdaptiveJsonBytes $record) -Replace
+    Assert-Throws {Invoke-AdaptiveCheckpointedProbe $store $c $record.Identity.Probe $measure} 'tampered measurement blocks resume'
+    $identity.OllamaVersion='different'
+    Assert-Equal ((New-AdaptiveCampaignStore $root $identity).IdentityHash -ne $store.IdentityHash) $true 'version changes campaign identity'
+} finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+Write-Host "$script:checks adaptive checkpoint assertions passed."
