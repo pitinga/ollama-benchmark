@@ -34,6 +34,19 @@ function Get-AdaptivePrivateQualityPlan {
     [ordered]@{Replay=$replay;ReplaySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replay));Identity=$identity
         Qualification=$qualification;Performance=$data;Directory=$directory}
 }
+function Write-AdaptivePrivateFunctionalAdmission {
+    param($Plan)
+    $replayJson=[Text.UTF8Encoding]::new($false).GetString((Get-AdaptiveJsonBytes $Plan.Replay))
+    if ((Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($replayJson))) -cne $Plan.ReplaySha256) {throw 'QUALITY: replay identity changed.'}
+    $admission=[ordered]@{schema=2;protocol='3.8';ollama=$Plan.Identity.OllamaVersion;qualification=$Plan.Qualification
+        replay_json=$replayJson;replay_sha256=$Plan.ReplaySha256}
+    $bytes=Get-AdaptiveJsonBytes $admission
+    $sha=Get-AdaptiveSha256 $bytes
+    $path=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional-admission-$sha.json") -MayNotExist
+    if (![IO.File]::Exists($path)){Write-AdaptiveAtomicBytes $path $bytes}
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha) {throw 'QUALITY: functional admission changed.'}
+    [ordered]@{Status='ADMISSION_PREPARED_NOT_EXECUTED';AdmissionSha256=$sha;ReplaySha256=$Plan.ReplaySha256;File=[IO.Path]::GetFileName($path)}
+}
 function Get-AdaptivePrivateHeuristicReceipt {
     param($Plan)
     $path=Assert-AdaptiveStagePath (Join-Path $Plan.Directory 'heuristic-summary.json') -MayNotExist
@@ -70,11 +83,15 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435)
     $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity
     if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
+    $functionalAdmission=Write-AdaptivePrivateFunctionalAdmission $plan
     $prior=Get-AdaptivePrivateHeuristicReceipt $plan
-    if ($prior -and $prior.Status -ceq 'HEURISTIC_COMPLETED') {return $prior}
+    if ($prior -and $prior.Status -ceq 'HEURISTIC_COMPLETED') {
+        $prior.FunctionalAdmission=$functionalAdmission
+        return $prior
+    }
     if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {
-        if ($prior) {return $prior}
-        return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false}
+        if ($prior) {$prior.FunctionalAdmission=$functionalAdmission;return $prior}
+        return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false;FunctionalAdmission=$functionalAdmission}
     }
     Assert-AdaptiveNoOutstandingOwnership $Root
     $offline={param($models) Test-AdaptivePrivatePilotOffline $Root $Port}
@@ -126,6 +143,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         Write-AdaptiveCampaignReport $qualityStore $plan.Performance $DeadlineUtc $StartedUtc
         $receipt=Get-AdaptivePrivateHeuristicReceipt $plan
         if (!$receipt) {return @{Status='HEURISTIC_RESUMABLE';FunctionalComplete=$false}}
+        $receipt.FunctionalAdmission=$functionalAdmission
         $receipt
     } finally {if($session){Stop-AdaptiveOwnedServer $session}}
 }

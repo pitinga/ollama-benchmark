@@ -33,6 +33,12 @@ try {
     $plan=Get-AdaptivePrivateQualityPlan $root $node $queueId
     Assert-Equal $plan.Replay.Cache 'q4_0' 'winning cache replayed'
     Assert-Equal $plan.Replay.Probe.Context 16384 'exact context replay'
+    $admission=Write-AdaptivePrivateFunctionalAdmission $plan
+    Assert-Equal $admission.Status 'ADMISSION_PREPARED_NOT_EXECUTED' 'functional admission is not a score'
+    $admissionData=Read-AdaptiveStageJson (Join-Path $plan.Directory $admission.File)
+    Assert-Equal $admissionData.schema 2 'private functional schema'
+    Assert-Equal $admissionData.replay_sha256 $plan.ReplaySha256 'same replay identity'
+    Assert-Equal (Write-AdaptivePrivateFunctionalAdmission $plan).AdmissionSha256 $admission.AdmissionSha256 'immutable admission replay'
     Assert-Equal ($null -eq (Get-AdaptivePrivateHeuristicReceipt $plan)) $true 'no fabricated quality'
     $store=@{Directory=$plan.Directory;IdentityHash=$plan.Replay.Campaign}
     $null=[IO.Directory]::CreateDirectory((Join-Path $store.Directory 'probes'))

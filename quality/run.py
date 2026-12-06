@@ -23,6 +23,7 @@ import uuid
 
 from prepare import digest, write_json
 import adaptive_policy
+import private_replay
 import exercise
 import godot
 import gradle_fixtures
@@ -43,6 +44,7 @@ TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
 MAX_BODY = 4 * 1024 * 1024
 MAX_WORKER_OUTPUT = 64 * 1024
 BASE = "http://127.0.0.1:11434"
+_PRIVATE_BROKER = None
 RAM_RESERVE_GIB = 1.0
 RAM_EMERGENCY_GIB = 0.5
 # 768 MiB container limit plus a provisional 256 MiB host/engine allowance.
@@ -73,6 +75,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def api(path, body=None, timeout=30):
+    if _PRIVATE_BROKER is not None:
+        return _PRIVATE_BROKER.request(path, body, timeout)
     if path not in ("/api/version", "/api/tags", "/api/ps", "/api/show", "/api/generate"):
         raise ValueError("Unexpected Ollama endpoint")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -396,6 +400,8 @@ def adaptive_settings(args, model_digest):
         raise InfrastructureError("Adaptive admission exceeds metadata budget.")
     data = json.loads(raw.decode("utf-8-sig"))
     q = data["qualification"]
+    private = getattr(args, "private_broker", False)
+    replay = private_replay.validate_replay(data, args.model, model_digest) if private else None
     def normalize(value):
         if not isinstance(value, str):
             raise InfrastructureError("Missing model digest.")
@@ -403,7 +409,7 @@ def adaptive_settings(args, model_digest):
         if not re.fullmatch(r"[a-f0-9]{64}", value):
             raise InfrastructureError("Invalid model digest.")
         return value
-    if (data.get("schema") != 1 or data.get("protocol") != "3.8"
+    if (data.get("schema") != (2 if private else 1) or data.get("protocol") != "3.8"
             or not isinstance(data.get("ollama"), str) or not data["ollama"]
             or q.get("Name") != args.model or normalize(q.get("Digest")) != normalize(model_digest)
             or q.get("QualityEligible") is not True or q.get("QualityContext") != 16384
@@ -431,6 +437,14 @@ def adaptive_settings(args, model_digest):
                 or (ctx != 2048 and m.get("RetrievalPassed") is not True)
                 or len(m.get("Samples", [])) < 2):
             raise InfrastructureError("Unstable or incomplete adaptive measurement.")
+        if private:
+            evidence = m.get("EffectiveProfile", {})
+            if (evidence.get("Status") != "VERIFIED"
+                    or evidence.get("EffectiveKvCache") != replay["Cache"]
+                    or evidence.get("FlashAttention") is not True
+                    or ("UseMMap" in probe and (type(probe["UseMMap"]) is not bool
+                                                or evidence.get("MMapEnabled") is not probe["UseMMap"]))):
+                raise InfrastructureError("Private rung effective settings not verified.")
         for sample in m["Samples"]:
             rate = sample.get("Rate")
             if (sample.get("Status") != "OK" or sample.get("DoneReason") not in ("stop", "length")
@@ -445,16 +459,26 @@ def adaptive_settings(args, model_digest):
     if any(type(n) is not int for n in (gpu, threads, batch)) or gpu < -1 or threads < 0 or batch < 0:
         raise InfrastructureError("Invalid winning options.")
     # Fail closed for future knobs until exact replay is supported.
-    if set(winner) != {"Id", "Gpu", "Threads", "Context", "Batch", "Kind", "InputTarget",
-                       "OutputTarget", "Repeats", "Retrieval", "Thinking"}:
+    allowed = {"Id", "Gpu", "Threads", "Context", "Batch", "Kind", "InputTarget",
+               "OutputTarget", "Repeats", "Retrieval", "Thinking"}
+    if private and "UseMMap" in winner and type(winner["UseMMap"]) is bool:
+        allowed.add("UseMMap")
+    if set(winner) != allowed:
         raise InfrastructureError("Unsupported adaptive option profile.")
     options = {"temperature": 0, "seed": 42, "num_ctx": 16384, "num_gpu": gpu, "num_predict": 1024}
     if threads:
         options["num_thread"] = threads
     if batch:
         options["num_batch"] = batch
-    return options, {"protocol": "3.8", "admission_sha256": hashlib.sha256(raw).hexdigest(),
-                     "qualified_context": 16384, "ollama": data["ollama"]}
+    provenance = {"protocol": "3.8", "admission_sha256": hashlib.sha256(raw).hexdigest(),
+                  "qualified_context": 16384, "ollama": data["ollama"]}
+    if private:
+        if "UseMMap" in winner:
+            options["use_mmap"] = winner["UseMMap"]
+        provenance.update({"transport": "PRIVATE_PARENT_STDIO_V1", "replay_sha256": data["replay_sha256"],
+                           "performance_sha256": replay["PerformanceSha256"], "campaign": replay["Campaign"],
+                           "queue": replay["Queue"], "effective_kv_cache": replay["Cache"], "flash_attention": True})
+    return options, provenance
 
 
 def settings(args, model_digest):
@@ -497,6 +521,8 @@ def settings(args, model_digest):
 
 
 def guarded_generate_request(payload, timeout):
+    if _PRIVATE_BROKER is not None:
+        return _PRIVATE_BROKER.request("/api/generate", payload, timeout)
     # Separate trusted HTTP transport, not candidate execution. Killing the
     # client closes its connection. Server-side cancellation is not guaranteed;
     # a failed request stops the session and is never scored as a wrong answer.
@@ -698,6 +724,11 @@ def adaptive_batches(tasks, records, campaign, manifest, args, options, model_di
 
 
 def run(args):
+    private = getattr(args, "private_broker", False)
+    if private != (_PRIVATE_BROKER is not None):
+        raise InfrastructureError("Private transport must be exclusively parent-mediated.")
+    if private and (not args.adaptive_admission or args.campaign):
+        raise InfrastructureError("Private transport requires explicit adaptive admission.")
     bundle = load_bundle(args.tasks)
     adaptive = getattr(args, "adaptive_admission", None)
     if adaptive and (args.limit != 15 or args.suite):
@@ -712,13 +743,16 @@ def run(args):
         raise InfrastructureError("Incomplete 15-task adaptive cohort; prepare the trusted datasets.")
     lock = (args.campaign.resolve().parent if args.campaign else args.hardware_output.resolve()) / "benchmark.lock"
     with contextlib.ExitStack() as stack:
-        if adaptive:
+        if adaptive and not private:
             # Share the historical lock as well, so a V3.7 run cannot overlap.
             # The adaptive campaign must release its lock before this handoff.
             stack.enter_context(exclusive_lock(HERE.parent / "ollama-benchmark-overnight" / "benchmark.lock"))
             if lock != HERE.parent / "ollama-benchmark-adaptive" / "benchmark.lock":
                 raise InfrastructureError("Adaptive quality requires the canonical adaptive lock.")
-        stack.enter_context(exclusive_lock(lock))
+        # Private mode never reaches a network endpoint. The trusted parent
+        # must hold the global locks for the entire stdio session.
+        if not private:
+            stack.enter_context(exclusive_lock(lock))
         stack.enter_context(exclusive_lock(args.output / "quality.lock"))
         require_idle()
         require_memory()
@@ -753,7 +787,7 @@ def run(args):
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
         code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py", "godot.py", "godot_worker.py", "godot_upstream.json", "godot_mobile.json", "gradle_fixtures.py", "gradle_worker.py", "gradle_fixtures.json", "TestKitHarness.java", "swe.py", "swe_catalog.py", "swe_worker.py", "verify_swe.py")}
+                       for name in ("run.py", "private_replay.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py", "godot.py", "godot_worker.py", "godot_upstream.json", "godot_mobile.json", "gradle_fixtures.py", "gradle_worker.py", "gradle_fixtures.json", "TestKitHarness.java", "swe.py", "swe_catalog.py", "swe_worker.py", "verify_swe.py")}
         hardware = {}
         if args.campaign:
             hardware_file = args.campaign / "hardware.json"
@@ -842,12 +876,14 @@ def run(args):
 
 
 def main():
+    global _PRIVATE_BROKER
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, help="Exact installed model tag")
     p.add_argument("--tasks", type=Path, default=Path("quality-data/tasks.json"))
     p.add_argument("--suite", action="append", choices=ALL_SUITES)
     p.add_argument("--limit", type=int, help="Tasks per suite; adaptive 15, legacy 5; legacy 0 selects all")
     p.add_argument("--adaptive-admission", type=Path, help="Trusted local V3.8 qualification evidence")
+    p.add_argument("--private-broker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
     p.add_argument("--hardware-output", type=Path, default=Path("ollama-benchmark-overnight"))
     p.add_argument("--output", type=Path, default=Path("quality-results"))
@@ -877,11 +913,21 @@ def main():
             or not 1 <= args.generation_timeout <= 1800 or not 1 <= args.evaluation_timeout <= 600
             or not 0 < args.hours <= 12):
         p.error("Invalid limits or repeated suite.")
+    original_stdout = sys.stdout
+    if args.private_broker:
+        if not args.adaptive_admission:
+            p.error("Private broker requires adaptive admission.")
+        _PRIVATE_BROKER = private_replay.Broker(sys.stdin.buffer, original_stdout.buffer)
+        # Protocol frames alone use stdout. Human-readable output goes to stderr.
+        sys.stdout = sys.stderr
     try:
         return run(args)
-    except (InfrastructureError, ValueError, OSError, KeyError) as exc:
+    except (InfrastructureError, private_replay.BrokerError, ValueError, OSError, KeyError) as exc:
         print("Stopped safely; completed checkpoints are preserved:", exc, file=sys.stderr)
         return 1
+    finally:
+        sys.stdout = original_stdout
+        _PRIVATE_BROKER = None
 
 
 if __name__ == "__main__":
