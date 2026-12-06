@@ -7,7 +7,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
-        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0)
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview)
     $privatePilotSession=$null
     Assert-AdaptiveNoOutstandingOwnership $root
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}
@@ -15,6 +15,9 @@ function Invoke-AdaptivePrivatePilotLocked {
     $prepared=Invoke-AdaptivePrivateStorePromotion $root $digest $ProtectedModelsDirectory $deadline $offline
     if ($prepared.Status -ceq 'DISK_ADMISSION_DEFERRED') {return @{Status=$prepared.Status;ManifestDigest=$digest}}
     if ($prepared.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED') {throw "STORE: $($prepared.Status)"}
+    if ($AutomaticReview -and $AutomaticReview.Method -ceq 'BOUNDED_AUTO_REVIEW_V1'){
+        Assert-AdaptiveAutomaticReviewStore $root $digest $AutomaticReview $deadline
+    }
     try {
         $privatePilotSession=Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port
         $privatePilotRequest={

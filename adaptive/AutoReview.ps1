@@ -140,3 +140,40 @@ function New-AdaptiveAutomaticReviews {
     [ordered]@{Schema=1;CatalogSha256=$CatalogSha256;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=$reviews.ToArray()
         Outcomes=$rows.ToArray();ManifestAttempts=$attempts;PrefixBytesCharged=$charged}
 }
+
+
+function Assert-AdaptiveAutomaticReviewBlob {
+    param($Review,[string]$ManifestDigest,[string]$BlobPath,[long]$DescriptorBytes,[datetime]$Deadline,[scriptblock]$Guard)
+    if ($Review.Method -cne 'BOUNDED_AUTO_REVIEW_V1'){return}
+    $g=$Review.Geometry
+    if ($Review.ManifestDigest -cne $ManifestDigest -or $Review.ModelBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        $g.PrefixSha256 -cnotmatch '^[a-f0-9]{64}$' -or $g.PrefixBytes -ne [math]::Min(32MB,$DescriptorBytes) -or
+        $g.PrefixBytes -lt 24 -or $g.MetadataBytes -lt 24 -or $g.MetadataBytes -gt $g.PrefixBytes -or
+        $g.ContextBufferBytes -ne $Review.ContextBufferBytes){throw 'REVIEW: invalid automatic prefix evidence.'}
+    $path=Assert-AdaptiveStagePath $BlobPath
+    $stream=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    $hash=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try{
+        if($stream.Length -ne $DescriptorBytes){throw 'REVIEW: installed blob size mismatch.'}
+        $remaining=[long]$g.PrefixBytes;$buffer=[byte[]]::new(65536)
+        while($remaining -gt 0){
+            if($Deadline -le [datetime]::UtcNow){throw 'REVIEW: prefix verification deadline.'}
+            if($Guard){& $Guard}
+            $n=$stream.Read($buffer,0,[int][math]::Min($buffer.Length,$remaining))
+            if(!$n){throw 'REVIEW: truncated installed prefix.'}
+            $hash.AppendData($buffer,0,$n);$remaining-=$n
+        }
+        if([Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant() -cne $g.PrefixSha256){throw 'REVIEW: remote prefix differs from fully verified blob.'}
+    }finally{$hash.Dispose();$stream.Dispose()}
+}
+function Assert-AdaptiveAutomaticReviewStore {
+    param([string]$Root,[string]$Digest,$Review,[datetime]$Deadline)
+    if ($Review.Method -cne 'BOUNDED_AUTO_REVIEW_V1'){return}
+    $source=Assert-AdaptiveStagePath (Join-Path $Root "download-staging/$Digest")
+    $manifest=Get-AdaptiveStageOwnership $source $Digest
+    $model=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
+    if ($model.Count -ne 1 -or $model[0].Digest -cne $Review.ModelBlobDigest){throw 'REVIEW: automatic review layer differs from pinned manifest.'}
+    $layout=Get-AdaptivePrivateStoreLayout $Root $Digest
+    $guard={if([long](Get-AdaptivePhysicalFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'REVIEW: RAM reserve.'}}
+    Assert-AdaptiveAutomaticReviewBlob $Review $Digest (Join-Path $layout.Blobs "sha256-$($model[0].Digest)") $model[0].Bytes $Deadline $guard
+}

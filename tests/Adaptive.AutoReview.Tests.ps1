@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Hardware','Checkpoint','Transport','RemoteCatalog','AutoReview')){. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Hardware','Checkpoint','Transport','RemoteCatalog','Download','AutoReview')){. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $license=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../adaptive/licenses/Apache-2.0.txt'))
@@ -39,6 +39,15 @@ $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMi
 Assert-Equal $review.Reviews.Count 1 'auto review produced'
 Assert-Equal $review.Reviews[0].GeometryVerified $true 'bounded geometry accepted'
 Assert-Equal $review.Reviews[0].ModelBlobDigest ('b'*64) 'pinned layer'
+$root=Join-Path ([IO.Path]::GetTempPath()) ('auto-review-prefix-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($root)
+    $blob=Join-Path $root 'fixture.gguf';[IO.File]::WriteAllBytes($blob,$prefix)
+    Assert-AdaptiveAutomaticReviewBlob $review.Reviews[0] $manifest.Digest $blob $prefix.Length ([datetime]::UtcNow.AddMinutes(5)) {}
+    $altered=[byte[]]$prefix.Clone();$altered[0]=0
+    [IO.File]::WriteAllBytes($blob,$altered)
+    Assert-Throws {Assert-AdaptiveAutomaticReviewBlob $review.Reviews[0] $manifest.Digest $blob $prefix.Length ([datetime]::UtcNow.AddMinutes(5)) {}} 'different full-blob prefix refused before launch'
+}finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -MaximumPrefixBytes 1 -ManifestFetcher {param($f,$t,$until)$manifest} -PrefixFetcher {throw 'unexpected range'} -FreeBytes {8GB}
 Assert-Equal $review.Reviews.Count 0 'metadata budget respected'
 Assert-Equal $review.Outcomes[0].Status 'REVIEW_BUDGET_DEFERRED' 'bounded deferral'

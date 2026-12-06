@@ -53,6 +53,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
     })
     $sources+=@([ordered]@{Name='queue-entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
+    $sources+=@([ordered]@{Name='license-reference-apache-2.0';Hash=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'adaptive/licenses/Apache-2.0.txt') -Algorithm SHA256).Hash})
     $identity=[ordered]@{Schema=1;Protocol='3.8';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
         ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');Port=$Port
@@ -167,7 +168,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     }
     $run={
         param($queueNode,$cache,$until)
-        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
         $path=Join-Path $out.Store.Directory 'performance-summary.json'
         $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
@@ -187,6 +188,9 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
                 if ($ready.Status -cne 'READY'){return @{Status=$ready.Status;FunctionalComplete=$false}}
                 $promoted=Invoke-AdaptivePrivateStorePromotion $root $queueNode.Digest $ProtectedModelsDirectory $until $offline
                 if ($promoted.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){return @{Status=$promoted.Status;FunctionalComplete=$false}}
+                if ($queueNode.Review.Method -ceq 'BOUNDED_AUTO_REVIEW_V1'){
+                    Assert-AdaptiveAutomaticReviewStore $root $queueNode.Digest $queueNode.Review $until
+                }
                 $queueNode.StorageStatus='PRIVATE_STORE_PRESENT'
             }
         }
