@@ -33,6 +33,97 @@ function Get-AdaptiveHardwareAdmission {
     return $result
 }
 
+
+# GGUF metadata may represent layer-wise dimensions as arrays. Use the
+# maximum dimension, never an average or an arbitrary first element.
+function Get-AdaptiveGeometryInteger {
+    param($Value,[int]$Minimum=1,[int]$Maximum=65536)
+    if ($null -eq $Value -or $Value -is [string] -or $Value -is [bool] -or
+        $Value -is [System.Collections.IEnumerable]) {return}
+    try {$n=[double]$Value}catch{return}
+    if (![double]::IsFinite($n) -or $n -lt $Minimum -or $n -gt $Maximum -or [math]::Floor($n) -ne $n) {return}
+    [int]$n
+}
+function Get-AdaptiveLayerDimension {
+    param($Value,[int]$Blocks)
+    if ($Value -is [array] -or $Value -is [System.Collections.IList]) {
+        if ($Value.Count -ne $Blocks) {return}
+        $maximum=0
+        foreach ($v in $Value) {
+            $n=Get-AdaptiveGeometryInteger $v 0
+            if ($null -eq $n) {return}
+            $maximum=[math]::Max($maximum,$n)
+        }
+        if ($maximum -gt 0) {return [int]$maximum}
+        return
+    }
+    Get-AdaptiveGeometryInteger $Value
+}
+function Get-AdaptiveQwenHybridGeometry {
+    param([Parameter(Mandatory)]$Info,[Parameter(Mandatory)][string]$Architecture)
+    if ($Architecture -cnotin @('qwen35','qwen35moe')) {return}
+    $blocks=Get-AdaptiveGeometryInteger $Info."$Architecture.block_count" 1 1024
+    $inner=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.inner_size"
+    $state=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.state_size"
+    $conv=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.conv_kernel" 1 128
+    $groups=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.group_count"
+    $rank=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.time_step_rank"
+    if (!$blocks -or !$inner -or !$state -or !$conv -or !$groups -or !$rank -or
+        [long]$rank*$state -ne $inner -or $groups -gt $rank) {return}
+    $nextn=0
+    if ($null -ne $Info."$Architecture.nextn_predict_layers") {
+        $nextn=Get-AdaptiveGeometryInteger $Info."$Architecture.nextn_predict_layers" 0 ($blocks-1)
+        if ($null -eq $nextn) {return}
+    }
+    $mask=$Info."$Architecture.attention.recurrent_layers"
+    if ($null -ne $mask) {
+        if (($mask -isnot [array] -and $mask -isnot [System.Collections.IList]) -or $mask.Count -ne $blocks) {return}
+        $recurrent=0
+        for($i=0;$i -lt $blocks;$i++){
+            if ($mask[$i] -isnot [bool]) {return}
+            if ($mask[$i]) {
+                if ($i -ge $blocks-$nextn) {return}
+                $recurrent++
+            }
+        }
+        $attention=$blocks-$recurrent
+        $source='explicit-recurrent-mask'
+    } else {
+        # No inferred interval from name or architecture default. With an
+        # explicit interval, count full-attention trunk layers plus all MTP
+        # layers; round trunk count upward to avoid understating KV memory.
+        $interval=Get-AdaptiveGeometryInteger $Info."$Architecture.full_attention_interval" 2 $blocks
+        if (!$interval) {return}
+        $trunk=$blocks-$nextn
+        $attention=[int][math]::Ceiling($trunk/[double]$interval)+$nextn
+        # Also round recurrent count upwards independently, so an incomplete
+        # interval cannot understate either memory class.
+        $recurrent=$trunk-[int][math]::Floor($trunk/[double]$interval)
+        $source='explicit-full-attention-interval-upper-estimate'
+    }
+    if ($attention -le 0 -or $recurrent -le 0) {return}
+    # llama.cpp n_embd_r and n_embd_s for the Gated DeltaNet layout:
+    # convolution history and full recurrent state, both costed at 4 bytes.
+    # Reserve four rows for single-sequence working/checkpoint state. This is
+    # deliberately provisional, not proof of actual backend allocation.
+    $convElements=[double]($conv-1)*($inner+2.0*$groups*$state)
+    $stateElements=[double]$state*$inner
+    $bytes=($convElements+$stateElements)*4.0*4.0*$recurrent
+    if (![double]::IsFinite($bytes) -or $bytes -le 0 -or $bytes -gt 10TB) {return}
+    [ordered]@{Kind='QWEN_GATED_DELTANET';Source=$source;AttentionBlocks=$attention;RecurrentBlocks=$recurrent
+        RecurrentStateBytes=[long][math]::Ceiling($bytes);NextNPredictLayers=$nextn;StateRows=4}
+}
+function Get-AdaptiveExpertGeometry {
+    param($Info,[string]$Architecture)
+    if ($Architecture -cnotin @('qwen3moe','qwen35moe')) {return}
+    $count=Get-AdaptiveGeometryInteger $Info."$Architecture.expert_count" 2 65536
+    $used=Get-AdaptiveGeometryInteger $Info."$Architecture.expert_used_count" 1 65536
+    if (!$count -or !$used -or $used -gt $count) {return}
+    # Active parameter count is deliberately not derived from expert ratio.
+    # All weights remain in the admission calculation.
+    [ordered]@{ExpertCount=$count;ExpertsUsed=$used}
+}
+
 function Get-AdaptiveContextBufferEstimate {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][int]$Context,
         [ValidateSet('UNVERIFIED','q8_0','q4_0')][string]$EffectiveKvCache='UNVERIFIED',
@@ -41,14 +132,32 @@ function Get-AdaptiveContextBufferEstimate {
     # selected f16 test profile. Quantization credit requires verified FA.
     # Runtime buffers are a provisional estimate, not a measured hard limit.
     if ($Context -lt 2048 -or $Context -gt 65536 -or $Candidate.SizeBytes -le 0) {return}
-    $blocks=$Candidate.Blocks;$heads=$Candidate.KvHeads
-    $key=$Candidate.KeyLength;$value=$Candidate.ValueLength
+    $blocks=Get-AdaptiveGeometryInteger $Candidate.Blocks 1 1024
+    if (!$blocks) {return}
+    $heads=Get-AdaptiveLayerDimension $Candidate.KvHeads $blocks
+    $key=Get-AdaptiveLayerDimension $Candidate.KeyLength $blocks
+    $value=Get-AdaptiveLayerDimension $Candidate.ValueLength $blocks
     foreach ($n in @($blocks,$heads,$key,$value)) {
         if ($null -eq $n -or $n -is [string] -or ![double]::IsFinite([double]$n) -or $n -lt 1 -or $n -gt 65536 -or [math]::Floor([double]$n) -ne $n) {return}
     }
     # Some hybrid/recurrent architectures require additional state. Admit
     # only explicitly supported conventional transformer architectures here.
-    if ($Candidate.Architecture -notin @('llama','qwen2','qwen3','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
+    $arch=$Candidate.Architecture
+    $attentionBlocks=$blocks;$recurrentBytes=0L
+    $hybrid=$arch -cin @('qwen35','qwen35moe')
+    if ($hybrid) {
+        $g=$Candidate.HybridGeometry
+        if ($g.Kind -cne 'QWEN_GATED_DELTANET' -or $g.Source -cnotin @('explicit-recurrent-mask','explicit-full-attention-interval-upper-estimate') -or
+            $g.StateRows -ne 4 -or $g.AttentionBlocks -lt 1 -or $g.AttentionBlocks -gt $blocks -or
+            $g.RecurrentBlocks -lt 1 -or $g.RecurrentBlocks -gt $blocks -or
+            $g.AttentionBlocks+$g.RecurrentBlocks -lt $blocks -or $g.AttentionBlocks+$g.RecurrentBlocks -gt $blocks+1 -or
+            $g.RecurrentStateBytes -le 0 -or $g.RecurrentStateBytes -gt 10TB) {return}
+        $attentionBlocks=$g.AttentionBlocks;$recurrentBytes=[long]$g.RecurrentStateBytes
+    } elseif ($arch -cnotin @('llama','qwen2','qwen3','qwen3moe','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
+    if ($arch -cin @('qwen3moe','qwen35moe')) {
+        $e=$Candidate.ExpertGeometry
+        if ($e.ExpertCount -lt 2 -or $e.ExpertsUsed -lt 1 -or $e.ExpertsUsed -gt $e.ExpertCount) {return}
+    }
     if ($EffectiveKvCache -ne 'UNVERIFIED' -and !$VerifiedFlashAttention) {return}
     # GGML block storage includes scale overhead; round each head dimension
     # up separately, avoiding optimistic fractional block estimates.
@@ -57,8 +166,10 @@ function Get-AdaptiveContextBufferEstimate {
         'q4_0' {([math]::Ceiling($key/32.0)+[math]::Ceiling($value/32.0))*18}
         default {($key+$value)*2}
     }
-    $kv=[double]$Context*$blocks*$heads*$headBytes
-    $buffer=[math]::Ceiling($kv*1.25+1GB+0.10*$Candidate.SizeBytes)
+    $kv=[double]$Context*$attentionBlocks*$heads*$headBytes
+    $buffer=[math]::Ceiling(($kv+$recurrentBytes)*1.25+1GB+0.10*$Candidate.SizeBytes)
     if ($buffer -gt 10TB -or $buffer -le 0) {return}
-    [pscustomobject]@{Bytes=[long]$buffer;KvBytes=[long]$kv;Method='full-kv-plus-25pct-and-1gib-plus-10pct-weights-v2';EffectiveKvCache=$EffectiveKvCache;ConservativeUnverifiedBound=($EffectiveKvCache -eq 'UNVERIFIED');EstimatedOnly=$true}
+    [pscustomobject]@{Bytes=[long]$buffer;KvBytes=[long]$kv;RecurrentStateBytes=$recurrentBytes;AttentionBlocks=$attentionBlocks
+        Method=if($hybrid){'qwen-hybrid-kv-plus-recurrent-working-state-v1'}else{'full-kv-plus-25pct-and-1gib-plus-10pct-weights-v2'}
+        EffectiveKvCache=$EffectiveKvCache;ConservativeUnverifiedBound=($EffectiveKvCache -eq 'UNVERIFIED');EstimatedOnly=$true}
 }

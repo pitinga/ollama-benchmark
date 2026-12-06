@@ -16,7 +16,7 @@ function Get-AdaptiveInstalledPilotCatalog {
         $candidate=[ordered]@{Name=$name;Family=$family;Tag=$tag;Digest=(ConvertTo-AdaptiveDigest $m.digest)
             SizeBytes=$m.size;Installed=$true;Status='METADATA_REQUIRED';Locality='UNVERIFIED';TextGeneration=$null
             ParametersB=$null;Architecture=$null;Quantization=$null;Release=$null;ModelKind=$null;Tuning=$null;BackendProfile=$null
-            MaxContext=$null;Blocks=$null;KvHeads=$null;KeyLength=$null;ValueLength=$null}
+            MaxContext=$null;Blocks=$null;KvHeads=$null;KeyLength=$null;ValueLength=$null;HybridGeometry=$null;ExpertGeometry=$null;ActiveParametersB=$null}
         if ($name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)' -or $m.remote_model -or $m.remote_host) {
             $candidate.Status='EXCLUDED_REMOTE';$rows.Add($candidate);continue
         }
@@ -33,14 +33,25 @@ function Get-AdaptiveInstalledPilotCatalog {
         elseif ($candidate.TextGeneration -ne $true) {$candidate.Status='UNSUPPORTED_PROFILE'}
         elseif ($arch -and $info."$arch.context_length" -ge 2048) {
             $candidate.MaxContext=[int][math]::Min(65536,[double]$info."$arch.context_length")
-            $candidate.Blocks=$info."$arch.block_count"
-            $candidate.KvHeads=$info."$arch.attention.head_count_kv"
-            $candidate.KeyLength=$info."$arch.attention.key_length"
-            $candidate.ValueLength=$info."$arch.attention.value_length"
-            $heads=$info."$arch.attention.head_count";$embedding=$info."$arch.embedding_length"
-            if ($heads -gt 0 -and $embedding -gt 0 -and $embedding % $heads -eq 0) {
-                if (!$candidate.KeyLength) {$candidate.KeyLength=[int]($embedding/$heads)}
-                if (!$candidate.ValueLength) {$candidate.ValueLength=[int]($embedding/$heads)}
+            $candidate.Blocks=Get-AdaptiveGeometryInteger $info."$arch.block_count" 1 1024
+            if ($candidate.Blocks) {
+                $candidate.KvHeads=Get-AdaptiveLayerDimension $info."$arch.attention.head_count_kv" $candidate.Blocks
+                $candidate.KeyLength=Get-AdaptiveLayerDimension $info."$arch.attention.key_length" $candidate.Blocks
+                $candidate.ValueLength=Get-AdaptiveLayerDimension $info."$arch.attention.value_length" $candidate.Blocks
+                # Only use the conventional scalar fallback if the field is
+                # absent; invalid explicit geometry must not be replaced.
+                $heads=Get-AdaptiveGeometryInteger $info."$arch.attention.head_count"
+                $embedding=Get-AdaptiveGeometryInteger $info."$arch.embedding_length"
+                if ($heads -gt 0 -and $embedding -gt 0 -and $embedding % $heads -eq 0) {
+                    if ($null -eq $info."$arch.attention.key_length") {$candidate.KeyLength=[int]($embedding/$heads)}
+                    if ($null -eq $info."$arch.attention.value_length") {$candidate.ValueLength=[int]($embedding/$heads)}
+                }
+                $candidate.HybridGeometry=Get-AdaptiveQwenHybridGeometry $info $arch
+                $candidate.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
+                if ($candidate.ExpertGeometry) {$candidate.ModelKind='moe'}
+                elseif ($arch -ceq 'qwen35' -and $candidate.HybridGeometry -and !$info."$arch.expert_count") {$candidate.ModelKind='dense'}
+                # Release, tuning, backend and active parameters remain
+                # unknown unless independently verified. No branch pruning.
             }
             if ($candidate.Quantization -and (Get-AdaptiveContextBufferEstimate $candidate 2048)) {
                 $candidate.Status=if($candidate.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}

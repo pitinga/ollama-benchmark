@@ -24,6 +24,43 @@ Assert-Equal $q8.KvBytes (2048L*24*4*8*34) 'q8 block storage'
 Assert-Equal $q4.KvBytes (2048L*24*4*8*18) 'q4 block storage'
 Assert-Equal ($null -eq (Get-AdaptiveContextBufferEstimate $c 2048 -EffectiveKvCache q8_0)) $true 'no unverified cache credit'
 Assert-Equal ((Get-AdaptiveContextBufferEstimate $c 8192).Bytes -gt $estimate.Bytes) $true 'context buffer increases'
+$hybridInfo=@{'general.architecture'='qwen35';'qwen35.context_length'=65536;'qwen35.block_count'=24
+    'qwen35.attention.head_count_kv'=2;'qwen35.attention.head_count'=8;'qwen35.embedding_length'=2048
+    'qwen35.attention.key_length'=256;'qwen35.attention.value_length'=256;'qwen35.ssm.inner_size'=2048
+    'qwen35.ssm.state_size'=128;'qwen35.ssm.conv_kernel'=4;'qwen35.ssm.group_count'=16
+    'qwen35.ssm.time_step_rank'=16;'qwen35.full_attention_interval'=4}
+$g=Get-AdaptiveQwenHybridGeometry $hybridInfo 'qwen35'
+Assert-Equal $g.AttentionBlocks 6 'hybrid attention layers'
+Assert-Equal $g.RecurrentBlocks 18 'hybrid recurrent layers'
+Assert-Equal $g.RecurrentStateBytes (18L*4*4*(3*(2048+2*16*128)+128*2048)) 'full recurrent and convolution state with working rows'
+$hybridTag=@{name='qwen3.5:2b';digest=('d'*64);size=2GB;details=@{quantization_level='Q4_K_M';parameter_size='2B'}}
+$hc=(Get-AdaptiveInstalledPilotCatalog ([datetime]::UtcNow.AddMinutes(5)) -Request {
+    param($path,$body,$timeout,$deadline)
+    if($path -eq '/api/tags'){@{Data=@{models=@($hybridTag)}}}
+    else{@{Data=@{capabilities=@('completion');model_info=$hybridInfo}}}
+}).Candidates[0]
+Assert-Equal $hc.Status 'PENDING' 'hybrid catalog admission estimate'
+$hy=Get-AdaptiveContextBufferEstimate $hc 16384 -EffectiveKvCache q4_0 -VerifiedFlashAttention
+Assert-Equal $hy.KvBytes (16384L*6*2*16*18) 'hybrid quantized attention only'
+Assert-Equal $hy.RecurrentStateBytes $g.RecurrentStateBytes 'recurrent state not quantized'
+Assert-Equal ($hy.Bytes -gt $hy.KvBytes+$g.RecurrentStateBytes) $true 'compute buffer retained'
+$hybridInfo['qwen35.attention.recurrent_layers']=@(for($i=0;$i -lt 24;$i++){($i+1)%4 -ne 0})
+Assert-Equal (Get-AdaptiveQwenHybridGeometry $hybridInfo 'qwen35').Source 'explicit-recurrent-mask' 'mask preferred'
+$hybridInfo['qwen35.attention.recurrent_layers']=@($true,$false)
+Assert-Equal ($null -eq (Get-AdaptiveQwenHybridGeometry $hybridInfo 'qwen35')) $true 'malformed mask rejected'
+$hybridInfo.Remove('qwen35.attention.recurrent_layers')
+$hybridInfo.Remove('qwen35.full_attention_interval')
+Assert-Equal ($null -eq (Get-AdaptiveQwenHybridGeometry $hybridInfo 'qwen35')) $true 'unknown layer geometry deferred'
+Assert-Equal (Get-AdaptiveLayerDimension @(0,4,0,8) 4) 8 'layer dimensions maximum'
+Assert-Equal ($null -eq (Get-AdaptiveLayerDimension @(1,2) 4)) $true 'invalid array length'
+$moe=@{Architecture='qwen3moe';Blocks=24;KvHeads=4;KeyLength=128;ValueLength=128;SizeBytes=12GB
+    ExpertGeometry=(Get-AdaptiveExpertGeometry @{'qwen3moe.expert_count'=64;'qwen3moe.expert_used_count'=8} 'qwen3moe')}
+Assert-Equal ($null -ne (Get-AdaptiveContextBufferEstimate $moe 2048)) $true 'MoE geometry supported'
+$moe.Locality='LOCAL_VERIFIED';$moe.TextGeneration=$true;$moe.Installed=$true;$moe.Digest='e'*64
+$memory=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=10GB;DownloadRemainingBytes=0}
+Assert-Equal (Get-AdaptiveHardwareAdmission $moe $memory (Get-AdaptiveContextBufferEstimate $moe 2048).Bytes).Status 'RAM_ADMISSION_DEFERRED' 'all MoE weights charged'
+$moe.ExpertGeometry.ExpertsUsed=65
+Assert-Equal ($null -eq (Get-AdaptiveContextBufferEstimate $moe 2048)) $true 'invalid expert routing rejected'
 $root=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {
     $identity=[ordered]@{Protocol='3.8';Hardware=@{CPU='mock'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};RuntimeProfile=@{Mode='mock'}}
