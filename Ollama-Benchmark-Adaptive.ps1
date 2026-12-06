@@ -1,6 +1,6 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([switch]$PilotInstalledOnly,[switch]$ExclusiveOllama,[switch]$EnableFunctionalPilot,[switch]$EnableHeuristicPilot,
+param([switch]$PilotInstalledOnly,[switch]$ExclusiveOllama,[switch]$EnableFunctionalPilot,[switch]$EnableHeuristicPilot,[switch]$ExportSanitized,
     [ValidateRange(0.1,12)][double]$Hours=12,[string]$ModelsDirectory,[string]$Python='python',[string]$ControlledServerManifest)
 $ErrorActionPreference='Stop'
 if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
@@ -8,10 +8,11 @@ if (!$PilotInstalledOnly -or !$ExclusiveOllama) {
 }
 if (!$IsWindows) {throw 'Development pilot requires Windows.'}
 if ($ControlledServerManifest -and $EnableFunctionalPilot) {throw 'PROFILE: functional replay of controlled profiles is not yet validated.'}
-foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic')) {
+foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
-$deadline=[datetime]::UtcNow.AddHours($Hours)
+$sessionStartUtc=[datetime]::UtcNow
+$deadline=$sessionStartUtc.AddHours($Hours)
 $root=Join-Path $PSScriptRoot 'ollama-benchmark-adaptive'
 if (!$ModelsDirectory) {
     $ModelsDirectory=$env:OLLAMA_MODELS
@@ -80,7 +81,7 @@ try {
             $measurement
         } else {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal}
     }
-    $performance=Invoke-AdaptivePerformanceCampaign $catalog $store $hardware $deadline $measure
+    $performance=Invoke-AdaptivePerformanceCampaign $catalog $store $hardware $deadline $measure -SessionStartUtc $sessionStartUtc -ExportSanitized:$ExportSanitized
     if (($EnableHeuristicPilot -or $EnableFunctionalPilot) -and $performance.TraversalFinished) {
         $reviewMeasure={
             param($candidate,$probe,$case)
@@ -89,6 +90,7 @@ try {
             else {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal -ReviewCase $case}
         }
         Invoke-AdaptiveHeuristicReviews $performance.Qualifications $catalog $store $version $deadline $reviewMeasure
+        Write-AdaptiveCampaignReport $store $performance $deadline $sessionStartUtc -ExportSanitized:$ExportSanitized
     }
 } finally {
     foreach ($lock in $locks) {$lock.Dispose()}
@@ -105,6 +107,11 @@ if ($EnableFunctionalPilot -and $performance.TraversalFinished) {
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptivePilotServerIdentity))) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $server))) {throw 'PROFILE: server changed before functional handoff.'}
         $result=Invoke-AdaptiveFunctionalBenchmarks $q $version $store.Directory $Python $bundle ([math]::Min(12,$remaining))
         Write-Host "$($q.Name) | functional $($result.Status)"
+        # The Python companion has released its locks. Reacquire both before
+        # reading or updating the shared campaign report.
+        $reportLocks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+        try {Write-AdaptiveCampaignReport $store $performance $deadline $sessionStartUtc -ExportSanitized:$ExportSanitized}
+        finally {foreach($lock in $reportLocks){$lock.Dispose()}}
         if ($result.ExitCode -ne 0) {break}
     }
 }

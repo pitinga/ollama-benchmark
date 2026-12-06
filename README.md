@@ -78,3 +78,5 @@ See [HANDOFF.md](HANDOFF.md) for the agreed roadmap (functional code tests, hard
 ### V3.8 development branch
 
 An installed-only adaptive pilot entry is under development in Ollama-Benchmark-Adaptive.ps1. It is not the released benchmark and must not be used before CI and safety review. It requires explicit pilot/exclusive server-use acknowledgement; no downloads, no model deletion, no persistent Ollama setting changes. Remote catalog, advanced profiles, full quality coverage and live validation remain pending. The V3.7 instructions above remain historical.
+
+The adaptive installed-only pilot now writes `campaign-report.json` and `campaign-report.md`, including all known models and missing evidence, per-context throughput/TTFT/RAM, actual recorded probe time and separate quality results. `-ExportSanitized` additionally writes local `public-summary.json` and `public-summary.md` with model/family pseudonyms and allowlisted metrics only; it does not publish anything. Estimated remaining work covers only the known pending performance queue, not undiscovered models or quality. See the V3.8 review checklist for outstanding validation.

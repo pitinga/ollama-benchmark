@@ -93,8 +93,15 @@ function Invoke-AdaptiveCheckpointedProbe {
         }
         return $record.Measurement
     }
+    $timer=[Diagnostics.Stopwatch]::StartNew()
     $measurement=& $Measure $Candidate $Probe
+    $timer.Stop()
     if ($null -eq $measurement -or $measurement.Id -cne $Probe.Id -or $measurement.Context -ne $Probe.Context) {throw 'CHECKPOINT: measurement identity mismatch.'}
+    $timed=[ordered]@{}
+    if ($measurement -is [System.Collections.IDictionary]) {foreach ($field in $measurement.Keys) {$timed[$field]=$measurement[$field]}}
+    else {foreach ($property in $measurement.PSObject.Properties) {$timed[$property.Name]=$property.Value}}
+    $timed.ElapsedSec=[math]::Round($timer.Elapsed.TotalSeconds,6)
+    $measurement=$timed
     # Resource/admission failure is not a reusable terminal performance
     # result. Record only valid successful samples or completed invalid
     # workloads; transient deferrals are re-evaluated next session.

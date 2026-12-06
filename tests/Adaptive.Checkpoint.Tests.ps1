@@ -17,6 +17,8 @@ try {
     $two=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
     Assert-Equal $script:calls 1 'checkpoint reused'
     Assert-Equal $two.Samples[0].Rate 10 'checkpoint evidence'
+    Assert-Equal ($null -ne $two.ElapsedSec) $true 'elapsed time preserved'
+    Assert-Equal $two.ElapsedSec $one.ElapsedSec 'replay does not replace elapsed time'
     $p.Threads=4
     $null=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
     Assert-Equal $script:calls 2 'different settings independent'

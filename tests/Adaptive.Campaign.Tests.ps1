@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Checkpoint','Campaign')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','Qualification','Checkpoint','Campaign','Functional','Reports')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 $script:checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"};$script:checks++}
 $tag=@{name='example:2b';digest=('a'*64);size=2GB;details=@{quantization_level='Q4_K_M';parameter_size='2B'}}
@@ -34,6 +34,8 @@ try {
     $out=Invoke-AdaptivePerformanceCampaign $catalog $store $hw ([datetime]::UtcNow.AddMinutes(10)) $measure
     Assert-Equal $out.Completed $true 'campaign finished'
     Assert-Equal $out.TraversalFinished $true 'queue traversal finished'
+    Assert-Equal ([IO.File]::Exists((Join-Path $store.Directory 'campaign-report.md'))) $true 'local report written'
+    Assert-Equal ([IO.File]::Exists((Join-Path $store.Directory 'public-summary.json'))) $false 'no default public export'
     Assert-Equal $out.Qualifications[0].MaximumQualifiedContext 8192 'context limit respected'
     Assert-Equal $out.Qualifications[0].QualityEligible $false 'no quality before 16K'
     $n=$script:calls
