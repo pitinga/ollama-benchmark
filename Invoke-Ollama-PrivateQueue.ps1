@@ -1,13 +1,13 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$CatalogPath,[Parameter(Mandatory)][string]$CatalogSha256,
+param([string]$CatalogPath,[string]$CatalogSha256,[switch]$Discover,[switch]$RefreshInputs,
     [string]$ReviewPath,[string]$ReviewSha256,[switch]$AutoReview,
     [Parameter(Mandatory)][string]$OllamaExecutable,[string]$ProtectedModelsDirectory,
     [string]$Python="python",[string]$TaskBundle=(Join-Path $PSScriptRoot "quality-data/tasks.json"),
     [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
-foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview')) {
+foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 if (!$ProtectedModelsDirectory) {
@@ -19,7 +19,10 @@ if (!$ProtectedModelsDirectory) {
 $ProtectedModelsDirectory=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($ProtectedModelsDirectory))
 $root=Assert-AdaptiveSeparateStorePath (Join-Path $PSScriptRoot 'ollama-benchmark-adaptive') $ProtectedModelsDirectory
 $started=[datetime]::UtcNow;$deadline=$started.AddHours($Hours)
-$catalog=Read-AdaptiveRemoteCatalog $CatalogPath $CatalogSha256 '0.40.21'
+if ($Discover -and ($CatalogPath -or $CatalogSha256)){throw 'QUEUE: choose discovery or pinned catalog.'}
+if (!$Discover -and (!$CatalogPath -or !$CatalogSha256)){throw 'QUEUE: -Discover or pinned catalog required.'}
+if ($Discover){$AutoReview=$true}
+if ($RefreshInputs -and !$AutoReview){throw 'QUEUE: refresh requires automatic inputs.'}
 if ($AutoReview -and ($ReviewPath -or $ReviewSha256)){throw 'QUEUE: choose automatic or explicit review.'}
 if (!$AutoReview -and (!$ReviewPath -or !$ReviewSha256)){throw 'QUEUE: explicit review or -AutoReview required.'}
 $locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
@@ -31,16 +34,19 @@ try {
     if ([IO.Path]::GetFileName($exe) -ine 'ollama.exe') {throw 'QUEUE: exact Ollama executable required.'}
     $hardware=Get-AdaptivePilotHardware
     if ($AutoReview) {
-        $reviewDeadline=[datetime]::UtcNow.AddMinutes(20)
-        if ($reviewDeadline -gt $deadline.AddSeconds(-90)){$reviewDeadline=$deadline.AddSeconds(-90)}
-        $reviews=New-AdaptiveAutomaticReviews $catalog $CatalogSha256 $reviewDeadline $hardware.RamBytes
-        $reviewBytes=Get-AdaptiveJsonBytes $reviews
-        $ReviewSha256=Get-AdaptiveSha256 $reviewBytes
-        $reviewDir=Assert-AdaptiveStagePath (Join-Path $root 'automatic-reviews') -MayNotExist
-        $null=[IO.Directory]::CreateDirectory($reviewDir)
-        $ReviewPath=Join-Path $reviewDir "$ReviewSha256.json"
-        if (![IO.File]::Exists($ReviewPath)){Write-AdaptiveAtomicBytes $ReviewPath $reviewBytes}
+        $inputSources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
+            [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+        })
+        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_V1';TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
+            SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $inputSources));LicenseReferenceSha256=(Get-AdaptiveLicenseReferenceIdentity)
+            ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            PinnedCatalogSha256=$CatalogSha256;OllamaVersion='0.40.21'}
+        $inputs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Refresh:$RefreshInputs -PinnedCatalogPath $CatalogPath -PinnedCatalogSha256 $CatalogSha256
+        $CatalogPath=$inputs.Catalog.Path;$CatalogSha256=$inputs.Catalog.Sha256
+        $ReviewPath=$inputs.Review.Path;$ReviewSha256=$inputs.Review.Sha256
+        Write-Host "Automatic catalog: $CatalogSha256 | Review: $ReviewSha256"
     }
+    $catalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $CatalogPath) $CatalogSha256 '0.40.21'
 $null=Assert-AdaptiveStagePath $ReviewPath
 if ($ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $ReviewPath -Algorithm SHA256).Hash -ine $ReviewSha256) {throw 'QUEUE: review snapshot digest mismatch.'}
 if ([IO.FileInfo]::new($ReviewPath).Length -gt 4MB) {throw 'QUEUE: review document exceeds metadata budget.'}
