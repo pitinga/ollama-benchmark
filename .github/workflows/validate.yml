@@ -113,6 +113,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.RemoteCatalog.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive remote catalog tests failed' }
+      - name: Run V3.8 digest-pinned staging tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Download.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive download staging tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -163,3 +168,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version report tests failed' }
           & $exe -NoProfile -File tests/Adaptive.RemoteCatalog.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version remote catalog tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Download.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version staging tests failed' }

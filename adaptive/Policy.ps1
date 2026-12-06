@@ -5,6 +5,9 @@ function Get-AdaptivePolicy {
         Protocol = '3.8'
         ReserveRamBytes = [long]1GB
         EmergencyRamBytes = [long](0.5GB)
+        ModelDiskReserveBytes = [long]15GB
+        ReportDiskReserveBytes = [long]5GB
+        DownloadBudgetBytes = [long]43GB
         PruneBelowTokensPerSecond = 5.0
         QualityMinTokensPerSecond = 10.0
         MinimumConfirmationSamples = 2
