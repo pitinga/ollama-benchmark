@@ -9,6 +9,7 @@ function Get-AdaptivePolicy {
         QualityMinTokensPerSecond = 10.0
         MinimumConfirmationSamples = 2
         QuickOutputTokens = 64
+        RepresentativeTuningMaxAlternatives = 5
         OutputRoot = 'ollama-benchmark-adaptive'
         HistoricalRoot = 'ollama-benchmark-overnight'
     }
