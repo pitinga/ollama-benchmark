@@ -67,3 +67,7 @@ To explicitly enable real Linux-container tests after building/pulling the two i
     python -m unittest discover -s quality/tests -v
 
 CI runs mocked host tests on Windows/Linux and exercises the three adapters with controlled synthetic passing/failing programs inside restricted Docker containers on Linux. Synthetic smoke results validate mechanics only; they are not results from an Ollama model or confirmation that every upstream task is compatible. The actual downloaded datasets and real-machine execution require separate validation.
+
+### Adaptive V3.8 quality policy v2
+
+The V3.8-only path uses deterministic blocks of up to five, suspends 0/5 cohorts, prioritizes promising cohorts, and stops when the maximum possible full-cohort score is <50%. A related same-language first-block >=3/5 can justify one limited rescue. The batch checkpoint stores generated answers locally before unloading the verified owned model; code evaluation starts only after idle and reserve recovery. A resumed session reuses saved generations. Incomplete scores remain null, with exact bounds and explicit stop reasons. Legacy standalone remains sequential. Requires exclusive benchmark-controlled Ollama use; external clients cannot be controlled by the lock. Real model reuse, resource pressure and recovery remain unvalidated on the target notebook.

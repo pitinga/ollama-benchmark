@@ -22,6 +22,7 @@ import urllib.request
 import uuid
 
 from prepare import digest, write_json
+import adaptive_policy
 
 HERE = Path(__file__).resolve().parent
 SUITES = ("evalplus", "aider-polyglot", "multipl-e")
@@ -480,13 +481,13 @@ def guarded_generate_request(payload, timeout):
             proc.communicate(timeout=10)
 
 
-def generate(task, model, options, thinking_supported, timeout):
+def generate(task, model, options, thinking_supported, timeout, keep_alive=0):
     opts = dict(options)
     raw = task["suite"] == "multipl-e"
     if raw:
         opts["stop"] = task["stop_tokens"]
     payload = {"model": model, "prompt": make_prompt(task), "options": opts, "raw": raw,
-               "stream": False, "keep_alive": 0}
+               "stream": False, "keep_alive": keep_alive}
     if thinking_supported:
         payload["think"] = False
     result = guarded_generate_request(payload, timeout)
@@ -503,7 +504,7 @@ def generate(task, model, options, thinking_supported, timeout):
             "generation_ns": result.get("eval_duration"), "prompt_ns": result.get("prompt_eval_duration")}
 
 
-def summarize(tasks, records):
+def summarize(tasks, records, adaptive=False):
     report = {}
     for suite in SUITES:
         selected = [t for t in tasks if t["suite"] == suite]
@@ -518,7 +519,120 @@ def summarize(tasks, records):
                          "pass_at_1": passed / len(selected) if len(rows) == len(selected) else None}
         if suite == "evalplus":
             report[suite]["base_passed"] = sum(r.get("base_pass") is True for r in rows)
+    if adaptive:
+        for suite, d in adaptive_policy.decisions(tasks, records).items():
+            report[suite].update(d)
+            report[suite]["observed_pass_fraction"] = d["passed"] / d["attempted"] if d["attempted"] else None
     return report
+
+
+def running_owned(model, model_digest):
+    rows = api("/api/ps").get("models")
+    if not isinstance(rows, list):
+        raise InfrastructureError("Unable to verify loaded model inventory.")
+    if not rows:
+        return False
+    if (len(rows) != 1 or rows[0].get("name") != model
+            or str(rows[0].get("digest", "")).removeprefix("sha256:") != model_digest.removeprefix("sha256:")):
+        raise InfrastructureError("Unexpected running model; no unload attempted.")
+    return True
+
+
+def unload_owned(model, model_digest):
+    # Only after an initially idle, exclusively benchmark-controlled server.
+    # Never unload an unexpected model. A transport failure is not cleanup.
+    if running_owned(model, model_digest):
+        api("/api/generate", {"model": model, "keep_alive": 0, "stream": False}, timeout=15)
+    for _ in range(20):
+        if not running_owned(model, model_digest):
+            require_memory()
+            return
+        time.sleep(0.5)
+    raise InfrastructureError("Unable to confirm owned model unload.")
+
+
+def adaptive_batches(tasks, records, campaign, manifest, args, options, model_digest,
+                     capabilities, images, deadline, save_summary):
+    def task_key(task):
+        return digest({"manifest": digest(manifest), "task": task})
+
+    def generated_path(task):
+        return campaign / (task_key(task) + ".generated.json")
+
+    def load_generated(task):
+        path = generated_path(task)
+        if not path.exists():
+            return None
+        row = json.loads(path.read_text(encoding="utf-8"))
+        if (row.get("key") != task_key(task) or row.get("sha256") != digest(row.get("generation"))
+                or row.get("generation", {}).get("done_reason") not in ("stop", "length")
+                or not isinstance(row.get("generation", {}).get("answer"), str)):
+            raise InfrastructureError("Invalid pending generation checkpoint; preserve and inspect.")
+        return row["generation"]
+
+    while True:
+        batch = adaptive_policy.next_batch(tasks, records)
+        if not batch:
+            save_summary()
+            return 0
+        if deadline - time.monotonic() < args.generation_timeout + args.evaluation_timeout + 90:
+            save_summary()
+            return 2
+        require_idle()
+        require_memory()
+        pending = []
+        started = False
+        try:
+            for task in batch:
+                existing = load_generated(task)
+                if existing is None:
+                    # Reserve evaluation and cleanup time before every generation.
+                    if deadline - time.monotonic() < args.generation_timeout + (len(pending)+1)*args.evaluation_timeout + 90:
+                        break
+                    require_memory()
+                    if installed_digest(args.model) != model_digest:
+                        raise InfrastructureError("Model identity changed.")
+                    if started:
+                        running_owned(args.model, model_digest)
+                    else:
+                        require_idle()
+                    started = True
+                    existing = generate(task, args.model, options, "thinking" in capabilities,
+                                        args.generation_timeout, keep_alive="5m")
+                    running_owned(args.model, model_digest)
+                    write_json(generated_path(task), {"key": task_key(task), "generation": existing,
+                                                      "sha256": digest(existing)})
+                pending.append((task, existing))
+        finally:
+            if started:
+                unload_owned(args.model, model_digest)
+        require_idle()
+        require_memory()
+        if not pending:
+            save_summary()
+            return 2
+        for task, generated in pending:
+            if deadline - time.monotonic() < args.evaluation_timeout + 60:
+                save_summary()
+                return 2
+            require_idle()
+            require_memory()
+            if installed_digest(args.model) != model_digest:
+                raise InfrastructureError("Model identity changed after generation.")
+            code = extract_code(task, generated["answer"])
+            if code is None or generated["done_reason"] != "stop":
+                result = {"status": "INVALID_OUTPUT"}
+            else:
+                require_memory(EVALUATOR_BUDGET_GIB)
+                result = evaluate(task, code, images[task["suite"]], args.evaluation_timeout)
+                require_memory()
+            key = task_key(task)
+            row = {"key": key, "suite": task["suite"], "task_id": task["id"],
+                   "generation": generated, **result}
+            write_json(campaign / (key + ".json"), row)
+            records[(task["suite"], task["id"])] = row
+            save_summary()
+            print(f"{task['suite']} | {task['id']} | {row['status']}", flush=True)
 
 
 def run(args):
@@ -557,7 +671,7 @@ def run(args):
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
         code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("run.py", "prepare.py", "worker.py", "worker.js")}
+                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py")}
         hardware = {}
         if args.campaign:
             hardware_file = args.campaign / "hardware.json"
@@ -567,7 +681,7 @@ def run(args):
             hardware = {key: inventory.get(key) for key in ("CPU", "GPU", "RamBytes", "OS")}
             hardware["DedicatedGPU"] = [{key: row.get(key) for key in ("Name", "DedicatedGiB", "DriverVersion", "Source")}
                                          for row in inventory.get("DedicatedGPU", [])]
-        manifest = {"schema": 1, "protocol": "functional-adaptive-v1" if adaptive else "functional-subset-v1", "model": args.model, "digest": model_digest,
+        manifest = {"schema": 1, "protocol": "functional-adaptive-v2" if adaptive else "functional-subset-v1", "model": args.model, "digest": model_digest,
                     "ollama": version, "options": options, "thinking_disabled": "thinking" in capabilities,
                     "bundle_sha256": bundle["sha256"], "selected": [(t["suite"], t["id"]) for t in tasks],
                     "images": images, "source": provenance, "code_hashes": code_hashes,
@@ -578,13 +692,15 @@ def run(args):
                     "generation_timeout": args.generation_timeout, "evaluation_timeout": args.evaluation_timeout,
                     "memory_policy": {"reserve_gib": RAM_RESERVE_GIB, "emergency_gib": RAM_EMERGENCY_GIB,
                                       "evaluator_budget_gib": EVALUATOR_BUDGET_GIB}}
+        if adaptive:
+            manifest["adaptive_quality_policy"] = adaptive_policy.POLICY
         campaign = args.output / digest(manifest)
         campaign.mkdir(parents=True, exist_ok=True)
         write_json(campaign / "manifest.json", manifest)
         records = {}
         deadline = time.monotonic() + args.hours * 3600
         def save_summary():
-            write_json(campaign / "summary.json", {"manifest": manifest, "results": summarize(tasks, records)})
+            write_json(campaign / "summary.json", {"manifest": manifest, "results": summarize(tasks, records, adaptive=bool(adaptive))})
         for task in tasks:
             identity = (task["suite"], task["id"])
             key = digest({"manifest": digest(manifest), "task": task})
@@ -596,6 +712,11 @@ def run(args):
                     raise InfrastructureError("Invalid checkpoint; preserve and inspect " + str(path))
                 records[identity] = row
         save_summary()
+        if adaptive:
+            result = adaptive_batches(tasks, records, campaign, manifest, args, options, model_digest,
+                                      capabilities, images, deadline, save_summary)
+            print("Results:", campaign / "summary.json")
+            return result
         for task in tasks:
             identity = (task["suite"], task["id"])
             if identity in records:
