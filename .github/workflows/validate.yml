@@ -53,6 +53,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Catalog.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive catalog tests failed' }
+      - name: Run V3.8 hardware and scheduler tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive scheduler tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -79,3 +84,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version adaptive policy tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Catalog.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version catalog tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version scheduler tests failed' }
