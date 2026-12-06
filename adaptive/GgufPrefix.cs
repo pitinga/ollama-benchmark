@@ -75,7 +75,7 @@ namespace AdaptiveBenchmark {
                         entries.Add(key,Convert.ToHexString(SHA256.HashData(new ReadOnlySpan<byte>(prefix,start,length))).ToLowerInvariant());
                     }
                 }
-                if(source==null)return null;
+                if(source==null || tensors>65536)return null;
                 for(ulong i=0;i<tensors;i++){
                     string name=Str(r,true,64);
                     if(name.Length==0)throw new InvalidDataException("GGUF empty tensor name");

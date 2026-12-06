@@ -332,7 +332,7 @@ function Get-AdaptivePrivateQ5Headroom {
     param([string]$Root,$Nodes,[string]$QueueIdentity)
     $policy=Get-AdaptivePolicy
     foreach($group in @(Get-AdaptivePrivateWeightComparisons $Nodes)){
-        $ref=@($Nodes|Where-Object {$_.Digest -ceq $group.ReferenceDigest})[0]
+        $ref=@($Nodes|Where-Object {$_.Digest -ceq $group.ReferenceDigest -and $_.Name -ceq $group.ReferenceName})[0]
         $q5=@($group.Variants|Where-Object {$_.Quantization -ceq 'Q5_K_M'})
         if ($q5.Count -ne 1){continue}
         $decision=[ordered]@{PairKey=$group.Key;ReferenceDigest=$ref.Digest;CandidateDigest=$q5[0].Digest;Eligible=$false
@@ -345,14 +345,15 @@ function Get-AdaptivePrivateQ5Headroom {
             $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
             if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
             $qual=$data.Qualifications[0]
-            if ($qual.QualityEligible -ne $true -or $qual.QualityContext -ne 16384 -or $qual.MaximumQualifiedContext -lt 16384){continue}
+            if ($qual.Name -cne 'benchmark-model:latest' -or (ConvertTo-AdaptiveDigest $qual.Digest) -cne $ref.Digest -or
+                $qual.QualityEligible -ne $true -or $qual.QualityContext -ne 16384 -or $qual.MaximumQualifiedContext -notin @(16384,32768,65536)){continue}
             $rungs=@($qual.ContextResults|Where-Object {$_.Outcome -ceq 'QUALIFIED'})
             $expected=@($policy.ContextSteps|Where-Object {$_ -le $qual.MaximumQualifiedContext})
             if (($rungs.Context -join ',') -cne ($expected -join ',')){continue}
             $minimum=[long]::MaxValue;$valid=$true
             foreach($rung in $rungs){
                 $m=@($qual.Measurements|Where-Object {$_.Id -ceq $rung.BestSettings.Id -and $_.Context -eq $rung.Context})
-                if ($m.Count -ne 1 -or !(Get-AdaptiveContextDecision $rung.BestSettings $m[0]).ContextQualified -or
+                if ($rung.BestSettings.Context -ne $rung.Context -or $m.Count -ne 1 -or !(Get-AdaptiveContextDecision $rung.BestSettings $m[0]).ContextQualified -or
                     $null -eq $m[0].MinFreeRamBytes -or ![double]::IsFinite([double]$m[0].MinFreeRamBytes) -or
                     $m[0].MinFreeRamBytes -lt $policy.ReserveRamBytes){$valid=$false;break}
                 $minimum=[math]::Min($minimum,[long]$m[0].MinFreeRamBytes)

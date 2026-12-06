@@ -167,4 +167,62 @@ try {
     Assert-Equal $rows[0].Status 'QUALITY_COMPLETED' 'terminal quality state'
     Invoke-AdaptivePrivateQueue $rows ([datetime]::UtcNow.AddMinutes(5)) {throw 'unexpected prepare'} {throw 'unexpected performance'} {} {} {} -RunQuality {throw 'unexpected repeat quality'}
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+# Quantization comparison and headroom gates use hash-bound synthetic
+# performance evidence, never a fabricated model result.
+. (Join-Path $PSScriptRoot '../adaptive/AutoReview.ps1')
+$root=Join-Path ([IO.Path]::GetTempPath()) ('private-queue-q5-'+[guid]::NewGuid())
+function New-Q5ReferenceProfile([string]$Cache,[long]$LastRam,[int]$LastRate=12,[switch]$MissingRung) {
+    $identity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';QueueIdentity=$queueId;ManifestDigest=$digest;RuntimeProfile=@{RequestedKvCache=$Cache}}
+    $bytes=Get-AdaptiveJsonBytes $identity;$id=Get-AdaptiveSha256 $bytes
+    $dir=Join-Path $root $id;$null=[IO.Directory]::CreateDirectory($dir)
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'identity.json') $bytes -Replace
+    $rungs=[Collections.Generic.List[object]]::new();$measurements=[Collections.Generic.List[object]]::new()
+    foreach($ctx in @(2048,4096,8192,16384,32768)){
+        if($MissingRung -and $ctx -eq 8192){continue}
+        $probe=New-AdaptiveProbe "context-$ctx" 0 8 $ctx
+        $rate=if($ctx -eq 32768){$LastRate}else{12}
+        $ram=if($ctx -eq 32768){$LastRam}else{4GB}
+        $samples=@(1..$probe.Repeats|ForEach-Object {@{Status='OK';Rate=$rate;InputTokens=$probe.InputTarget;OutputTokens=$probe.OutputTarget;DoneReason='length'}})
+        $m=@{Id=$probe.Id;Context=$ctx;Status='OK';Stable=$true;RetrievalPassed=$true;Samples=$samples;MinFreeRamBytes=$ram
+            EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$Cache;FlashAttention=$true}}
+        $measurements.Add($m)
+        $rungs.Add(@{Context=$ctx;BestSettings=$probe;Outcome='QUALIFIED';Decision=(Get-AdaptiveContextDecision $probe $m)})
+    }
+    $summary=@{Protocol='3.8';Campaign=$id;Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT';Completed=$true;TraversalFinished=$true
+        Candidates=@(@{Name='benchmark-model:latest';Digest=$digest;DeferredProbes=0})
+        Qualifications=@(@{Name='benchmark-model:latest';Digest=$digest;QualityEligible=$true;QualityContext=16384;MaximumQualifiedContext=32768
+            Measurements=$measurements.ToArray();ContextResults=$rungs.ToArray()})}
+    $raw=Get-AdaptiveJsonBytes $summary
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'performance-summary.json') $raw -Replace
+    @{Cache=$Cache;Campaign=$id;SummarySha256=(Get-AdaptiveSha256 $raw)}
+}
+try {
+    $null=[IO.Directory]::CreateDirectory($root)
+    $pair=[ordered]@{Method='GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1';Family='one';TagStem='4b-instruct';Architecture='qwen2';ParametersB=4}
+    $evidence=@{Key=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pair));Identity=$pair;Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'}
+    $ref=@{Name='one:4b-instruct-q4_K_M';Family='one';Tag='4b-instruct-q4_K_M';Digest=$digest;ParametersB=4;SizeBytes=2GB;Quantization='Q4_K_M';InitialStatus='PENDING';Status='QUALITY_PENDING'
+        Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=$digest;PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}};Profiles=@()}
+    $q5=@{Name='one:4b-instruct-q5_K_M';Family='one';Tag='4b-instruct-q5_K_M';Digest=('b'*64);ParametersB=4;SizeBytes=3GB;Quantization='Q5_K_M';InitialStatus='WAITING_Q4_EVIDENCE';Status='WAITING_Q4_EVIDENCE'
+        Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=('b'*64);PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}};Profiles=@()}
+    $rows=@($ref,$q5)
+    Assert-Equal @(Get-AdaptivePrivateWeightComparisons $rows).Count 1 'one structural pair'
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'no Q4 evidence'
+    $ref.Profiles=@((New-Q5ReferenceProfile 'q8_0' 2GB))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Reason 'Q4_HEADROOM_INSUFFICIENT' 'largest qualified rung limits admission'
+    $ref.Profiles=@((New-Q5ReferenceProfile 'q8_0' 4GB 9))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'recompute invalid measured rate'
+    $ref.Profiles=@((New-Q5ReferenceProfile 'q8_0' 4GB -MissingRung))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'missing rung blocks'
+    $ref.Profiles=@((New-Q5ReferenceProfile 'q8_0' 4GB))
+    $decision=Get-AdaptivePrivateQ5Headroom $root $rows $queueId
+    Assert-Equal $decision.Eligible $true 'valid complete Q4 headroom'
+    Assert-Equal $decision.MinimumMeasuredFreeBytes 4GB 'minimum actual memory'
+    Assert-Equal $q5.Status 'WAITING_Q4_EVIDENCE' 'diagnostic cannot enable staging'
+    $alias=@{};foreach($key in $q5.Keys){$alias[$key]=$q5[$key]}
+    $alias.Tag='latest';$alias.Name='one:latest'
+    Assert-Equal @(Get-AdaptivePrivateWeightComparisons @($ref,$q5,$alias)).Count 1 'unrelated alias does not duplicate pair'
+    $duplicate=@{};foreach($key in $q5.Keys){$duplicate[$key]=$q5[$key]}
+    $duplicate.Digest='c'*64;$duplicate.Review=@{Method='BOUNDED_AUTO_REVIEW_V1';ManifestDigest=$duplicate.Digest;PairEvidence=$evidence;Geometry=@{Architecture='qwen2'}}
+    Assert-Equal @(Get-AdaptivePrivateWeightComparisons @($ref,$q5,$duplicate)).Count 0 'ambiguous Q5 pair rejected'
+}finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'
