@@ -46,6 +46,51 @@ function Get-AdaptiveRungBest {
         @{Expression={if($_.Decision.RateEvidenceValid){$_.Decision.MinimumRate}else{-1}};Descending=$true},
         @{Expression={$_.Probe.Id};Descending=$false}|Select-Object -First 1
 }
+function Get-AdaptiveMarginalObservation {
+    param($Baseline,$Trial,[string]$LeverGroup)
+    $policy=Get-AdaptivePolicy
+    if (!$Baseline.Decision.ContextQualified -or !$Trial.Decision.ContextEvidenceValid -or
+        $Baseline.Decision.MinimumRate -lt ($policy.QualityMinTokensPerSecond*(1+$policy.MarginalGainFraction)) -or
+        $Baseline.Probe.Context -ne $Trial.Probe.Context) {return $null}
+    # Never transfer evidence across changes to a different lever, context,
+    # or noisy sample. This is speed-oriented search prioritization, not
+    # proof that an unmeasured configuration is dominated.
+    $fields=switch ($LeverGroup) {
+        'gpu' {@('Threads','Batch')}
+        'threads' {@('Gpu','Batch')}
+        'batch' {@('Gpu','Threads')}
+        default {return $null}
+    }
+    foreach ($field in $fields) {if ($Baseline.Probe.$field -ne $Trial.Probe.$field) {return $null}}
+    foreach ($d in @($Baseline.Decision,$Trial.Decision)) {
+        if ($d.MinimumRate -le 0 -or ($d.MaximumRate/$d.MinimumRate-1) -gt $policy.MarginalGainFraction) {return $null}
+    }
+    $baseRam=$Baseline.Measurement.MinFreeRamBytes;$trialRam=$Trial.Measurement.MinFreeRamBytes
+    # Resource or latency improvement may still matter. Do not count trials
+    # with missing comparable resource metrics toward marginal pruning.
+    if ($null -eq $baseRam -or $null -eq $trialRam -or $baseRam -lt 0 -or $trialRam -lt 0) {return $null}
+    $baseTtft=$Baseline.Measurement.MedianTtftSec;$trialTtft=$Trial.Measurement.MedianTtftSec
+    $basePrompt=$Baseline.Measurement.MedianPromptRate;$trialPrompt=$Trial.Measurement.MedianPromptRate
+    if ($baseTtft -le 0 -or $trialTtft -le 0 -or $basePrompt -le 0 -or $trialPrompt -le 0) {return $null}
+    $values=@($baseRam,$trialRam,$baseTtft,$trialTtft,$basePrompt,$trialPrompt)
+    foreach ($v in $values) {if (![double]::IsFinite([double]$v)) {return $null}}
+    $gain=$Trial.Decision.MinimumRate/$Baseline.Decision.MinimumRate-1
+    $benefit=($trialRam -gt $baseRam -or $trialTtft -lt $baseTtft*(1-$policy.MarginalGainFraction) -or
+        $trialPrompt -gt $basePrompt*(1+$policy.MarginalGainFraction))
+    [pscustomobject]@{Key=("$LeverGroup/"+(($fields|ForEach-Object {$Baseline.Probe.$_}) -join '/'));Gain=$gain
+        Stagnant=($gain -lt $policy.MarginalGainFraction -and !$benefit)}
+}
+function Select-AdaptiveResourceAwareBest {
+    param([object[]]$Rows)
+    $best=Get-AdaptiveRungBest $Rows
+    if (!$best.Decision.ContextQualified) {return $best}
+    $policy=Get-AdaptivePolicy
+    $equivalent=@($Rows|Where-Object {$_.Decision.ContextQualified -and
+        $_.Decision.MinimumRate -ge $best.Decision.MinimumRate*(1-$policy.MarginalGainFraction)})
+    if (@($equivalent|Where-Object {$null -eq $_.Measurement.MinFreeRamBytes -or $_.Measurement.MinFreeRamBytes -lt 0}).Count) {return $best}
+    $equivalent|Sort-Object @{Expression={$_.Measurement.MinFreeRamBytes};Descending=$true},
+        @{Expression={$_.Decision.MinimumRate};Descending=$true},@{Expression={$_.Probe.Id}}|Select-Object -First 1
+}
 function Invoke-AdaptiveModelQualification {
     param(
         [Parameter(Mandatory)]$Candidate,
@@ -73,6 +118,8 @@ function Invoke-AdaptiveModelQualification {
             $rows.Add($row);$all.Add($row)
         }
         $attempts=0
+        $stagnation=@{}
+        $skipped=[System.Collections.Generic.List[object]]::new()
         # Bounded coordinate search, independent at every rung including 2K.
         # Each lever changes one setting around the current best measurement.
         # At a proven sub-floor higher rung, do not spend more work; at 2K
@@ -85,6 +132,17 @@ function Invoke-AdaptiveModelQualification {
             if ($attempts -ge $policy.RungTuningMaxAlternatives) {break}
             $best=Get-AdaptiveRungBest $rows.ToArray()
             $g=$best.Probe.Gpu;$threads=$best.Probe.Threads;$batch=$best.Probe.Batch
+            $group=($lever -split '-')[0]
+            $key=switch ($group) {
+                'gpu' {"gpu/$threads/$batch"}
+                'threads' {"threads/$g/$batch"}
+                'batch' {"batch/$g/$threads"}
+            }
+            if ($best.Decision.ContextQualified -and $best.Decision.MinimumRate -ge ($policy.QualityMinTokensPerSecond*(1+$policy.MarginalGainFraction)) -and
+                $stagnation[$key] -ge $policy.MarginalStagnationLimit) {
+                $skipped.Add([pscustomobject]@{Lever=$lever;Reason='MARGINAL_GAIN_LIMIT';Reference=$best.Probe.Id})
+                continue
+            }
             switch ($lever) {
                 'threads-auto' {$threads=0}
                 'threads-alternate' {$threads=if($threads -eq [math]::Min(4,$LogicalCpus)){[math]::Min(8,$LogicalCpus)}else{[math]::Min(4,$LogicalCpus)}}
@@ -100,13 +158,18 @@ function Invoke-AdaptiveModelQualification {
             $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
+            $observation=Get-AdaptiveMarginalObservation $best $row $group
+            if ($null -ne $observation) {
+                if ($observation.Stagnant) {$stagnation[$observation.Key]=1+[int]$stagnation[$observation.Key]}
+                else {$stagnation[$observation.Key]=0}
+            } else {$stagnation[$key]=0}
         }
-        $best=Get-AdaptiveRungBest $rows.ToArray()
+        $best=Select-AdaptiveResourceAwareBest $rows.ToArray()
         $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
         $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
         $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
         $outcome=if($best.Decision.ContextQualified){'QUALIFIED'}elseif($confirmedLow){'BELOW_PERFORMANCE_FLOOR'}elseif(!$validRows.Count -or $validRows.Count -ne $rows.Count){'UNCONFIRMED'}else{'NOT_QUALIFIED'}
-        $rung=[pscustomobject]@{Context=$ctx;Outcome=$outcome;Decision=$best.Decision;BestSettings=$best.Probe;TuningAttempts=$attempts;ProbeCount=$rows.Count;MaximumObservedRate=$highest;AllProbesConfirmed=($validRows.Count -eq $rows.Count)}
+        $rung=[pscustomobject]@{Context=$ctx;Outcome=$outcome;Decision=$best.Decision;BestSettings=$best.Probe;TuningAttempts=$attempts;SkippedAlternatives=$skipped.ToArray();ProbeCount=$rows.Count;MaximumObservedRate=$highest;AllProbesConfirmed=($validRows.Count -eq $rows.Count)}
         $result.ContextResults+=@($rung)
         if ($ctx -eq 2048) {
             $result.Screen=$rung

@@ -77,6 +77,31 @@ $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
 }
 Assert-Equal $d.MaximumQualifiedContext 2048 'short actual workload invalid'
 Assert-Equal $d.QualityEligible $false 'no short input quality'
+# Explicit comparable measurements allow skipping only stagnant lever groups.
+$c.MaxContext=2048
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
+    param($candidate,$probe)
+    $m=New-TestMeasurement $probe 12
+    $m.MinFreeRamBytes=2GB;$m.MedianTtftSec=1.0;$m.MedianPromptRate=100.0
+    $m
+}
+Assert-Equal (@($d.ContextResults[0].SkippedAlternatives|Where-Object {$_.Reason -eq 'MARGINAL_GAIN_LIMIT'}).Count -gt 0) $true 'confirmed marginal directions skipped'
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
+    param($candidate,$probe)
+    $m=New-TestMeasurement $probe 9.9
+    $m.MinFreeRamBytes=2GB;$m.MedianTtftSec=1.0;$m.MedianPromptRate=100.0
+    $m
+}
+Assert-Equal $d.ContextResults[0].SkippedAlternatives.Count 0 'near threshold never skip marginal alternatives'
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
+    param($candidate,$probe)
+    New-TestMeasurement $probe 12
+}
+Assert-Equal $d.ContextResults[0].SkippedAlternatives.Count 0 'no marginal pruning without comparable resource metrics'
+$base=[pscustomobject]@{Probe=(New-AdaptiveProbe 'base' -1 6 2048);Decision=@{ContextQualified=$true;MinimumRate=12;MaximumRate=12;ContextEvidenceValid=$true};Measurement=@{MinFreeRamBytes=2GB}}
+$efficient=[pscustomobject]@{Probe=(New-AdaptiveProbe 'efficient' -1 4 2048);Decision=@{ContextQualified=$true;MinimumRate=11.9;MaximumRate=11.9;ContextEvidenceValid=$true};Measurement=@{MinFreeRamBytes=3GB}}
+foreach ($row in @($base,$efficient)) {$row.Decision.RateEvidenceValid=$true}
+Assert-Equal (Select-AdaptiveResourceAwareBest @($base,$efficient)).Probe.Id 'efficient' 'equivalent qualified rate favors free RAM'
 $c.MaxContext=8192
 $d=Invoke-AdaptiveModelQualification $c 12 -Measure {param($candidate,$probe);New-TestMeasurement $probe 12}
 Assert-Equal $d.MaximumQualifiedContext 8192 'native 8K limit'

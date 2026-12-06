@@ -14,6 +14,8 @@ function Get-AdaptivePolicy {
         CompressionComparisonQuantizations = @('Q3_K_M','Q2_K')
         ReferenceWeightQuantization = 'Q4_K_M'
         RungTuningMaxAlternatives = 8
+        MarginalGainFraction = 0.02
+        MarginalStagnationLimit = 2
         BelowFloorConfirmationMaxAlternatives = 2
         OutputRoot = 'ollama-benchmark-adaptive'
         HistoricalRoot = 'ollama-benchmark-overnight'
