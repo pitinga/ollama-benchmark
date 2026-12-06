@@ -1,11 +1,15 @@
 # Project handoff — Ollama Benchmark
 
-**Last updated:** 2026-12-05  
+**Last updated:** 2026-12-06  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current integration branch:** `main` — [PR #1](https://github.com/pitinga/ollama-benchmark/pull/1) merged at [fdb123c](https://github.com/pitinga/ollama-benchmark/commit/fdb123c9743074687b669b2b6a33920d808959e0) on 2026-12-05. The original feature branch is historical; start new work from current `main`.  
 **Latest validated implementation at this handoff:** V3.7, commit [1fd84fa](https://github.com/pitinga/ollama-benchmark/commit/1fd84fa99278778b172e06fb8a970b544dbd6814), [CI run 47532605380](https://github.com/pitinga/ollama-benchmark/actions/runs/47532605380): 173 deterministic assertions on each of PowerShell 7.6.10 and 7.7.0, 346/346 total; syntax and blocking static-analysis checks passed.
 
 > **Start here when continuing this project in another chat, agent, or development session.** This document records decisions, evidence, current implementation, limitations, and the next actions. It is a living handoff, not a release announcement. Update it after meaningful work. Verify the latest main commit, active PRs and CI before acting; the pinned implementation commit above is the snapshot described here. The README-only conflict was resolved while preserving the validated source tree; real-machine migration was subsequently confirmed (131 imported checkpoints). The exhaustive V3.7 campaign is now intended to be retired incomplete.
+
+## V3.8 development checkpoint — 2026-12-06
+
+Active feature branch: `feature/v3.8-adaptive`, based on main `da71e39b69bab8748be87edc0651c2616b02870e`. Initial pure policy module and deterministic tests added; CI verification pending. New output root is `ollama-benchmark-adaptive`; V3.7 script and its historical output remain untouched. Policy defines exact byte thresholds, repeated valid-rate evidence, representative-context quality admission, conservative comparable-branch identity and explicit unmeasured descendant status. No executable adaptive runner or dynamic catalog yet. The local V3.7 stop/archive is still unconfirmed (G1 open). PR #2 is draft, unmerged and has a documentation conflict; head `5a6f3e0b4349836632fbb794bc1616e6be4a8524`, CI runs 47657610921 and 47657611124 succeeded. Integrate its quality files selectively, not its obsolete roadmap; reconcile RAM policy and harden scoring before functional integration. Next: inspect catalog enumeration and implement frozen snapshot/metadata, hardware admission and adaptive scheduler. Do not launch a local run until G1 is confirmed and package validated. Go remains deferred.
 
 ## 1. Mission and product direction
 

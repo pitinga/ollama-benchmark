@@ -43,6 +43,11 @@ jobs:
           python --version
           & pwsh -NoProfile -File tests/Smoke.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw "Smoke tests failed: $LASTEXITCODE" }
+      - name: Run V3.8 adaptive policy tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Policy.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive policy tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -65,3 +70,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version parser validation failed' }
           & $exe -NoProfile -File tests/Smoke.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version behavioral tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Policy.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version adaptive policy tests failed' }
