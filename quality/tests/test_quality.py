@@ -173,6 +173,55 @@ class QualityTests(unittest.TestCase):
             self.assertIn("Extra requirement", rows[0]["prompt"])
             self.assertNotIn("PRIVATE", rows[0]["stub"])
 
+    def test_adaptive_admission_exact_settings_and_gate(self):
+        from copy import deepcopy
+        model_digest = "a" * 64
+        q = {"Name": "mock:1b", "Digest": model_digest, "QualityEligible": True,
+             "QualityContext": 16384, "MaximumQualifiedContext": 16384, "Prune": False,
+             "ContextResults": [], "Probes": [], "Measurements": []}
+        for ctx in (2048, 4096, 8192, 16384):
+            p = {"Id": str(ctx), "Gpu": -1, "Threads": 6, "Context": ctx, "Batch": 256,
+                 "Kind": "Screen" if ctx == 2048 else "Context", "InputTarget": 512 if ctx == 2048 else int(ctx * 0.65),
+                 "OutputTarget": 64 if ctx == 2048 else 192, "Repeats": 2, "Retrieval": ctx != 2048, "Thinking": False}
+            q["Probes"].append(p)
+            q["ContextResults"].append({"Context": ctx, "Outcome": "QUALIFIED", "BestSettings": p})
+            q["Measurements"].append({"Id": str(ctx), "Context": ctx, "Status": "OK", "Stable": True,
+                                      "RetrievalPassed": True, "Samples": [
+                                          {"Status": "OK", "DoneReason": "length", "Rate": 10,
+                                           "InputTokens": p["InputTarget"], "OutputTokens": p["OutputTarget"]} for _ in range(2)]})
+        q["QualitySettings"] = q["Probes"][-1]
+        admission = {"schema": 1, "protocol": "3.8", "ollama": "0.40.21", "qualification": q}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "admission.json"
+            args = argparse.Namespace(adaptive_admission=path, model="mock:1b", campaign=None,
+                                      ctx=None, gpu=None, threads=None, batch=None)
+            prepare.write_json(path, admission)
+            opts, source = run.settings(args, "sha256:" + model_digest)
+            self.assertEqual(opts["num_ctx"], 16384)
+            self.assertEqual(opts["num_batch"], 256)
+            self.assertEqual(source["qualified_context"], 16384)
+            args.ctx = 8192
+            with self.assertRaises(run.InfrastructureError):
+                run.settings(args, model_digest)
+            args.ctx = None
+            with self.assertRaises(run.InfrastructureError):
+                run.settings(args, "b" * 64)
+            for mutation in ("speed", "retrieval", "missing_rung", "quality_settings"):
+                bad = deepcopy(admission)
+                v = bad["qualification"]
+                if mutation == "speed":
+                    v["Measurements"][-1]["Samples"][0]["Rate"] = 9.99
+                elif mutation == "retrieval":
+                    v["Measurements"][-1]["RetrievalPassed"] = False
+                elif mutation == "missing_rung":
+                    v["ContextResults"].pop(1)
+                else:
+                    v["QualitySettings"] = deepcopy(v["QualitySettings"])
+                    v["QualitySettings"]["Batch"] = 512
+                prepare.write_json(path, bad)
+                with self.assertRaises(run.InfrastructureError):
+                    run.settings(args, model_digest)
+
     def test_resume_full_runner_with_mocked_services(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

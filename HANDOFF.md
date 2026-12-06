@@ -15,6 +15,10 @@ Active feature branch: `feature/v3.8-adaptive`, based on main `da71e39b69bab8748
 
 User replaced the former 8K rescue/admission approach: start at 2K only; tune each fixed rung (GPU/CPU/threads/batch and supported future settings), advance only on repeated valid >=10 generation t/s, stop below 5 after confirmation; 5–<10 must optimize at current rung before stopping. Steps 2K/4K/8K/16K/32K/64K, no skipping. First successful 16K unlocks functional and heuristic coding; later failures retain 16K eligibility and prior results. Family pruning only on confirmed 2K below-floor evidence, never a later context or failed request. Eight unique alternatives per rung is a provisional implementation cap, plus initial endpoints and limited sub-floor confirmation at 2K (within that cap). No exhaustive search or smaller-context quality fallback. Implemented in pure policy/qualification with regression tests, live inference and CI pending. No change to V3.7 or memory thresholds.
 
+### Functional handoff and expansion proposal — 2026-12-06
+
+Added `adaptive/Functional.ps1` and Python `--adaptive-admission` path. After the ladder and release of the campaign lock, Python revalidates all four qualifying rungs, digest, version, 16K winning options, no overrides, and takes both benchmark locks. Initial adaptive cohort: 15 each of EvalPlus HumanEval+, Aider Python and MultiPL-E JavaScript; reject undersized bundles. Legacy mode unchanged. Live campaign entry, hardware/effective server profile binding, actual datasets and real inference still pending; no automatic end-to-end execution yet. Expanded multi-language quality proposal awaits validation in `docs/V3.8-QUALITY-PLAN.md`. Keep the original 14 heuristic cases. CI pending.
+
 ## 1. Mission and product direction
 
 Build a free, open, reproducible benchmark that helps users choose and configure local Ollama models for their own hardware. The immediate use case is code review, refactoring, and multi-file software development, not autocomplete. The long-term goal is a community dataset of measured performance, functional coding quality, context capabilities, and stability across CPU/GPU/RAM configurations.

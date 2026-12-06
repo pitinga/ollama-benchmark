@@ -9,6 +9,7 @@ import csv
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -328,7 +329,80 @@ def require_idle():
         raise InfrastructureError("Ollama must be idle; close other chats and stop cached models explicitly.")
 
 
+def adaptive_settings(args, model_digest):
+    """Revalidate trusted local qualification evidence; not a signature or remote attestation."""
+    path = args.adaptive_admission.resolve()
+    raw = path.read_bytes()
+    if len(raw) > 16 * 1024 * 1024:
+        raise InfrastructureError("Adaptive admission exceeds metadata budget.")
+    data = json.loads(raw.decode("utf-8-sig"))
+    q = data["qualification"]
+    def normalize(value):
+        if not isinstance(value, str):
+            raise InfrastructureError("Missing model digest.")
+        value = value.removeprefix("sha256:")
+        if not re.fullmatch(r"[a-f0-9]{64}", value):
+            raise InfrastructureError("Invalid model digest.")
+        return value
+    if (data.get("schema") != 1 or data.get("protocol") != "3.8"
+            or not isinstance(data.get("ollama"), str) or not data["ollama"]
+            or q.get("Name") != args.model or normalize(q.get("Digest")) != normalize(model_digest)
+            or q.get("QualityEligible") is not True or q.get("QualityContext") != 16384
+            or q.get("MaximumQualifiedContext") not in (16384, 32768, 65536)
+            or q.get("Prune") is not False):
+        raise InfrastructureError("No compatible qualified 16K adaptive admission.")
+    expected = (2048, 4096, 8192, 16384)
+    rungs = q["ContextResults"][:4]
+    if tuple(row.get("Context") for row in rungs) != expected:
+        raise InfrastructureError("Missing sequential qualification rungs.")
+    for ctx, rung in zip(expected, rungs):
+        probe = rung["BestSettings"]
+        if (rung.get("Outcome") != "QUALIFIED" or probe.get("Context") != ctx
+                or probe.get("Thinking") is not False or probe.get("Repeats") != 2
+                or probe.get("InputTarget") != (512 if ctx == 2048 else int(ctx * 0.65))
+                or probe.get("OutputTarget") != (64 if ctx == 2048 else 192)
+                or probe.get("Retrieval") is not (ctx != 2048)):
+            raise InfrastructureError("Unexpected adaptive workload or rung.")
+        recorded = [p for p in q["Probes"] if p.get("Id") == probe.get("Id")]
+        measured = [m for m in q["Measurements"] if m.get("Id") == probe.get("Id")]
+        if len(recorded) != 1 or recorded[0] != probe or len(measured) != 1:
+            raise InfrastructureError("Missing or ambiguous winning measurement.")
+        m = measured[0]
+        if (m.get("Context") != ctx or m.get("Status") != "OK" or m.get("Stable") is not True
+                or (ctx != 2048 and m.get("RetrievalPassed") is not True)
+                or len(m.get("Samples", [])) < 2):
+            raise InfrastructureError("Unstable or incomplete adaptive measurement.")
+        for sample in m["Samples"]:
+            rate = sample.get("Rate")
+            if (sample.get("Status") != "OK" or sample.get("DoneReason") not in ("stop", "length")
+                    or type(rate) not in (int, float) or not math.isfinite(rate) or rate < 10
+                    or sample.get("InputTokens", 0) < int(probe["InputTarget"] * 0.8)
+                    or sample.get("OutputTokens", 0) < probe["OutputTarget"]):
+                raise InfrastructureError("Adaptive performance threshold not confirmed.")
+    winner = rungs[-1]["BestSettings"]
+    if q.get("QualitySettings") != winner:
+        raise InfrastructureError("Functional settings differ from the 16K winner.")
+    gpu, threads, batch = (winner.get(k) for k in ("Gpu", "Threads", "Batch"))
+    if any(type(n) is not int for n in (gpu, threads, batch)) or gpu < -1 or threads < 0 or batch < 0:
+        raise InfrastructureError("Invalid winning options.")
+    # Fail closed for future knobs until exact replay is supported.
+    if set(winner) != {"Id", "Gpu", "Threads", "Context", "Batch", "Kind", "InputTarget",
+                       "OutputTarget", "Repeats", "Retrieval", "Thinking"}:
+        raise InfrastructureError("Unsupported adaptive option profile.")
+    options = {"temperature": 0, "seed": 42, "num_ctx": 16384, "num_gpu": gpu, "num_predict": 1024}
+    if threads:
+        options["num_thread"] = threads
+    if batch:
+        options["num_batch"] = batch
+    return options, {"protocol": "3.8", "admission_sha256": hashlib.sha256(raw).hexdigest(),
+                     "qualified_context": 16384, "ollama": data["ollama"]}
+
+
 def settings(args, model_digest):
+    if getattr(args, "adaptive_admission", None):
+        if args.campaign or any(getattr(args, key) is not None for key in ("ctx", "gpu", "threads", "batch")):
+            raise InfrastructureError("Adaptive admission cannot be combined with legacy campaign or overrides.")
+        return adaptive_settings(args, model_digest)
     options = {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_gpu": -1, "num_predict": 1024}
     provenance = {}
     if args.campaign:
@@ -449,9 +523,22 @@ def summarize(tasks, records):
 
 def run(args):
     bundle = load_bundle(args.tasks)
+    adaptive = getattr(args, "adaptive_admission", None)
+    if adaptive and (args.limit != 15 or args.suite):
+        raise InfrastructureError("V3.8 initial cohort requires exactly 15 tasks per supported suite.")
     tasks = select_tasks(bundle, args.suite or SUITES, args.limit)
+    if adaptive and any(sum(t["suite"] == suite for t in tasks) != 15 for suite in SUITES):
+        raise InfrastructureError("Incomplete 15-task adaptive cohort; prepare the trusted datasets.")
     lock = (args.campaign.resolve().parent if args.campaign else args.hardware_output.resolve()) / "benchmark.lock"
-    with exclusive_lock(lock), exclusive_lock(args.output / "quality.lock"):
+    with contextlib.ExitStack() as stack:
+        if adaptive:
+            # Share the historical lock as well, so a V3.7 run cannot overlap.
+            # The adaptive campaign must release its lock before this handoff.
+            stack.enter_context(exclusive_lock(HERE.parent / "ollama-benchmark-overnight" / "benchmark.lock"))
+            if lock != HERE.parent / "ollama-benchmark-adaptive" / "benchmark.lock":
+                raise InfrastructureError("Adaptive quality requires the canonical adaptive lock.")
+        stack.enter_context(exclusive_lock(lock))
+        stack.enter_context(exclusive_lock(args.output / "quality.lock"))
         require_idle()
         require_memory()
         if docker("info", "--format", "{{.OSType}}") != "linux":
@@ -464,6 +551,8 @@ def run(args):
         version = api("/api/version").get("version")
         if not version:
             raise InfrastructureError("Ollama version unavailable.")
+        if adaptive and version != provenance["ollama"]:
+            raise InfrastructureError("Ollama version changed since qualification.")
         capabilities = api("/api/show", {"model": args.model}).get("capabilities", [])
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
@@ -478,7 +567,7 @@ def run(args):
             hardware = {key: inventory.get(key) for key in ("CPU", "GPU", "RamBytes", "OS")}
             hardware["DedicatedGPU"] = [{key: row.get(key) for key in ("Name", "DedicatedGiB", "DriverVersion", "Source")}
                                          for row in inventory.get("DedicatedGPU", [])]
-        manifest = {"schema": 1, "protocol": "functional-subset-v1", "model": args.model, "digest": model_digest,
+        manifest = {"schema": 1, "protocol": "functional-adaptive-v1" if adaptive else "functional-subset-v1", "model": args.model, "digest": model_digest,
                     "ollama": version, "options": options, "thinking_disabled": "thinking" in capabilities,
                     "bundle_sha256": bundle["sha256"], "selected": [(t["suite"], t["id"]) for t in tasks],
                     "images": images, "source": provenance, "code_hashes": code_hashes,
@@ -552,7 +641,8 @@ def main():
     p.add_argument("--model", required=True, help="Exact installed model tag")
     p.add_argument("--tasks", type=Path, default=Path("quality-data/tasks.json"))
     p.add_argument("--suite", action="append", choices=SUITES)
-    p.add_argument("--limit", type=int, default=5, help="Tasks per suite; 0 selects all")
+    p.add_argument("--limit", type=int, help="Tasks per suite; adaptive 15, legacy 5; legacy 0 selects all")
+    p.add_argument("--adaptive-admission", type=Path, help="Trusted local V3.8 qualification evidence")
     p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
     p.add_argument("--hardware-output", type=Path, default=Path("ollama-benchmark-overnight"))
     p.add_argument("--output", type=Path, default=Path("quality-results"))
@@ -566,6 +656,10 @@ def main():
     p.add_argument("--evaluation-timeout", type=int, default=120)
     p.add_argument("--hours", type=float, default=12)
     args = p.parse_args()
+    if args.limit is None:
+        args.limit = 15 if args.adaptive_admission else 5
+    if args.adaptive_admission:
+        args.hardware_output = HERE.parent / "ollama-benchmark-adaptive"
     if (args.limit < 0 or args.suite and len(set(args.suite)) != len(args.suite)
             or args.ctx is not None and args.ctx < 2048 or args.gpu is not None and args.gpu < -1
             or args.threads is not None and args.threads < 0 or args.batch is not None and args.batch < 0
