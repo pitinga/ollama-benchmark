@@ -232,6 +232,9 @@ try {
     $q5.Candidate=@{Name=$q5.Name;Digest=$q5.Digest;SizeBytes=$q5.SizeBytes}
     $context=@{Root=$root;Nodes=$rows;QueueIdentity=$queueId}
     Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review)) $true 'no durable permission'
+    Assert-Equal $ref.Profiles.Count 2 'two Q4 profile fixtures'
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $true 'headroom still confirmed after second cache'
+    Assert-Equal ($null -ne (Get-AdaptivePrivateQ5AuthorizationRecord $root $rows $queueId $q5)) $true 'authorization record constructed'
     Resolve-AdaptivePrivateQ5Admissions $root $rows $queueId
     Assert-Equal $q5.Status 'PENDING' 'approved Q5 admitted independently'
     $auth=Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review

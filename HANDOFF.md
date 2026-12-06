@@ -462,3 +462,6 @@ Conditional remote Q5 integration: after ordinary pending candidates are dispatc
 
 
 Conditional Q5 integration correction: installed catalog's original WAITING_Q4_EVIDENCE state and campaign's generic Q5 block are bypassed only for the private single-digest campaign with the verified durable authorization and matching campaign identity. Quality replay rechecks authorization and reconstructs the same catalog status. Q5 digest aliases are deduplicated; selected headroom profile deterministic. Live runtime pending.
+
+
+Conditional Q5 CI 47716573383 failed its positive authorization fixture. Changed the authorization gate to validate the two exact cache profile references and complete traversal directly, instead of relying on a derived queue status; added diagnostic assertions before scheduling. No weakening of measured headroom or identity checks. New CI required.

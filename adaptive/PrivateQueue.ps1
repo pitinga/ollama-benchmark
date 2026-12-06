@@ -386,7 +386,13 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     if ($decisions.Count -ne 1){return}
     $decision=$decisions[0]
     $refs=@($Nodes|Where-Object {$_.Digest -ceq $decision.ReferenceDigest -and $_.InitialStatus -ceq 'PENDING' -and $_.Quantization -ceq 'Q4_K_M'})
-    if ($refs.Count -ne 1 -or (Get-AdaptivePrivateQueueOutcome $Root $refs[0] $QueueIdentity) -cne 'QUALITY_PENDING'){return}
+    if ($refs.Count -ne 1){return}
+    $refProfiles=@($refs[0].Profiles)
+    if ($refProfiles.Count -ne 2 -or (@($refProfiles.Cache|Sort-Object) -join ',') -cne 'q4_0,q8_0'){return}
+    foreach($refProfile in $refProfiles){
+        $refData=Get-AdaptivePrivateQueueProfileEvidence $Root $refProfile $decision.ReferenceDigest $QueueIdentity
+        if ($refData.Completed -ne $true -or $refData.TraversalFinished -ne $true){return}
+    }
     # A hash-bound complete two-cache traversal is required; the actual
     # qualified cache with greatest minimum free memory supplies headroom.
     [ordered]@{Schema=1;Method='CONDITIONAL_Q5_V1';Queue=$QueueIdentity;PairKey=$key;CandidateDigest=$Node.Digest
