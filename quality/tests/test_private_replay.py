@@ -73,6 +73,8 @@ class PrivateReplayTests(unittest.TestCase):
                 q["Measurements"][i]["EffectiveProfile"].update(
                     {"DraftTokens": 4, "DraftState": "USED", "SpecType": "draft-mtp",
                      "DraftCache": "q4_0", "DraftObservations": 2, "DraftGenerated": 100, "DraftAccepted": 50})
+                for sample in q["Measurements"][i]["Samples"]:
+                    sample.update({"DraftObservations": 1, "DraftGenerated": 50, "DraftAccepted": 25})
             q["QualitySettings"]["DraftNumPredict"] = 4
             replay["Probe"] = q["QualitySettings"]
             raw = json.dumps(replay, separators=(",", ":"))
@@ -83,6 +85,11 @@ class PrivateReplayTests(unittest.TestCase):
             options, provenance = run.adaptive_settings(args, "a" * 64)
             self.assertEqual(options["draft_num_predict"], 4)
             self.assertEqual(provenance["draft_num_predict"], 4)
+            q["Measurements"][0]["Samples"][0]["DraftGenerated"] = 0
+            path.write_text(json.dumps(data))
+            with self.assertRaises(run.InfrastructureError):
+                run.adaptive_settings(args, "a" * 64)
+            q["Measurements"][0]["Samples"][0]["DraftGenerated"] = 50
             q["Measurements"][0]["EffectiveProfile"]["DraftCache"] = "f16"
             path.write_text(json.dumps(data))
             with self.assertRaises(run.InfrastructureError):

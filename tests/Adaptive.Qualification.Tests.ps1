@@ -144,6 +144,7 @@ $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -EnableVerifiedDraft -M
     $rate=if($probe.DraftNumPredict -eq 4){14}else{12}
     $m=New-TestMeasurement $probe $rate
     $m.MinFreeRamBytes=2GB
+    if($probe.DraftNumPredict -gt 0){foreach($sample in $m.Samples){$sample.DraftObservations=1;$sample.DraftGenerated=50;$sample.DraftAccepted=20}}
     $m.EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache='q8_0';DraftTokens=$probe.DraftNumPredict
         DraftState=if($probe.DraftNumPredict -eq 0){'DISABLED'}else{'USED'}
         SpecType=if($probe.DraftNumPredict -gt 0){'draft-mtp'}else{$null}

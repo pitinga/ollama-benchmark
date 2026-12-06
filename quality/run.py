@@ -459,7 +459,15 @@ def adaptive_settings(args, model_digest):
                             or any(type(v) is not int for v in (generated, accepted, observations))
                             or observations < probe["Repeats"] or generated < observations or not 0 <= accepted <= generated):
                         raise InfrastructureError("Private speculative usage not verified.")
+        if private and probe.get("DraftNumPredict", 0) > 0:
+            for counter in ("DraftObservations", "DraftGenerated", "DraftAccepted"):
+                if any(type(sample.get(counter)) is not int for sample in m["Samples"]) or sum(
+                        sample[counter] for sample in m["Samples"]) > evidence[counter]:
+                    raise InfrastructureError("Private speculative sample counters not verified.")
         for sample in m["Samples"]:
+            if private and probe.get("DraftNumPredict", 0) > 0:
+                if not 1 <= sample["DraftObservations"] <= sample["DraftGenerated"] or not 0 <= sample["DraftAccepted"] <= sample["DraftGenerated"]:
+                    raise InfrastructureError("Private speculative sample missing draft activity.")
             rate = sample.get("Rate")
             if (sample.get("Status") != "OK" or sample.get("DoneReason") not in ("stop", "length")
                     or type(rate) not in (int, float) or not math.isfinite(rate) or rate < 10

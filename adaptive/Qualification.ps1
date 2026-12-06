@@ -30,10 +30,18 @@ function Get-AdaptiveContextDecision {
     foreach ($sample in $samples) {
         if ($sample.Status -cne 'OK' -or $sample.InputTokens -lt [math]::Floor($Probe.InputTarget*0.8) -or
             $sample.OutputTokens -lt $Probe.OutputTarget -or $sample.DoneReason -cnotin @('stop','length')) {$valid=$false}
+        if ($Probe.DraftNumPredict -gt 0 -and ($null -eq $sample.DraftObservations -or $sample.DraftObservations -lt 1 -or
+            $null -eq $sample.DraftGenerated -or $sample.DraftGenerated -lt $sample.DraftObservations -or
+            $null -eq $sample.DraftAccepted -or $sample.DraftAccepted -lt 0 -or $sample.DraftAccepted -gt $sample.DraftGenerated)){$valid=$false}
     }
     if ($null -ne $Probe.UseMMap -and ($Measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
         $Measurement.EffectiveProfile.MMapEnabled -isnot [bool] -or $Measurement.EffectiveProfile.MMapEnabled -ne $Probe.UseMMap)) {$valid=$false}
     if ($null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $Measurement.EffectiveProfile $Probe.Repeats)){$valid=$false}
+    if ($Probe.DraftNumPredict -gt 0 -and $valid){
+        foreach($counter in @('DraftObservations','DraftGenerated','DraftAccepted')){
+            if (($samples|ForEach-Object {$_.$counter}|Measure-Object -Sum).Sum -gt $Measurement.EffectiveProfile.$counter){$valid=$false}
+        }
+    }
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
     $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context
     $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)

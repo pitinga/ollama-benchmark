@@ -87,3 +87,28 @@ Assert-Equal $d.Status 'OK' 'heuristic review valid'
 Assert-Equal $d.CaseId 'powershell' 'review case identity'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,unload,CLEARED' 'review runtime cleanup'
 Write-Host "$script:Checks adaptive runtime assertions passed."
+
+. (Join-Path $PSScriptRoot '../adaptive/Advanced.ps1')
+$p=New-AdaptiveProbe 'draft-runtime' 0 8 2048 0 $null 4
+$script:events.Clear()
+$script:missingSecondDraft=$false
+$profile={
+    param($candidate,$probe,$cursor)
+    $n=@($script:events|Where-Object {$_ -ceq 'generate'}).Count
+    if ($script:missingSecondDraft -and $n -gt 1){$n=1}
+    @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true;SpecType='draft-mtp';DraftCache='q8_0';DraftTokens=4
+        DraftState=if($n){'USED'}else{'INITIALIZED'};DraftObservations=$n;DraftGenerated=20*$n;DraftAccepted=10*$n}
+}
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $profile
+Assert-Equal $d.Status 'OK' 'verified speculative runtime'
+Assert-Equal $d.Samples[0].DraftGenerated 20 'first sample own generated count'
+Assert-Equal $d.Samples[1].DraftGenerated 20 'second sample own generated count'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'verified draft qualifies'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'speculative runner unloaded'
+$script:events.Clear();$script:missingSecondDraft=$true
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $profile
+Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'second response cannot reuse first draft observation'
+Assert-Equal $d.Samples.Count 1 'unverified response not counted'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $false 'missing evidence never qualifies'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'missing observation safely unloaded'
+Write-Host 'Speculative runtime controls passed.'

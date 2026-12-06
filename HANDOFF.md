@@ -477,3 +477,6 @@ MTP integration CI 47717396749 failed because ordinary mocked runtime tests did 
 
 
 Q5 root cause confirmed in CI 47717579020: headroom was eligible but the structural group Key was empty because Group-Object Key did not resolve the OrderedDictionary entry. Replaced with explicit ordinal dictionary, deterministic key order and explicit duplicate quantization/digest sets. Test now creates a real synthetic manifest digest and verifies generic staging remains blocked, authorized staging succeeds, and actual RAM guard still blocks. New CI pending.
+
+
+Speculative evidence hardening: every performance generation must add a fresh runner counter event relative to the previous sample, with a bounded 2-second log flush guard. Record per-sample observations/drafted/accepted deltas, reject absent/regressing counters without scoring or pruning, revalidate per-sample and aggregate evidence in both PowerShell qualification and Python admission. Added mock-runtime load/two-generation/unload positive and missing-second-observation controls. Markdown report includes chosen draft count and each trial's measured result. CI pending.

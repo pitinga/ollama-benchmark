@@ -174,7 +174,35 @@ function Invoke-AdaptiveRuntimeProbe {
                 $m.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
                 $m.prompt_eval_count+$m.eval_count -le $Probe.Context -and $rate -gt 0 -and $promptRate -gt 0 -and
                 $r.FirstTextSec -gt 0 -and $r.Answer -and !$r.ThinkingObserved)
-            $samples.Add([pscustomobject]@{Status=if($valid){'OK'}else{'INVALID_SAMPLE'};InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;Rate=$rate;DoneReason=$m.done_reason;PromptRate=$promptRate;TtftSec=$r.FirstTextSec;WallSec=$r.WallSec;CachedInputTokens=$m.prompt_eval_cached_count})
+            $sample=[ordered]@{Status=if($valid){'OK'}else{'INVALID_SAMPLE'};InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;Rate=$rate;DoneReason=$m.done_reason;PromptRate=$promptRate;TtftSec=$r.FirstTextSec;WallSec=$r.WallSec;CachedInputTokens=$m.prompt_eval_cached_count}
+            if ($null -ne $Probe.DraftNumPredict -and $Probe.DraftNumPredict -gt 0) {
+                # A generation must add its own fresh runner counter event.
+                # Allow a short bounded log-flush interval, not a second
+                # generation or an invented speed when evidence is missing.
+                $priorDraft=$effectiveProfile
+                $logUntil=[datetime]::UtcNow.AddSeconds(2)
+                if ($logUntil -gt $DeadlineUtc){$logUntil=$DeadlineUtc}
+                $observedDraft=$false
+                do{
+                    & $reserve
+                    $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+                    if (!(Test-AdaptiveDraftEvidence $Probe $effectiveProfile)){throw 'PROFILE: speculative configuration changed during generation.'}
+                    $newObs=$effectiveProfile.DraftObservations-$priorDraft.DraftObservations
+                    $newGenerated=$effectiveProfile.DraftGenerated-$priorDraft.DraftGenerated
+                    $newAccepted=$effectiveProfile.DraftAccepted-$priorDraft.DraftAccepted
+                    if ($newObs -lt 0 -or $newGenerated -lt 0 -or $newAccepted -lt 0 -or $newAccepted -gt $newGenerated){throw 'PROFILE: speculative counters regressed.'}
+                    if ($newObs -gt 0 -and $newGenerated -ge $newObs){
+                        $observedDraft=$true;break
+                    }
+                    if ([datetime]::UtcNow -ge $logUntil){break}
+                    Start-Sleep -Milliseconds 100
+                }while([datetime]::UtcNow -lt $logUntil)
+                if (!$observedDraft){
+                    return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=$samples.ToArray();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
+                }
+                $sample.DraftObservations=$newObs;$sample.DraftGenerated=$newGenerated;$sample.DraftAccepted=$newAccepted
+            }
+            $samples.Add([pscustomobject]$sample)
             & $reserve
         }
         if ($ProfileVerify) {

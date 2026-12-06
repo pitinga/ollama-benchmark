@@ -177,12 +177,21 @@ function Write-AdaptiveCampaignReport {
         }
         $lines.Add('')
         $lines.Add('## Measured context rungs')
-        $lines.Add('| Model | Context | Outcome | Generation t/s (min) | Prompt t/s | TTFT s | Min free RAM GiB | GPU layers | Threads | Batch |')
-        $lines.Add('|---|---:|---|---:|---:|---:|---:|---:|---:|---:|')
+        $lines.Add('| Model | Context | Outcome | Generation t/s (min) | Prompt t/s | TTFT s | Min free RAM GiB | GPU layers | Threads | Batch | Draft tokens |')
+        $lines.Add('|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|')
         foreach ($row in $report.Models) {foreach ($rung in $row.Rungs) {
-            $values=@($row.Model,$rung.Context,$rung.Outcome,$rung.GenerationTokSec,$rung.PromptTokSec,$rung.TTFTSec,$rung.FreeRamGiB,$rung.GpuLayers,$rung.Threads,$rung.Batch)
+            $values=@($row.Model,$rung.Context,$rung.Outcome,$rung.GenerationTokSec,$rung.PromptTokSec,$rung.TTFTSec,$rung.FreeRamGiB,$rung.GpuLayers,$rung.Threads,$rung.Batch,$rung.DraftEffective)
             $lines.Add('| '+(($values|ForEach-Object {ConvertTo-AdaptiveReportCell $_}) -join ' | ')+' |')
         }}
+        $lines.Add('')
+        $lines.Add('## Speculative decoding trials')
+        $lines.Add('| Model | Context | Draft tokens | Baseline probe | Status | Generation t/s (min) | Drafted | Accepted |')
+        $lines.Add('|---|---:|---:|---|---|---:|---:|---:|')
+        foreach($modelRow in $report.Models){foreach($contextRow in $modelRow.Rungs){foreach($draftTrial in @($contextRow.SpeculativeTrials)){
+            if(!$draftTrial){continue}
+            $values=@($modelRow.Model,$contextRow.Context,$draftTrial.DraftTokens,$draftTrial.Reference,$draftTrial.Status,$draftTrial.MinimumRate,$draftTrial.DraftGenerated,$draftTrial.DraftAccepted)
+            $lines.Add('| '+(($values|ForEach-Object {ConvertTo-AdaptiveReportCell $_}) -join ' | ')+' |')
+        }}}
         $lines.Add('')
         $lines.Add('## Functional cohorts (separate run manifests; no aggregate score)')
         $lines.Add('| Model | Run | Suite | Passed | Attempted | Scheduled | Pass@1 | Lower | Upper |')
