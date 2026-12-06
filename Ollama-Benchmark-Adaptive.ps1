@@ -68,7 +68,7 @@ try {
         $available=Get-AdaptivePhysicalFreeBytes
         $observed=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=$available
             ModelDiskFreeBytes=(Get-AdaptiveDiskBytes $ModelsDirectory);ReportDiskFreeBytes=(Get-AdaptiveDiskBytes $root)
-            DownloadRemainingBytes=0;DedicatedVerified=$false;DedicatedShared=$true}
+            SharedDiskVolume=([IO.Path]::GetPathRoot($ModelsDirectory) -ieq [IO.Path]::GetPathRoot($root));DedicatedVerified=$false;DedicatedShared=$true}
         Get-AdaptiveHardwareAdmission $candidate $observed $estimate.Bytes
     }
     $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $store $state $candidate $probe}

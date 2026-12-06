@@ -4,7 +4,7 @@
 function New-AdaptiveStagingPlan {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][byte[]]$RawManifest,
         [Parameter(Mandatory)]$Reviewed,[Parameter(Mandatory)]$Hardware,
-        [Parameter(Mandatory)][long]$ContextBufferBytes)
+        [Parameter(Mandatory)][long]$ContextBufferBytes,[long]$AdditionalDiskBytes=-1)
     $p=Get-AdaptivePolicy
     $result=[ordered]@{Status='REMOTE_REVIEW_REQUIRED';ManifestDigest=$null;ReservedBytes=$null;Descriptors=@()}
     if ($Candidate.Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Candidate.Tag -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or
@@ -40,7 +40,7 @@ function New-AdaptiveStagingPlan {
         $result.Status='WAITING_Q4_EVIDENCE';return $result
     }
     $copy=[ordered]@{Locality='LOCAL_VERIFIED';TextGeneration=$true;SizeBytes=$manifest.SizeBytes;Digest=$digest;Installed=$false}
-    $admission=Get-AdaptiveHardwareAdmission $copy $Hardware $ContextBufferBytes
+    $admission=Get-AdaptiveHardwareAdmission $copy $Hardware $ContextBufferBytes -AdditionalDiskBytes $AdditionalDiskBytes
     $result.Status=$admission.Status
     if ($admission.Status -cne 'PENDING') {return $result}
     $result.Status='STAGING_ADMITTED'
@@ -65,11 +65,11 @@ function Assert-AdaptiveStagePath {
     $full
 }
 function Assert-AdaptiveStagingGuard {
-    param([string]$Directory,[datetime]$DeadlineUtc,[scriptblock]$FreeBytes)
+    param([string]$Directory,[datetime]$DeadlineUtc,[scriptblock]$FreeBytes,[long]$UpcomingBytes=0)
     $p=Get-AdaptivePolicy
     if ($DeadlineUtc -le [datetime]::UtcNow) {throw 'DOWNLOAD: session deadline reached.'}
     if ([long](& $FreeBytes) -lt $p.ReserveRamBytes) {throw 'DOWNLOAD: RAM reserve reached.'}
-    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($Directory)).AvailableFreeSpace -lt $p.ModelDiskReserveBytes) {throw 'DOWNLOAD: disk reserve reached.'}
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($Directory)).AvailableFreeSpace - $UpcomingBytes -lt [math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)) {throw 'DOWNLOAD: disk reserve reached.'}
 }
 function Get-AdaptiveStagedBlobHash {
     param([string]$Path,[long]$ExpectedBytes,[datetime]$DeadlineUtc,[scriptblock]$Guard)
@@ -89,7 +89,7 @@ function Get-AdaptiveStagedBlobHash {
 function Receive-AdaptivePinnedBlob {
     param([string]$Family,$Descriptor,[string]$Destination,[datetime]$DeadlineUtc,[scriptblock]$Guard)
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
-    if (!$digest -or $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt (Get-AdaptivePolicy).DownloadBudgetBytes -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$') {throw 'DOWNLOAD: invalid pinned descriptor.'}
+    if (!$digest -or $Descriptor.Bytes -le 0 -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$') {throw 'DOWNLOAD: invalid pinned descriptor.'}
     $seconds=($DeadlineUtc-[datetime]::UtcNow).TotalSeconds
     if ($seconds -le 0) {throw 'DOWNLOAD: deadline reached.'}
     $cts=[Threading.CancellationTokenSource]::new([timespan]::FromSeconds($seconds))
@@ -121,6 +121,7 @@ function Receive-AdaptivePinnedBlob {
             $n=Wait-AdaptiveHttpTask ($stream.ReadAsync($buffer,0,$buffer.Length,$cts.Token)) $cts $Guard
             if (!$n) {break}
             if ($total+$n -gt $Descriptor.Bytes) {throw 'DOWNLOAD: response exceeds pinned descriptor.'}
+            & $Guard $n
             $file.Write($buffer,0,$n);$hash.AppendData($buffer,0,$n);$total+=$n
         }
         if ($total -ne $Descriptor.Bytes -or [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant() -cne $digest) {throw 'DOWNLOAD: incomplete or corrupt blob.'}
@@ -140,7 +141,8 @@ function Invoke-AdaptiveStagedDownload {
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$Fetch={param($family,$descriptor,$destination,$until,$guard) Receive-AdaptivePinnedBlob $family $descriptor $destination $until $guard},
-        [scriptblock]$ResourceGuard)
+        [scriptblock]$ResourceGuard,
+        [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
     # This service is intentionally not called by the production pilot yet.
     # The caller must hold both campaign locks and pass the real disk/physical
     # inventory. Separate staging root, no direct Ollama storage modification.
@@ -151,20 +153,30 @@ function Invoke-AdaptiveStagedDownload {
     $lockPath=Assert-AdaptiveStagePath (Join-Path $root 'staging.lock') -MayNotExist
     $lock=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try {
-        $guard=if($ResourceGuard){$ResourceGuard}else{{Assert-AdaptiveStagingGuard $root $DeadlineUtc $FreeBytes}}
+        $guard=if($ResourceGuard){$ResourceGuard}else{{param([long]$upcoming=0) Assert-AdaptiveStagingGuard $root $DeadlineUtc $FreeBytes $upcoming}}
         & $guard
         $ledgerPath=Assert-AdaptiveStagePath (Join-Path $root 'ledger.json') -MayNotExist
         $ledger=if([IO.File]::Exists($ledgerPath)){
             $data=Get-Content -LiteralPath $ledgerPath -Raw|ConvertFrom-Json -AsHashtable
-            if ($data.Schema -ne 1 -or $data.BudgetBytes -ne $p.DownloadBudgetBytes -or $null -eq $data.ChargedBytes -or
-                $data.ChargedBytes -lt 0 -or $data.ChargedBytes -gt $data.BudgetBytes -or $data.Attempts -isnot [Collections.IList] -or
-                ($data.Attempts|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum -ne $data.ChargedBytes) {throw 'DOWNLOAD: invalid persistent ledger.'}
-            $data
-        }else{[ordered]@{Schema=1;BudgetBytes=$p.DownloadBudgetBytes;ChargedBytes=0L;Attempts=@()}}
+            # Schema 1 retained the historical validation-machine cap.
+            # Migrate its counters as telemetry only, never as admission.
+            $total=if($data.Schema -eq 1){$data.ChargedBytes}else{$data.AttemptedBytes}
+            if ($data.Schema -notin @(1,2) -or $null -eq $total -or $total -lt 0 -or
+                $data.Attempts -isnot [Collections.IList] -or
+                @($data.Attempts|Where-Object {$_.Bytes -le 0 -or $_.ManifestDigest -cnotmatch '^[a-f0-9]{64}$'}).Count -gt 0 -or
+                [decimal](($data.Attempts|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum) -ne [decimal]$total) {throw 'DOWNLOAD: invalid persistent transfer ledger.'}
+            [ordered]@{Schema=2;AttemptedBytes=[long]$total;Attempts=@($data.Attempts)}
+        }else{[ordered]@{Schema=2;AttemptedBytes=0L;Attempts=@()}}
         $inventory=[ordered]@{}
         foreach($k in $Hardware.Keys){$inventory[$k]=$Hardware[$k]}
-        $inventory.DownloadRemainingBytes=[long][math]::Min([long]$Hardware.DownloadRemainingBytes,$p.DownloadBudgetBytes-$ledger.ChargedBytes)
-        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes
+        # Staging is on the benchmark/report volume, not necessarily the
+        # existing user's model volume. Query the real target under lock.
+        $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
+        $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+        $inventory.SharedDiskVolume=$true
+        # First validate identity, license, RAM, and current disk floors.
+        # Calculate additional bytes only after verifying existing blobs.
+        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0
         if ($staging.Status -cne 'STAGING_ADMITTED') {return $staging}
         $directory=Assert-AdaptiveStagePath (Join-Path $root $staging.ManifestDigest) -MayNotExist
         $null=[IO.Directory]::CreateDirectory($directory)
@@ -178,16 +190,25 @@ function Invoke-AdaptiveStagedDownload {
             } else {$missing.Add($descriptor)}
         }
         $charge=[long](($missing.ToArray()|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum)
-        if ($charge -gt $inventory.DownloadRemainingBytes) {return @{Status='DOWNLOAD_BUDGET_DEFERRED';ReservedBytes=$charge}}
-        # Charge full expected transfer before the first byte. An interrupted
-        # attempt is never refunded; retries require remaining budget.
+        # Existing verified blobs do not consume additional space on resume.
+        # Include the raw manifest and a provisional metadata-write cushion.
+        $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
+        $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+        $needed=$charge+[long]$RawManifest.Length+1MB
+        $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed
+        if ($admission.Status -cne 'STAGING_ADMITTED') {return $admission}
+        # Record expected transfer bytes before the attempt for telemetry.
+        # This counter never limits new downloads or retries.
         if ($charge -gt 0) {
-            $ledger.ChargedBytes=[long]$ledger.ChargedBytes+$charge
+            $ledger.AttemptedBytes=[long]$ledger.AttemptedBytes+$charge
             $ledger.Attempts=@($ledger.Attempts)+@([ordered]@{ManifestDigest=$staging.ManifestDigest;Bytes=$charge;Utc=[datetime]::UtcNow.ToString('o')})
             Write-AdaptiveAtomicBytes $ledgerPath (Get-AdaptiveJsonBytes $ledger) -Replace
         }
         foreach($descriptor in $missing) {
             & $guard
+            if ([long](& $DiskFreeBytes $root)-[long]$descriptor.Bytes -lt [math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)) {
+                return @{Status='DISK_ADMISSION_DEFERRED';ReservedBytes=$descriptor.Bytes}
+            }
             $path=Assert-AdaptiveStagePath (Join-Path $directory "sha256-$($descriptor.Digest)") -MayNotExist
             $temp="$path.$([guid]::NewGuid().ToString('N')).partial"
             try {
@@ -204,7 +225,7 @@ function Invoke-AdaptiveStagedDownload {
         if (![IO.File]::Exists($manifestPath)) {Write-AdaptiveAtomicBytes $manifestPath $RawManifest}
         if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ine $staging.ManifestDigest) {throw 'DOWNLOAD: staged manifest changed.'}
         $receipt=[ordered]@{Schema=1;Status='STAGED_NOT_INSTALLED';ManifestDigest=$staging.ManifestDigest;Bytes=$staging.ReservedBytes
-            Descriptors=$staging.Descriptors;CumulativeReservedBytes=$ledger.ChargedBytes}
+            Descriptors=$staging.Descriptors;CumulativeAttemptedBytes=$ledger.AttemptedBytes}
         Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
         $receipt
     } finally {$lock.Dispose()}

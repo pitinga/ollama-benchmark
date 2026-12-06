@@ -7,7 +7,6 @@ function Get-AdaptivePolicy {
         EmergencyRamBytes = [long](0.5GB)
         ModelDiskReserveBytes = [long]15GB
         ReportDiskReserveBytes = [long]5GB
-        DownloadBudgetBytes = [long]43GB
         PruneBelowTokensPerSecond = 5.0
         QualityMinTokensPerSecond = 10.0
         MinimumConfirmationSamples = 2

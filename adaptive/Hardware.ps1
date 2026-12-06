@@ -4,13 +4,14 @@ function Get-AdaptiveHardwareAdmission {
     param(
         [Parameter(Mandatory)]$Candidate,
         [Parameter(Mandatory)]$Hardware,
-        [Parameter(Mandatory)][long]$ContextBufferBytes
+        [Parameter(Mandatory)][long]$ContextBufferBytes,
+        [long]$AdditionalDiskBytes=-1
     )
     $p = Get-AdaptivePolicy
-    foreach ($field in @('TotalRamBytes','AvailableRamBytes','ModelDiskFreeBytes','ReportDiskFreeBytes','DownloadRemainingBytes')) {
+    foreach ($field in @('TotalRamBytes','AvailableRamBytes','ModelDiskFreeBytes','ReportDiskFreeBytes')) {
         if ($null -eq $Hardware.$field -or [long]$Hardware.$field -lt 0) { throw "Missing or invalid hardware field: $field" }
     }
-    if ($Hardware.AvailableRamBytes -gt $Hardware.TotalRamBytes -or $ContextBufferBytes -lt 0) { throw 'Invalid memory inventory or allocation estimate.' }
+    if ($Hardware.AvailableRamBytes -gt $Hardware.TotalRamBytes -or $ContextBufferBytes -lt 0 -or $AdditionalDiskBytes -lt -1) { throw 'Invalid memory inventory or allocation estimate.' }
     $result = [ordered]@{Status='METADATA_REQUIRED';RequiredRamBytes=$null;DownloadBytes=$null;DedicatedCreditBytes=0;EstimatedOnly=$true}
     if ($Candidate.Locality -ne 'LOCAL_VERIFIED' -or $Candidate.TextGeneration -ne $true -or $null -eq $Candidate.SizeBytes -or $Candidate.SizeBytes -le 0) { return $result }
     if ($Candidate.Digest -cnotmatch '^(sha256:)?[a-f0-9]{64}$') { return $result }
@@ -26,9 +27,17 @@ function Get-AdaptiveHardwareAdmission {
     $result.RequiredRamBytes = [long]$Candidate.SizeBytes - $result.DedicatedCreditBytes + $ContextBufferBytes
     if ($result.RequiredRamBytes + $p.ReserveRamBytes -gt $Hardware.TotalRamBytes) { $result.Status='HARDWARE_INELIGIBLE'; return $result }
     if ($Hardware.AvailableRamBytes -lt $p.ReserveRamBytes -or $result.RequiredRamBytes + $p.ReserveRamBytes -gt $Hardware.AvailableRamBytes) { $result.Status='RAM_ADMISSION_DEFERRED'; return $result }
-    if ($Hardware.ReportDiskFreeBytes -lt 5GB -or $Hardware.ModelDiskFreeBytes -lt 15GB -or
-        $result.DownloadBytes -gt ($Hardware.ModelDiskFreeBytes - 15GB)) { $result.Status='DISK_ADMISSION_DEFERRED'; return $result }
-    if ($result.DownloadBytes -gt $Hardware.DownloadRemainingBytes) { $result.Status='DOWNLOAD_BUDGET_DEFERRED'; return $result }
+    $needed=if ($AdditionalDiskBytes -ge 0) {$AdditionalDiskBytes}else{$result.DownloadBytes}
+    # When staging and reports share a volume, both free-space floors
+    # must hold after the write. Use the larger floor, not two counts
+    # of the same physical free space.
+    $floor=if($Hardware.SharedDiskVolume -eq $true){[math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)}else{$p.ModelDiskReserveBytes}
+    $result.AdditionalDiskBytes=$needed
+    if ($Hardware.ReportDiskFreeBytes -lt $p.ReportDiskReserveBytes -or $Hardware.ModelDiskFreeBytes -lt $floor -or
+        $needed -gt ($Hardware.ModelDiskFreeBytes - $floor) -or
+        ($Hardware.SharedDiskVolume -eq $true -and $needed -gt ($Hardware.ReportDiskFreeBytes-$p.ReportDiskReserveBytes))) {
+        $result.Status='DISK_ADMISSION_DEFERRED'; return $result
+    }
     $result.Status='PENDING'
     return $result
 }

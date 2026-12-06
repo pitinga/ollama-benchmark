@@ -57,7 +57,7 @@ $moe=@{Architecture='qwen3moe';Blocks=24;KvHeads=4;KeyLength=128;ValueLength=128
     ExpertGeometry=(Get-AdaptiveExpertGeometry @{'qwen3moe.expert_count'=64;'qwen3moe.expert_used_count'=8} 'qwen3moe')}
 Assert-Equal ($null -ne (Get-AdaptiveContextBufferEstimate $moe 2048)) $true 'MoE geometry supported'
 $moe.Locality='LOCAL_VERIFIED';$moe.TextGeneration=$true;$moe.Installed=$true;$moe.Digest='e'*64
-$memory=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=10GB;DownloadRemainingBytes=0}
+$memory=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=10GB}
 Assert-Equal (Get-AdaptiveHardwareAdmission $moe $memory (Get-AdaptiveContextBufferEstimate $moe 2048).Bytes).Status 'RAM_ADMISSION_DEFERRED' 'all MoE weights charged'
 $moe.ExpertGeometry.ExpertsUsed=65
 Assert-Equal ($null -eq (Get-AdaptiveContextBufferEstimate $moe 2048)) $true 'invalid expert routing rejected'

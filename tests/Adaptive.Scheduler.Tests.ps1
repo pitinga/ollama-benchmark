@@ -8,7 +8,7 @@ function Assert-Equal($Actual,$Expected,[string]$Label){
     if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"}
     $script:Checks++
 }
-$h=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=50GB;ReportDiskFreeBytes=10GB;DownloadRemainingBytes=43GB;DedicatedVerified=$true;DedicatedShared=$true;DedicatedFreeBytes=8GB}
+$h=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=50GB;ReportDiskFreeBytes=10GB;DedicatedVerified=$true;DedicatedShared=$true;DedicatedFreeBytes=8GB}
 $c=@{SizeBytes=6GB;Locality='LOCAL_VERIFIED';TextGeneration=$true;Digest=('a'*64);Installed=$false;DedicatedOffloadVerified=$true}
 $a=Get-AdaptiveHardwareAdmission $c $h 1GB
 Assert-Equal $a.Status 'PENDING' 'normal admission'
@@ -26,8 +26,16 @@ $h.ModelDiskFreeBytes=20GB
 Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'DISK_ADMISSION_DEFERRED' 'disk reserve'
 $c.Installed=$true
 Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'installed no new download'
-$c.Installed=$false;$h.ModelDiskFreeBytes=50GB;$h.DownloadRemainingBytes=5GB
-Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'DOWNLOAD_BUDGET_DEFERRED' 'download budget'
+$c.Installed=$false;$h.ModelDiskFreeBytes=50GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'no cumulative download limit'
+$h.TotalRamBytes=128GB;$h.AvailableRamBytes=120GB;$h.ModelDiskFreeBytes=100GB
+$c.SizeBytes=50GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'larger than historical 43 GiB admitted'
+$h.ModelDiskFreeBytes=64GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'DISK_ADMISSION_DEFERRED' 'actual disk reserve'
+$h.ModelDiskFreeBytes=65GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'exact remaining disk reserve'
+$h.TotalRamBytes=16GB;$h.AvailableRamBytes=8GB;$h.ModelDiskFreeBytes=50GB
 $c.SizeBytes=16GB
 Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'HARDWARE_INELIGIBLE' 'physical upper limit'
 $c.Locality='UNVERIFIED'
