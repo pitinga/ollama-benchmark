@@ -1,0 +1,81 @@
+# Functional coding benchmark — experimental subset protocol v1
+
+**V3.8 integration status:** imported from PR #2 at `5a6f3e0b4349836632fbb794bc1616e6be4a8524` for development and CI only. The commands below describe the legacy experimental standalone workflow, not an approved V3.8 quality entry point. V3.8 handoff now exists in `adaptive/Functional.ps1`: after the performance ladder and release of the adaptive campaign lock, the Python runner independently revalidates the trusted local 2K/4K/8K/16K evidence, exact installed digest and Ollama version, and replays the 16K winner without overrides. The initial V3.8 cohort requires exactly 15 tasks per each of the three implemented adapters (45 total), otherwise stops. The legacy standalone default remains five. Live campaign invocation, additional effective option replay, hardware identity binding and actual dataset/runner validation remain pending; do not use as a release workflow yet. Real dataset compatibility and adversarial scoring remain unverified.
+
+This opt-in companion runner adds objective test execution to the V3.7 hardware benchmark. It leaves Ollama-Benchmark.ps1, legacy checkpoints and the existing 14 lexical review fixtures unchanged. Run it **after** the hardware sweep, not concurrently. It is not a full official leaderboard reproduction.
+
+| Suite | Initial implemented track | Scoring |
+|---|---|---|
+| EvalPlus 0.3.1 / HumanEval+ v0.1.10 | Python whole-function generation | Official untrusted_check primitives, base and extra tests; both must pass |
+| Aider Polyglot (pinned exercise revision) | Python single-file exercise editing | Original exercise unittest tests, single attempt, no Aider agent/repair loop |
+| MultiPL-E (pinned HF revision) | humaneval-js | Raw completion, dataset stop tokens and original test suffix, Node.js 24 |
+
+Default: 5 deterministically selected tasks per suite; 15 total per model, one attempt, temperature 0, seed 42, 1024 output tokens. Change --limit (0 means all) or repeat --suite to choose tracks. Report pass@1 only after all scheduled tasks in a suite have terminal outcomes. Failures, invalid/truncated answers and evaluation timeouts are included in the denominator; API/infrastructure errors stop and remain pending. Aider subset results are **not** official Aider Polyglot scores; MultiPL-E uses this project's completion protocol and Node runtime; do not compare them directly with other leaderboards. HumanEval and MultiPL-E overlap semantically; never sum or average the three as independent accuracy estimates.
+
+## One-time preparation
+
+Use Python 3.11, Git and Docker Desktop configured for Linux containers. Install dependencies in a dedicated virtual environment; use only trusted upstream sources and review licenses before preparing. Commands from the repository root in PowerShell 7:
+
+    python -m venv .quality-venv
+    .\.quality-venv\Scripts\python.exe -m pip install evalplus==0.3.1 datasets==3.2.0
+    git clone https://github.com/Aider-AI/polyglot-benchmark quality-data/aider
+    .\.quality-venv\Scripts\python.exe quality/prepare.py --aider-checkout quality-data/aider --multipl-e-revision 28441b6024e71d4a1c1c0f6bf171c935cd5a43f2
+    docker build -f quality/Dockerfile.evalplus -t ollama-quality-evalplus:0.3.1 quality
+    docker pull node:24-bookworm-slim
+
+The Aider adapter reads exact committed files from revision 7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f, never local working-copy files or reference solutions. Preparation stores a bundle SHA-256 and upstream provenance. MultiPL-E uses a full HF commit SHA, not a floating branch. The official EvalPlus version supplies HumanEval+ and its dataset hash. No tasks are vendored in this repository. The local bundle contains trusted reference solutions and tests: **never send it to a model or publish it by default**. Only prompts and initial source files go to Ollama.
+
+The Dockerfile pins the EvalPlus package, not every transitive dependency/base-image digest; the actual inspected local image ID is included in each evaluation manifest. Record/pin all dependencies and dataset hashes for final reproducible public releases. The data and image preparation steps use network access; candidate containers do not.
+
+## Run
+
+Start Ollama Desktop and verify ollama ps is empty. Do not run the hardware benchmark or other Ollama clients at the same time. The model must already be installed; this runner never pulls/deletes models. Use the exact tag. Default standalone example:
+
+    python quality/run.py --model qwen3.5:4b
+
+Recommended after a completed V3.7 campaign: use its actual folder, not a guessed run ID.
+
+    $root = ".\ollama-benchmark-overnight"
+    $id = (Get-Content "$root\current.json" -Raw | ConvertFrom-Json).RunId
+    python quality/run.py --model qwen3.5:4b --campaign "$root\$id"
+
+With --campaign, the script requires a completed run and matching installed model digest, chooses the fastest scored non-thinking measured configuration, records its provenance and hardware inventory, and shares the hardware benchmark's Windows exclusive lock. Optional --ctx, --gpu, --threads, --batch override the measured settings and are recorded. Without --campaign, the default lock path is relative to the current working directory (override --hardware-output if the hardware script was run elsewhere). The standalone host identity is limited; use a completed V3.7 inventory for hardware-linked comparisons.
+
+Results live in quality-results/<manifest-hash>/ with manifest.json, atomic per-task checkpoints and summary.json. Rerun the exact same command with the same task bundle, model digest, runtime, image IDs and source to resume. A new manifest creates a new independent evaluation. Raw answers are local-only. The runner applies a 1 GiB available-physical-RAM reserve and a 0.5 GiB emergency floor; a separate estimated 1 GiB evaluation budget (768 MiB container cap + 256 MiB provisional host/engine overhead) requires 2 GiB free before executing a candidate in Docker. Inference and container attachment sample the emergency floor at intervals of up to 0.5 s, subject to OS probe/transport overhead. A resource failure is infrastructure failure, not a candidate score. The runner waits for an empty Ollama model inventory before code execution. The estimate and actual Docker/WSL resource behavior require real-machine validation. A client cancellation is not proof that the Ollama server has stopped; if an inference fails, inspect Ollama before resuming. It never force-stops unrelated models.
+
+## Isolation and operational limits
+
+Generated code is never executed by the host Python process. Each candidate is sent over stdin to a fresh Linux container, with no host mounts, Docker socket or network, a read-only root, a limited temporary filesystem, non-root UID/GID, dropped capabilities, no-new-privileges, memory/swap/CPU/PID/file-size limits, bounded captured output, wall timeout and exact-name cleanup verification. The evaluator images must be trusted and already present. No image auto-pull, shell expansion, or model-supplied Docker arguments. Only test fixtures and a single solution are supplied to the sandbox. A Docker container is not a perfect security boundary; use a disposable dedicated VM or hardened rootless engine for stronger isolation. This experimental scorer is not adversarially robust against code attempting to tamper with its own test process. No claim that the host memory reserve is an OS-enforced quota.
+
+Current scoring uses the existing model-only protocol with single-file Python and JavaScript tasks. Future work: MBPP+, additional language adapters, actual Aider agent protocol, stronger tamper-resistant test harness, per-task hardware metrics, calibrated context/output budgets, full upstream reference-solution smoke tests, privacy-reviewed public aggregate exports, and platform validation. Do not enable automatic execution of untrusted model code within the V3.7 script.
+
+## Sources and licensing
+
+- EvalPlus: https://github.com/evalplus/evalplus/tree/v0.3.1 (Apache-2.0 project, see additional notices in LICENSE and upstream dataset terms; HumanEval+ originates in HumanEval).
+- Aider Polyglot: https://github.com/Aider-AI/polyglot-benchmark — exercise copyright and licensing belongs to the individual Exercism language tracks; retain attribution and consult their licenses.
+- MultiPL-E: https://huggingface.co/datasets/nuprl/MultiPL-E (dataset card MIT; underlying benchmark sources retain their applicable notices); https://github.com/nuprl/MultiPL-E.
+
+No datasets or reference solutions are redistributed here. License review of all dataset assets is required before any public redistribution.
+
+## Validation
+
+    python -m unittest discover -s quality/tests -v
+
+To explicitly enable real Linux-container tests after building/pulling the two images:
+
+    $env:RUN_DOCKER_TESTS = '1'
+    python -m unittest discover -s quality/tests -v
+
+CI runs mocked host tests on Windows/Linux and exercises the three adapters with controlled synthetic passing/failing programs inside restricted Docker containers on Linux. Synthetic smoke results validate mechanics only; they are not results from an Ollama model or confirmation that every upstream task is compatible. The actual downloaded datasets and real-machine execution require separate validation.
+
+### Adaptive V3.8 quality policy v2
+
+The V3.8-only path uses deterministic blocks of up to five, suspends 0/5 cohorts, prioritizes promising cohorts, and stops when the maximum possible full-cohort score is <50%. A related same-language first-block >=3/5 can justify one limited rescue. The batch checkpoint stores generated answers locally before unloading the verified owned model; code evaluation starts only after idle and reserve recovery. A resumed session reuses saved generations. Incomplete scores remain null, with exact bounds and explicit stop reasons. Legacy standalone remains sequential. Requires exclusive benchmark-controlled Ollama use; external clients cannot be controlled by the lock. Real model reuse, resource pressure and recovery remain unvalidated on the target notebook.
+
+### Expanded functional pilot
+
+`prepare.py --expanded` adds MBPP+ v0.2.0 and pinned MultiPL-E Java/TypeScript to the original three cohorts. Build `Dockerfile.java` and `Dockerfile.typescript` as `ollama-quality-java:25` and `ollama-quality-typescript:24` before evaluation. Java enables assertions (`-ea`), TypeScript must compile successfully; MBPP preserves raw dataset inputs and uses the upstream deserializer and special oracle handling inside the sandbox. Expanded bundles explicitly identify the six-cohort profile; adaptive mode requires 15 exercises in each. This is a 90-task subset, not the full approved 330-task scope. Docker image builds resolve dependencies at build time; reproducible pinned image digests and real upstream dataset smoke remain required. No automatic installs during inference.
+
+`--expanded` plus all three `--exercism-java`, `--exercism-javascript`, `--exercism-typescript` paths prepares expanded-v2 (11 cohorts). Checkouts must contain the pinned commits in exercise.py. Build `Dockerfile.exercise-node` as `ollama-quality-exercise-node:24` and the updated Java image. Reference solutions are trusted local assets only, excluded from prompts; real upstream reference validation is required before release. Single-file runtime-only subset, not the official full leaderboard protocol.
+
+`--godot` after expanded-v2 prepares expanded-v3 (13 cohorts). Vendored upstream MIT task data from 1bdd3a4858a93b9b26ab425acfce9889b940c4e8; see godot-upstream-LICENSE.txt. Build Dockerfile.godot with official 4.7.2 Linux x86_64 SHA-256 as GODOT_SHA256, tag ollama-quality-godot:4.7.2. Headless model-only first-attempt scoring, no agent retry. All 30 positive/negative controls must pass; custom mobile fixtures reuse headless harness without GUT/GdUnit4 dependency.

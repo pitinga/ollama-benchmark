@@ -1,0 +1,119 @@
+#requires -Version 7.2
+# Campaign identity, exclusive Windows locks and immutable probe evidence.
+# Caller must hold both locks throughout performance work. Never migrate
+# old V3.7 records or automatically clear an interrupted ownership journal.
+function Get-AdaptiveJsonBytes {
+    param([Parameter(Mandatory)]$Value)
+    [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $Value -Depth 60 -Compress))
+}
+function Get-AdaptiveSha256 {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+function Write-AdaptiveAtomicBytes {
+    param([string]$Path,[byte[]]$Bytes,[switch]$Replace)
+    $temp="$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $file=[IO.FileStream]::new($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {$file.Write($Bytes,0,$Bytes.Length);$file.Flush($true)} finally {$file.Dispose()}
+        [IO.File]::Move($temp,$Path,[bool]$Replace)
+    } finally {if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
+}
+function Enter-AdaptiveCampaignLocks {
+    param([Parameter(Mandatory)][string]$RepositoryRoot)
+    # Same lock order as functional Python companion. Do not break a lock.
+    # Linux flock interoperability is not verified; actual runner Windows-only.
+    if (!$IsWindows) {throw 'LOCK: integrated campaign currently requires Windows.'}
+    $locks=[Collections.Generic.List[object]]::new()
+    try {
+        foreach ($name in @('ollama-benchmark-overnight','ollama-benchmark-adaptive')) {
+            $dir=Join-Path $RepositoryRoot $name
+            $null=[IO.Directory]::CreateDirectory($dir)
+            $locks.Add([IO.FileStream]::new((Join-Path $dir 'benchmark.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None))
+        }
+        return ,$locks.ToArray()
+    } catch {
+        foreach ($lock in $locks) {$lock.Dispose()}
+        throw 'LOCK: another benchmark owns the lock, or lock path is inaccessible.'
+    }
+}
+function New-AdaptiveCampaignStore {
+    param([Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)]$Identity)
+    # Identity must bind exact hardware, Ollama version, effective profile,
+    # catalog hash, source/protocol and complete workload definition.
+    foreach ($field in @('Protocol','Hardware','OllamaVersion','CatalogSha256','SourceSha256','Workload','RuntimeProfile')) {
+        if ($null -eq $Identity.$field -or ($Identity.$field -is [string] -and [string]::IsNullOrWhiteSpace($Identity.$field))) {throw "IDENTITY: missing $field"}
+    }
+    if ($Identity.Protocol -cne '3.8' -or $Identity.CatalogSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Identity.SourceSha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'IDENTITY: invalid campaign profile.'}
+    $bytes=Get-AdaptiveJsonBytes $Identity
+    $hash=Get-AdaptiveSha256 $bytes
+    $directory=Join-Path ([IO.Path]::GetFullPath($Root)) $hash
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $null=[IO.Directory]::CreateDirectory((Join-Path $directory 'probes'))
+    $manifest=Join-Path $directory 'identity.json'
+    if (![IO.File]::Exists($manifest)) {Write-AdaptiveAtomicBytes $manifest $bytes}
+    if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ine $hash) {throw 'IDENTITY: campaign manifest changed.'}
+    $journal=Join-Path $directory 'ownership.json'
+    if ([IO.File]::Exists($journal)) {
+        $record=Get-Content -LiteralPath $journal -Raw|ConvertFrom-Json -AsHashtable
+        if ($record.Campaign -cne $hash -or $record.State -cne 'CLEARED') {throw 'OWNERSHIP: interrupted session requires explicit operator review.'}
+    }
+    [pscustomobject]@{Directory=$directory;IdentityHash=$hash;Journal=$journal}
+}
+function Set-AdaptiveOwnershipJournal {
+    param($Store,[ValidateSet('OWNED_INTENT','CLEARED','REVIEW_REQUIRED')][string]$State,$Candidate,$Probe)
+    $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
+    if (!$digest) {throw 'OWNERSHIP: invalid candidate digest.'}
+    if ([IO.File]::Exists($Store.Journal)) {
+        $previous=Get-Content -LiteralPath $Store.Journal -Raw|ConvertFrom-Json -AsHashtable
+        if ($previous.Campaign -cne $Store.IdentityHash -or $previous.State -cnotin @('CLEARED','OWNED_INTENT')) {throw 'OWNERSHIP: journal requires review.'}
+        if ($State -eq 'OWNED_INTENT' -and $previous.State -ne 'CLEARED') {throw 'OWNERSHIP: outstanding prior intent.'}
+        if ($State -ne 'OWNED_INTENT' -and ($previous.State -ne 'OWNED_INTENT' -or $previous.Model -cne $Candidate.Name -or $previous.Digest -cne $digest -or $previous.Probe -cne $Probe.Id)) {throw 'OWNERSHIP: journal identity mismatch.'}
+    } elseif ($State -ne 'OWNED_INTENT') {throw 'OWNERSHIP: missing intent.'}
+    $record=[ordered]@{Campaign=$Store.IdentityHash;State=$State;Model=$Candidate.Name;Digest=$digest;Probe=$Probe.Id;Utc=[datetime]::UtcNow.ToString('o')}
+    Write-AdaptiveAtomicBytes $Store.Journal (Get-AdaptiveJsonBytes $record) -Replace
+}
+function Get-AdaptiveProbeCheckpointIdentity {
+    param($Store,$Candidate,$Probe)
+    $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
+    if (!$digest) {throw 'CHECKPOINT: invalid model digest.'}
+    [ordered]@{Campaign=$Store.IdentityHash;Name=$Candidate.Name;Digest=$digest;Probe=$Probe}
+}
+function Invoke-AdaptiveCheckpointedProbe {
+    param($Store,$Candidate,$Probe,[Parameter(Mandatory)][scriptblock]$Measure)
+    $identity=Get-AdaptiveProbeCheckpointIdentity $Store $Candidate $Probe
+    $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity)
+    $path=Join-Path (Join-Path $Store.Directory 'probes') "$key.json"
+    if ([IO.File]::Exists($path)) {
+        $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
+        if ($record.Key -cne $key -or (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Identity)) -cne $key -or
+            $record.Measurement.Id -cne $Probe.Id -or $record.Measurement.Context -ne $Probe.Context -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Measurement)) -cne $record.MeasurementSha256) {
+            throw 'CHECKPOINT: integrity or identity mismatch; preserve evidence.'
+        }
+        return $record.Measurement
+    }
+    $measurement=& $Measure $Candidate $Probe
+    if ($null -eq $measurement -or $measurement.Id -cne $Probe.Id -or $measurement.Context -ne $Probe.Context) {throw 'CHECKPOINT: measurement identity mismatch.'}
+    # Resource/admission failure is not a reusable terminal performance
+    # result. Record only valid successful samples or completed invalid
+    # workloads; transient deferrals are re-evaluated next session.
+    if ($measurement.Status -cin @('OK','INVALID_SAMPLE')) {
+        $record=[ordered]@{Key=$key;Identity=$identity;Measurement=$measurement;MeasurementSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $measurement))}
+        Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes $record)
+    }
+    $measurement
+}
+
+function Assert-AdaptiveNoOutstandingOwnership {
+    param([Parameter(Mandatory)][string]$Root)
+    # Check ALL adaptive campaigns, not merely the newly computed identity.
+    # An interrupted server must not be bypassed by changing the catalog.
+    if (![IO.Directory]::Exists($Root)) {return}
+    foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory) {
+        $path=Join-Path $dir.FullName 'ownership.json'
+        if (![IO.File]::Exists($path)) {continue}
+        $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
+        if ($record.Campaign -cne $dir.Name -or $record.State -cne 'CLEARED') {throw "OWNERSHIP: unresolved journal in $($dir.Name); explicit review required."}
+    }
+}

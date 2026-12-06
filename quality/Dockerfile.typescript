@@ -1,0 +1,2 @@
+FROM node:24-bookworm-slim
+RUN npm install --global typescript@5.9.3 && npm cache clean --force

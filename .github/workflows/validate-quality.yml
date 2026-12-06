@@ -1,0 +1,49 @@
+name: Validate functional coding benchmarks
+on:
+  push:
+    branches: [main, 'feature/**']
+    paths: ['quality/**', '.github/workflows/validate-quality.yml']
+  pull_request:
+    paths: ['quality/**', '.github/workflows/validate-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m compileall -q quality
+      - run: python -m unittest discover -s quality/tests -v
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: docker build -f quality/Dockerfile.evalplus -t ollama-quality-evalplus:0.3.1 quality
+      - run: docker pull node:24-bookworm-slim
+      - run: docker build -f quality/Dockerfile.java -t ollama-quality-java:25 quality
+      - run: docker build -f quality/Dockerfile.typescript -t ollama-quality-typescript:24 quality
+      - run: docker build -f quality/Dockerfile.exercise-node -t ollama-quality-exercise-node:24 quality
+      - run: docker build -f quality/Dockerfile.groovy -t ollama-quality-groovy:4.0.24 quality
+      - name: Build Godot evaluator with official asset digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest=$(gh api repos/godotengine/godot-builds/releases/tags/4.7.2-stable --jq '.assets[] | select(.name == "Godot_v4.7.2-stable_linux.x86_64.zip") | .digest')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker build --build-arg GODOT_SHA256="${digest#sha256:}" -f quality/Dockerfile.godot -t ollama-quality-godot:4.7.2 quality
+      - name: Exercise supported adapters inside restricted Linux containers
+        env:
+          RUN_DOCKER_TESTS: '1'
+        run: python -m unittest discover -s quality/tests -v

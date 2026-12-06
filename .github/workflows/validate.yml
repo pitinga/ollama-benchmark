@@ -43,6 +43,66 @@ jobs:
           python --version
           & pwsh -NoProfile -File tests/Smoke.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw "Smoke tests failed: $LASTEXITCODE" }
+      - name: Run V3.8 adaptive policy tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Policy.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive policy tests failed' }
+      - name: Run V3.8 official catalog tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Catalog.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive catalog tests failed' }
+      - name: Run V3.8 hardware and scheduler tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive scheduler tests failed' }
+      - name: Run V3.8 manifest and metadata tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Metadata.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive metadata tests failed' }
+      - name: Run V3.8 adaptive qualification tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Qualification.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive qualification tests failed' }
+      - name: Run V3.8 functional handoff tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Functional.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive functional handoff tests failed' }
+      - name: Run V3.8 compression candidate tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Compression.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive compression tests failed' }
+      - name: Run V3.8 runtime tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Runtime.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive runtime tests failed' }
+      - name: Run V3.8 checkpoint tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Checkpoint.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive checkpoint tests failed' }
+      - name: Run V3.8 campaign tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Campaign.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive campaign tests failed' }
+      - name: Run V3.8 advanced profile tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive advanced profile tests failed' }
+      - name: Run V3.8 original heuristic tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Heuristic.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive heuristic tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -65,3 +125,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version parser validation failed' }
           & $exe -NoProfile -File tests/Smoke.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version behavioral tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Policy.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version adaptive policy tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Catalog.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version catalog tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version scheduler tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Metadata.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version metadata tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Qualification.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version qualification tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Functional.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version functional handoff tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Compression.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version compression tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Runtime.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version runtime tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Checkpoint.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version checkpoint tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Campaign.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version campaign tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version advanced profile tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Heuristic.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version heuristic tests failed' }

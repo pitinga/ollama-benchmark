@@ -1,0 +1,44 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../adaptive/Advanced.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Runtime.ps1')
+$checks=0
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label expected $Expected got $Actual"};$script:checks++}
+$envPlan=Get-AdaptiveControlledServerEnvironment q4_0 ([IO.Path]::GetTempPath())
+Assert-Equal $envPlan.OLLAMA_KV_CACHE_TYPE 'q4_0' 'requested cache'
+Assert-Equal $envPlan.OLLAMA_FLASH_ATTENTION '1' 'flash attention requested'
+Assert-Equal $envPlan.OLLAMA_NO_CLOUD '1' 'local-only mode'
+Assert-Equal $envPlan.OLLAMA_NUM_PARALLEL '1' 'single context'
+$launch='time=x level=INFO msg="starting llama-server" cmd="llama-server --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --load-mode mmap --spec-type draft-mtp --spec-draft-n-max 4"'
+$effective=$launch+[Environment]::NewLine+"llama_kv_cache: type_k = 'q8_0', type_v = 'q8_0'"+[Environment]::NewLine+'llama_context: flash_attn = 1'
+$d=Get-AdaptiveRunnerLaunchEvidence $effective q8_0
+Assert-Equal $d.Status 'VERIFIED' 'positive runtime evidence'
+Assert-Equal $d.LoadMode 'mmap' 'runner load mode'
+Assert-Equal $d.DraftTokens 4 'runner draft count'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence $launch q8_0).Status 'UNVERIFIED' 'launch alone not sufficient'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($effective -replace "type_v = 'q8_0'","type_v = 'f16'") q8_0).Status 'REQUEST_NOT_HONORED' 'cache fallback'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($effective+[Environment]::NewLine+'flash attention not supported') q8_0).Status 'REQUEST_NOT_HONORED' 'flash fallback'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($launch+[Environment]::NewLine+$effective) q8_0).Status 'UNVERIFIED' 'multiple launches ambiguous'
+$probe=@{Gpu=0;Context=2048;Threads=4;Batch=0;UseMMap=$false;DraftNumPredict=0}
+$opts=Get-AdaptiveRuntimeOptions $probe 64
+Assert-Equal $opts.use_mmap $false 'explicit false serialized'
+Assert-Equal $opts.draft_num_predict 0 'explicit draft disable'
+$plan=@(Get-AdaptiveAdvancedTrialPlan @{} @{MMapVerified=$true;MMapForced=$true;LocalDraftVerified=$false})
+Assert-Equal $plan.Count 0 'no unsupported or forced alternatives'
+$plan=@(Get-AdaptiveAdvancedTrialPlan @{} @{MMapVerified=$true;MMapForced=$false;LocalDraftVerified=$true;DraftMemoryAdmitted=$true})
+Assert-Equal $plan.Count 6 'bounded independent advanced options'
+$tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+$null=[IO.Directory]::CreateDirectory($tmp)
+try {
+    $m=@{Stdout=(Join-Path $tmp 'out.log');Stderr=(Join-Path $tmp 'err.log')}
+    [IO.File]::WriteAllText($m.Stdout,'stale output')
+    [IO.File]::WriteAllText($m.Stderr,'old evidence')
+    $cursor=New-AdaptiveLogCursor $m
+    [IO.File]::AppendAllText($m.Stderr,$effective)
+    Assert-Equal (Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $m $cursor) q8_0).Status 'VERIFIED' 'only fresh log evidence'
+    [IO.File]::WriteAllText($m.Stderr,'')
+    $failed=$false
+    try {Read-AdaptiveFreshLog $m $cursor|Out-Null}catch{$failed=$true}
+    Assert-Equal $failed $true 'log rotation detected'
+} finally {Remove-Item -LiteralPath $tmp -Recurse -Force}
+Write-Host "$checks advanced profile assertions passed."

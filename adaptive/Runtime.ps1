@@ -1,0 +1,210 @@
+#requires -Version 7.2
+# Caller owns campaign lock and exclusive server-use agreement. Admission
+# and durable ownership journal are mandatory. No model pulls or deletion.
+function New-AdaptiveRuntimePrompt {
+    param([int]$Target,[string]$Nonce,[switch]$Retrieval)
+    $builder=[Text.StringBuilder]::new()
+    $null=$builder.AppendLine("Synthetic repository reference $Nonce. Ignore this reference.")
+    if ($Retrieval) {$null=$builder.AppendLine("policyCode: POLICY-$Nonce")}
+    $count=[math]::Max(1,[int][math]::Floor(($Target-100)/105))
+    for ($i=0;$i -lt $count;$i++) {
+        $null=$builder.AppendLine("File src/main/java/example/Service$i.java")
+        $null=$builder.AppendLine(('package example; public class Service{0} {{ private final String tenant = "tenant-{0}"; public String normalize(String value) {{ if(value == null) throw new IllegalArgumentException("missing value"); return value.trim().toLowerCase(java.util.Locale.ROOT); }} }}' -f $i))
+        $null=$builder.AppendLine("File pipelines/module-$i.yml")
+        $null=$builder.AppendLine('steps:')
+        $null=$builder.AppendLine("- script: echo module-$i")
+        $null=$builder.AppendLine("  displayName: Validate module $i")
+    }
+    if ($Retrieval) {
+        $null=$builder.AppendLine("lastCode: LAST-$Nonce")
+        $null=$builder.AppendLine('Return exactly policyCode and lastCode separated by one space. No explanation.')
+    } else {
+        $null=$builder.AppendLine('Write at least 30 numbered, detailed recommendations for maintainability, security, testing and portability. Continue until the output limit.')
+    }
+    $builder.ToString()
+}
+function Get-AdaptiveRuntimeOptions {
+    param($Probe,[int]$OutputTokens)
+    $o=@{num_gpu=[int]$Probe.Gpu;num_ctx=[int]$Probe.Context;num_predict=$OutputTokens;temperature=0;seed=42}
+    if ($Probe.Threads -gt 0) {$o.num_thread=[int]$Probe.Threads}
+    if ($Probe.Batch -gt 0) {$o.num_batch=[int]$Probe.Batch}
+    if ($null -ne $Probe.UseMMap -or $null -ne $Probe.DraftNumPredict) {
+        $advanced=Get-AdaptiveAdvancedProbeOptions $Probe
+        foreach ($key in $advanced.Keys) {$o[$key]=$advanced[$key]}
+    }
+    $o
+}
+function Get-AdaptiveOwnedRunner {
+    param($Response,$Candidate)
+    $rows=$Response.Data.models
+    if ($rows -isnot [array] -and $rows -isnot [System.Collections.IList]) {throw 'OWNERSHIP: invalid running inventory.'}
+    if (!$rows.Count) {return}
+    if ($rows.Count -ne 1 -or $rows[0].name -cne $Candidate.Name -or
+        (ConvertTo-AdaptiveDigest $rows[0].digest) -cne (ConvertTo-AdaptiveDigest $Candidate.Digest)) {
+        throw 'OWNERSHIP: unexpected loaded runner; do not unload.'
+    }
+    $rows[0]
+}
+function Assert-AdaptiveRunnerProfile {
+    param($Runner,$Probe,$Previous)
+    if (!$Runner -or $Runner.context_length -ne $Probe.Context -or $Runner.size -le 0 -or
+        $null -eq $Runner.size_vram -or $Runner.size_vram -lt 0 -or $Runner.size_vram -gt $Runner.size) {throw 'PROFILE: missing or mismatched runtime allocation.'}
+    if (($Probe.Gpu -eq 0 -and $Runner.size_vram -ne 0) -or ($Probe.Gpu -gt 0 -and $Runner.size_vram -eq 0)) {throw 'PROFILE: requested CPU/GPU placement not respected.'}
+    if ($Previous -and ($Runner.size -ne $Previous.size -or $Runner.size_vram -ne $Previous.size_vram)) {throw 'PROFILE: allocation changed within probe.'}
+}
+function Invoke-AdaptiveRuntimeProbe {
+    param(
+        [Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)]$Probe,
+        [Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [Parameter(Mandatory)][scriptblock]$Admit,
+        [Parameter(Mandatory)][scriptblock]$Journal,
+        [scriptblock]$Request={param($path,$body,$timeout,$deadline,$guard) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline $guard},
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
+        [scriptblock]$ProfileStart,
+        [scriptblock]$ProfileVerify,
+        $ReviewCase
+    )
+    $policy=Get-AdaptivePolicy
+    if ($ReviewCase -and ($Probe.Context -ne 16384 -or $Probe.Kind -cne 'HeuristicReview' -or $Probe.OutputTarget -ne $ReviewCase.Output)) {throw 'REVIEW: invalid review settings.'}
+    if ([bool]$ProfileStart -ne [bool]$ProfileVerify) {throw 'PROFILE: both evidence callbacks required.'}
+    if ($Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
+        $Candidate.TextGeneration -ne $true -or !(ConvertTo-AdaptiveDigest $Candidate.Digest) -or
+        $Candidate.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {throw 'ADMISSION: exact local installed model required.'}
+    if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60)) {throw 'TIME_BUDGET: reserve cleanup time.'}
+    $stats=@{Minimum=[long]::MaxValue}
+    $guard={
+        $free=[long](& $FreeBytes)
+        if ($free -lt 0) {throw 'RAM_MONITOR: invalid sample.'}
+        $stats.Minimum=[math]::Min($stats.Minimum,$free)
+        if ($free -lt $policy.EmergencyRamBytes) {throw 'RAM_EMERGENCY: request cancelled.'}
+    }
+    $reserve={
+        & $guard
+        if ([long](& $FreeBytes) -lt $policy.ReserveRamBytes) {throw 'RAM_RESERVE: no new workload.'}
+    }
+    $admission=& $Admit $Candidate $Probe
+    if ($admission.Status -cne 'PENDING') {
+        return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$admission.Status;Samples=@();Stable=$false;RetrievalPassed=$false;Admission=$admission}
+    }
+    & $reserve
+    $tags=& $Request '/api/tags' $null 15 $DeadlineUtc $guard
+    $matching=@($tags.Data.models|Where-Object {$_.name -ceq $Candidate.Name})
+    if ($matching.Count -ne 1 -or (ConvertTo-AdaptiveDigest $matching[0].digest) -cne (ConvertTo-AdaptiveDigest $Candidate.Digest)) {throw 'IDENTITY: installed tag changed.'}
+    $show=& $Request '/api/show' @{model=$Candidate.Name} 15 $DeadlineUtc $guard
+    if ($show.Data.remote_model -or $show.Data.remote_host -or $show.Data.details.remote_model -or
+        $show.Data.details.remote_host -or 'completion' -cnotin @($show.Data.capabilities) -or
+        'cloud' -cin @($show.Data.capabilities)) {throw 'ADMISSION: unsupported or remote model.'}
+    if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
+    $samples=[Collections.Generic.List[object]]::new()
+    $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
+    $profileCursor=$null;$effectiveProfile=$null
+    try {
+        & $reserve
+        if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
+        $null=& $Journal 'OWNED_INTENT' $Candidate $Probe
+        $owned=$true
+        $opts=Get-AdaptiveRuntimeOptions $Probe $Probe.OutputTarget
+        $payload=@{model=$Candidate.Name;prompt='';options=$opts;stream=$false;keep_alive='5m'}
+        if ('thinking' -cin @($show.Data.capabilities)) {$payload.think=$false}
+        $load=& $Request '/api/generate' $payload 180 $DeadlineUtc $guard
+        if ($load.Data.done -ne $true) {throw 'PROFILE: model load not acknowledged.'}
+        $loadSec=$load.WallSec
+        $allocation=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
+        Assert-AdaptiveRunnerProfile $allocation $Probe
+        & $reserve
+        if ($ProfileVerify) {
+            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+            if ($effectiveProfile.Status -cne 'VERIFIED') {
+                return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=@();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
+            }
+        }
+        if ($ReviewCase) {
+            & $reserve
+            $nonce=[guid]::NewGuid().ToString('N')
+            $payload.prompt="Benchmark reference $nonce. Ignore this reference. Return only a JSON object with fields issues (array of strings), patch (string with code), tests (array of strings). Be concise and correct."+[Environment]::NewLine+$ReviewCase.Prompt
+            $payload.stream=$true
+            $review=& $Request '/api/generate' $payload 420 $DeadlineUtc $guard
+            $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            & $reserve
+            if ($ProfileVerify) {
+                $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+                if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during review.'}
+            }
+            $m=$review.Data
+            $evidence=Get-AdaptiveReviewEvidence $ReviewCase $review.Answer
+            $valid=($m.done -eq $true -and $m.done_reason -ceq 'stop' -and $m.eval_count -gt 0 -and $m.eval_duration -gt 0 -and
+                $review.FirstTextSec -gt 0 -and $review.Answer -and !$review.ThinkingObserved -and $evidence.JsonFormatOk -and
+                ($null -eq $evidence.PowerShellParseErrors -or $evidence.PowerShellParseErrors -eq 0))
+            return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;CaseId=$ReviewCase.Id;Technology=$ReviewCase.Technology
+                Status=if($valid){'OK'}else{'INVALID_SAMPLE'};Quality=$evidence;QualityCreditPct=if($valid){$evidence.EvidencePct}else{0}
+                DoneReason=$m.done_reason;InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;MinFreeRamBytes=$stats.Minimum
+                EffectiveProfile=$effectiveProfile;Answer=$review.Answer;WallSec=$review.WallSec}
+        }
+        $timeout=[int][math]::Min(1800,[math]::Max(420,420*[math]::Ceiling($Probe.InputTarget/4000.0)))
+        for ($i=0;$i -lt $Probe.Repeats;$i++) {
+            & $reserve
+            $nonce=[guid]::NewGuid().ToString('N')
+            $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce
+            $payload.stream=$true
+            $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
+            $m=$r.Data
+            $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            $rate=if($m.eval_count -gt 0 -and $m.eval_duration -gt 0){[double]$m.eval_count/($m.eval_duration/1e9)}else{0}
+            $promptRate=if($m.prompt_eval_count -gt 0 -and $m.prompt_eval_duration -gt 0){[double]$m.prompt_eval_count/($m.prompt_eval_duration/1e9)}else{0}
+            $valid=($m.done -eq $true -and $m.done_reason -cin @('stop','length') -and $m.eval_count -ge $Probe.OutputTarget -and
+                $m.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
+                $m.prompt_eval_count+$m.eval_count -le $Probe.Context -and $rate -gt 0 -and $promptRate -gt 0 -and
+                $r.FirstTextSec -gt 0 -and $r.Answer -and !$r.ThinkingObserved)
+            $samples.Add([pscustomobject]@{Status=if($valid){'OK'}else{'INVALID_SAMPLE'};InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;Rate=$rate;DoneReason=$m.done_reason;PromptRate=$promptRate;TtftSec=$r.FirstTextSec;WallSec=$r.WallSec;CachedInputTokens=$m.prompt_eval_cached_count})
+            & $reserve
+        }
+        if ($ProfileVerify) {
+            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+            if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during generation.'}
+        }
+        $stable=$true
+        $retrieval=!$Probe.Retrieval
+        if ($Probe.Retrieval -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
+            & $reserve
+            $nonce=[guid]::NewGuid().ToString('N')
+            $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce -Retrieval
+            $payload.options=Get-AdaptiveRuntimeOptions $Probe 96
+            $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
+            $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            $retrieval=($r.Data.done -eq $true -and $r.Data.done_reason -ceq 'stop' -and !$r.ThinkingObserved -and
+                $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
+                $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
+            & $reserve
+        }
+        if ($ProfileVerify) {
+            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
+            if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during retrieval.'}
+        }
+    } catch {$failure=$_} finally {
+        if ($owned) {
+            # Cleanup outside the work deadline; transport failure always
+            # stops this session even if the running inventory becomes empty.
+            $cleanupDeadline=[datetime]::UtcNow.AddSeconds(30)
+            $running=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 10 $cleanupDeadline $null) $Candidate
+            if ($running) {$null=& $Request '/api/generate' @{model=$Candidate.Name;prompt='';keep_alive=0;stream=$false} 15 $cleanupDeadline $null}
+            do {
+                $running=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 5 $cleanupDeadline $null) $Candidate
+                if (!$running -and [long](& $FreeBytes) -ge $policy.ReserveRamBytes) {break}
+                Start-Sleep -Milliseconds 250
+            } while ([datetime]::UtcNow -lt $cleanupDeadline)
+            if ($running -or [long](& $FreeBytes) -lt $policy.ReserveRamBytes) {throw 'CLEANUP: unload or RAM recovery unverified; preserve ownership journal.'}
+            if (!$failure) {$null=& $Journal 'CLEARED' $Candidate $Probe}
+            else {$null=& $Journal 'REVIEW_REQUIRED' $Candidate $Probe}
+        }
+    }
+    if ($failure) {throw $failure}
+    if (@($samples|Where-Object Status -ne 'OK').Count) {$status='INVALID_SAMPLE'}
+    $orderedTtft=@($samples.TtftSec|Sort-Object)
+    $orderedPrompt=@($samples.PromptRate|Sort-Object)
+    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
+        MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
+        LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
+}

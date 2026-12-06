@@ -55,6 +55,10 @@ V3.7 also creates hardware.json, candidate-plan.json for fresh campaigns, and an
 
 Historical measurements: [Intel Core i7-1265U baseline](docs/results/2026-12-04-iris-xe.md) and [V3.4 overnight campaign, preliminary results and recovery status](HANDOFF.md#32-legacy-overnight-campaign-v34).
 
+## V3.8 development (not released)
+
+The adaptive implementation is being developed in PR #3. The experimental [functional adapters](quality/README.md) from PR #2 are included for development and CI; they are not yet an approved V3.8 execution workflow. The existing V3.7 instructions above remain unchanged.
+
 ## CI and development
 
 CI parses all PowerShell scripts and runs static analysis and deterministic tests on Windows. The mock HTTP fixture covers streaming, successful load/unload, checkpoint identity/reuse and corruption, report creation, structural quality validation, malformed/incomplete responses, HTTP errors and cancellation, retries, download-budget accounting, deadline during HTTP inference, multi-session resume, server outages, concurrent external model cleanup, strict speed/quality scoring, malformed stream retries, missing-model resume caching (including NDJSON variants and negative cases), HTTP status classification and wrapped exceptions, zero-eligible completion, pull inactivity/progress, and resource guards. CI tests both its default PowerShell version and the exact 7.7.0 target. These checks use no Ollama installation or model downloads. They do not establish performance or driver compatibility on the target computer.
@@ -70,3 +74,7 @@ The hardware benchmark is deliberately not executed on hosted CI runners.
 Independent static reviews and design decisions: [review history](docs/review/).
 
 See [HANDOFF.md](HANDOFF.md) for the agreed roadmap (functional code tests, hardware-aware catalog, recommendations, community dataset, advanced agent benchmarks and platform portability), current validation status, and explicit gaps.
+
+### V3.8 development branch
+
+An installed-only adaptive pilot entry is under development in Ollama-Benchmark-Adaptive.ps1. It is not the released benchmark and must not be used before CI and safety review. It requires explicit pilot/exclusive server-use acknowledgement; no downloads, no model deletion, no persistent Ollama setting changes. Remote catalog, advanced profiles, full quality coverage and live validation remain pending. The V3.7 instructions above remain historical.
