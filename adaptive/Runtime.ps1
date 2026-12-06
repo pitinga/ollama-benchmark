@@ -67,6 +67,7 @@ function Invoke-AdaptiveRuntimeProbe {
     $policy=Get-AdaptivePolicy
     if ($ReviewCase -and ($Probe.Context -ne 16384 -or $Probe.Kind -cne 'HeuristicReview' -or $Probe.OutputTarget -ne $ReviewCase.Output)) {throw 'REVIEW: invalid review settings.'}
     if ([bool]$ProfileStart -ne [bool]$ProfileVerify) {throw 'PROFILE: both evidence callbacks required.'}
+    if (($null -ne $Probe.UseMMap -or $null -ne $Probe.DraftNumPredict) -and !$ProfileVerify) {throw 'PROFILE: advanced probe requires effective evidence.'}
     if ($Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
         $Candidate.TextGeneration -ne $true -or !(ConvertTo-AdaptiveDigest $Candidate.Digest) -or
         $Candidate.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {throw 'ADMISSION: exact local installed model required.'}

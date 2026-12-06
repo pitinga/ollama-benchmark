@@ -92,7 +92,8 @@ function New-AdaptiveReport {
                 TTFTSec=if($valid){Get-AdaptiveReportedNumber $m[0].MedianTtftSec -Positive}else{$null}
                 FreeRamGiB=if($valid -and $null -ne $m[0].MinFreeRamBytes){Get-AdaptiveReportedNumber ($m[0].MinFreeRamBytes/1GB)}else{$null}
                 GpuLayers=if($valid){$rung.BestSettings.Gpu}else{$null};Threads=if($valid){$rung.BestSettings.Threads}else{$null}
-                Batch=if($valid){$rung.BestSettings.Batch}else{$null};Probes=$rung.ProbeCount}
+                Batch=if($valid){$rung.BestSettings.Batch}else{$null};MMapRequested=if($valid){$rung.BestSettings.UseMMap}else{$null}
+                MMapEffective=if($valid -and $m[0].EffectiveProfile.Status -ceq 'VERIFIED'){$m[0].EffectiveProfile.MMapEnabled}else{$null};Probes=$rung.ProbeCount}
         })
         $elapsed=$null
         if ($q -and $q.Measurements.Count) {

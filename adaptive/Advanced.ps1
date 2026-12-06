@@ -20,12 +20,12 @@ function Get-AdaptiveControlledServerEnvironment {
 }
 function Get-AdaptiveRunnerLaunchEvidence {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$FreshLog,
-        [ValidateSet('q8_0','q4_0')][string]$RequestedCache)
+        [ValidateSet('q8_0','q4_0')][string]$RequestedCache,$Probe)
     # Caller must supply only fresh logs from the owned server and this
     # probe, after confirmed idle. Do not trust old/server-config lines.
     $launches=@($FreshLog -split '\r?\n'|Where-Object {$_ -match 'msg="starting llama-server"'})
     $out=[ordered]@{Status='UNVERIFIED';LaunchCount=$launches.Count;RequestedCache=$RequestedCache
-        LaunchCache=$null;EffectiveKvCache=$null;FlashAttention=$null;LoadMode=$null;DraftTokens=$null;SpecType=$null}
+        LaunchCache=$null;EffectiveKvCache=$null;FlashAttention=$null;LoadMode=$null;MMapEnabled=$null;MMapForced=$null;DraftTokens=$null;SpecType=$null}
     if ($launches.Count -ne 1) {return $out}
     $launch=$launches[0]
     $k=[regex]::Match($launch,'(?:^|\s)--cache-type-k\s+(q8_0|q4_0|f16)(?=\s|["]|$)')
@@ -35,6 +35,10 @@ function Get-AdaptiveRunnerLaunchEvidence {
     $draft=[regex]::Match($launch,'(?:^|\s)--spec-draft-n-max\s+(\d+)(?=\s|["]|$)')
     $spec=[regex]::Match($launch,'(?:^|\s)--spec-type\s+(draft-mtp|draft-eagle3)(?=\s|["]|$)')
     if ($mode.Success) {$out.LoadMode=$mode.Groups[1].Value}
+    # Actual tensor-loader diagnostic, not just the requested launch arguments.
+    $mmapValues=@([regex]::Matches($FreshLog,'(?im)\bload_tensors:[^\r\n]*\bmmap\s*=\s*(true|false|1|0)\b')|ForEach-Object {$_.Groups[1].Value -in @('true','1')}|Select-Object -Unique)
+    if ($mmapValues.Count -eq 1) {$out.MMapEnabled=[bool]$mmapValues[0]}
+    if ($null -ne $out.MMapEnabled) {$out.MMapForced=($out.LoadMode -in @('mmap','dio'))}
     if ($draft.Success) {$out.DraftTokens=[int]$draft.Groups[1].Value}
     if ($spec.Success) {$out.SpecType=$spec.Groups[1].Value}
     if ($k.Success -and $v.Success -and $k.Groups[1].Value -ceq $v.Groups[1].Value) {$out.LaunchCache=$k.Groups[1].Value}
@@ -56,6 +60,11 @@ function Get-AdaptiveRunnerLaunchEvidence {
     if ($actual.Count -and @($actual|Where-Object {$_ -cne $RequestedCache}).Count) {$out.Status='REQUEST_NOT_HONORED';return $out}
     if ($actual.Count -ge 2 -and $FreshLog -match '(?im)\bflash_attn\s*=\s*(?:1|true|enabled|on)\b') {
         $out.EffectiveKvCache=$RequestedCache;$out.FlashAttention=$true;$out.Status='VERIFIED'
+        if ($null -ne $Probe.UseMMap) {
+            if ($null -eq $out.MMapEnabled) {$out.Status='UNVERIFIED'}
+            elseif ($out.MMapEnabled -ne $Probe.UseMMap) {$out.Status='REQUEST_NOT_HONORED'}
+            elseif (!$Probe.UseMMap -and $out.LoadMode -cne 'none') {$out.Status='REQUEST_NOT_HONORED'}
+        }
     }
     $out
 }
@@ -148,4 +157,21 @@ function Read-AdaptiveFreshLog {
         } finally {$stream.Dispose()}
     }
     $parts -join [Environment]::NewLine
+}
+
+# Ollama v0.40.21 passes --load-mode none for use_mmap=false; explicit true
+# does not force mmap. Vulkan integrated-GPU load mode may be forced.
+# Therefore compare observed default mmap against explicit disable, not
+# pretend true is an independent backend mode. Unknown evidence means skip.
+function Get-AdaptiveMMapTrial {
+    param([Parameter(Mandatory)]$Baseline)
+    $evidence=$Baseline.Measurement.EffectiveProfile
+    if ($Baseline.Measurement.Status -cne 'OK' -or $evidence.Status -cne 'VERIFIED' -or
+        $evidence.MMapEnabled -isnot [bool] -or $evidence.MMapForced -ne $false) {return}
+    if ($null -eq $Baseline.Probe.UseMMap -and $evidence.MMapEnabled -eq $true) {
+        return [pscustomobject]@{Available=$true;UseMMap=$false}
+    }
+    if ($Baseline.Probe.UseMMap -eq $false -and $evidence.MMapEnabled -eq $false -and $evidence.LoadMode -ceq 'none') {
+        return [pscustomobject]@{Available=$true;UseMMap=$null}
+    }
 }

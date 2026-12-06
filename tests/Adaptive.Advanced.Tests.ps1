@@ -15,6 +15,20 @@ $d=Get-AdaptiveRunnerLaunchEvidence $effective q8_0
 Assert-Equal $d.Status 'VERIFIED' 'positive runtime evidence'
 Assert-Equal $d.LoadMode 'mmap' 'runner load mode'
 Assert-Equal $d.DraftTokens 4 'runner draft count'
+Assert-Equal ($null -eq $d.MMapEnabled) $true 'launch mode alone not effective mmap evidence'
+$forced=Get-AdaptiveRunnerLaunchEvidence ($effective+"`nload_tensors: loading model tensors (mmap = true, direct_io = false)") q8_0
+Assert-Equal $forced.MMapEnabled $true 'tensor loader evidence'
+Assert-Equal $forced.MMapForced $true 'forced mmap not tunable'
+$normalLog=($effective -replace ' --load-mode mmap','')+"`nload_tensors: loading model tensors (mmap = true, direct_io = false)"
+$normal=Get-AdaptiveRunnerLaunchEvidence $normalLog q8_0
+Assert-Equal (Get-AdaptiveMMapTrial @{Probe=@{};Measurement=@{Status='OK';EffectiveProfile=$normal}}).UseMMap $false 'verified default mmap can be disabled'
+Assert-Equal ($null -eq (Get-AdaptiveMMapTrial @{Probe=@{};Measurement=@{Status='OK';EffectiveProfile=$forced}})) $true 'forced mode skipped'
+$offLog=($effective -replace ' --load-mode mmap',' --load-mode none')+"`nload_tensors: loading model tensors (mmap = false, direct_io = false)"
+$off=Get-AdaptiveRunnerLaunchEvidence $offLog q8_0 -Probe @{UseMMap=$false}
+Assert-Equal $off.Status 'VERIFIED' 'disabled mmap effective'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence $normalLog q8_0 -Probe @{UseMMap=$false}).Status 'REQUEST_NOT_HONORED' 'mmap fallback rejected'
+Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($effective -replace ' --load-mode mmap',' --load-mode none') q8_0 -Probe @{UseMMap=$false}).Status 'UNVERIFIED' 'missing actual mmap evidence'
+Assert-Equal (Get-AdaptiveMMapTrial @{Probe=@{UseMMap=$false};Measurement=@{Status='OK';EffectiveProfile=$off}}).Available $true 'return to default can be tested'
 Assert-Equal (Get-AdaptiveRunnerLaunchEvidence $launch q8_0).Status 'UNVERIFIED' 'launch alone not sufficient'
 Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($effective -replace "type_v = 'q8_0'","type_v = 'f16'") q8_0).Status 'REQUEST_NOT_HONORED' 'cache fallback'
 Assert-Equal (Get-AdaptiveRunnerLaunchEvidence ($effective+[Environment]::NewLine+'flash attention not supported') q8_0).Status 'REQUEST_NOT_HONORED' 'flash fallback'

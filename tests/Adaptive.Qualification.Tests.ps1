@@ -3,6 +3,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../adaptive/Policy.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Scheduler.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Qualification.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Advanced.ps1')
 $script:Checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
 function New-TestMeasurement($Probe,[double]$Rate,[bool]$Retrieval=$true,[bool]$ShortInput=$false,[string]$Status='OK') {
@@ -114,4 +115,25 @@ Assert-Equal $d.StopReason 'MODEL_CONTEXT_LIMIT' 'no unsupported rung'
 $c.MaxContext=1024
 $d=Invoke-AdaptiveModelQualification $c 12 -Measure {throw 'must not measure'}
 Assert-Equal $d.Status 'UNSUPPORTED_PROFILE' 'unsupported 2K context'
+# Only an observed default mmap mode can be varied in the controlled pilot.
+$c.MaxContext=4096
+$d=Invoke-AdaptiveModelQualification $c 12 -EnableVerifiedMMap -Measure {
+    param($candidate,$probe)
+    $explicit=$probe.UseMMap -eq $false
+    $m=New-TestMeasurement $probe $(if($explicit){12}else{9})
+    $m.EffectiveProfile=@{Status='VERIFIED';MMapEnabled=(!$explicit);MMapForced=$false;LoadMode=if($explicit){'none'}else{$null}}
+    $m
+}
+Assert-Equal $d.MaximumQualifiedContext 4096 'mmap rescue enables next rung'
+Assert-Equal $d.ContextResults[0].BestSettings.UseMMap $false 'mmap disabled winner'
+Assert-Equal ($d.Probes|Where-Object Id -eq 'context-4096').UseMMap $false 'winning mmap carried into next rung'
+Assert-Equal (@($d.ContextResults|Where-Object TuningAttempts -gt 8).Count) 0 'advanced alternatives inside original budget'
+$d=Invoke-AdaptiveModelQualification $c 12 -EnableVerifiedMMap -Measure {
+    param($candidate,$probe)
+    $m=New-TestMeasurement $probe 9
+    $m.EffectiveProfile=@{Status='VERIFIED';MMapEnabled=$true;MMapForced=$true;LoadMode='mmap'}
+    $m
+}
+Assert-Equal (@($d.Probes|Where-Object {$null -ne $_.UseMMap}).Count) 0 'forced mmap never varied'
+Assert-Equal (@($d.ContextResults[0].SkippedAlternatives|Where-Object Reason -eq 'MMAP_UNVERIFIED_OR_FORCED').Count) 1 'skip documented'
 Write-Host "$script:Checks adaptive ladder assertions passed."

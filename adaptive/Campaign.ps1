@@ -93,7 +93,7 @@ function Get-AdaptivePilotServerIdentity {
 function Invoke-AdaptivePerformanceCampaign {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure,
-        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized)
+        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap)
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
@@ -130,7 +130,7 @@ function Invoke-AdaptivePerformanceCampaign {
         }
         if (!$candidate) {break}
         $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $campaignEvidenceStore $c $p $campaignMeasureService}
-        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback
+        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap
         $candidate.Status=$qualification.Status
         $candidate.QualityEligible=$qualification.QualityEligible
         $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext

@@ -3,15 +3,20 @@
 # enforce exact digest/options, resource admission, deadline, ownership,
 # checkpoints and cancellation. No generated code executes in this module.
 function New-AdaptiveProbe {
-    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0)
+    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null)
     $screen=($Context -eq 2048)
-    [pscustomobject]@{
+    $probe=[ordered]@{
         Id=$Id;Gpu=$Gpu;Threads=$Threads;Context=$Context;Batch=$Batch
         Kind=if($screen){'Screen'}else{'Context'}
         InputTarget=if($screen){512}else{[int][math]::Floor($Context*0.65)}
         OutputTarget=if($screen){64}else{192}
         Repeats=2;Retrieval=(!$screen);Thinking=$false
     }
+    if ($null -ne $UseMMap) {
+        if ($UseMMap -isnot [bool]) {throw 'PROFILE: invalid mmap probe option.'}
+        $probe.UseMMap=$UseMMap
+    }
+    [pscustomobject]$probe
 }
 function Get-AdaptiveContextDecision {
     param([Parameter(Mandatory)]$Probe,[Parameter(Mandatory)]$Measurement)
@@ -22,6 +27,8 @@ function Get-AdaptiveContextDecision {
         if ($sample.Status -cne 'OK' -or $sample.InputTokens -lt [math]::Floor($Probe.InputTarget*0.8) -or
             $sample.OutputTokens -lt $Probe.OutputTarget -or $sample.DoneReason -cnotin @('stop','length')) {$valid=$false}
     }
+    if ($null -ne $Probe.UseMMap -and ($Measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
+        $Measurement.EffectiveProfile.MMapEnabled -isnot [bool] -or $Measurement.EffectiveProfile.MMapEnabled -ne $Probe.UseMMap)) {$valid=$false}
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
     $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context
     $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
@@ -56,9 +63,9 @@ function Get-AdaptiveMarginalObservation {
     # or noisy sample. This is speed-oriented search prioritization, not
     # proof that an unmeasured configuration is dominated.
     $fields=switch ($LeverGroup) {
-        'gpu' {@('Threads','Batch')}
-        'threads' {@('Gpu','Batch')}
-        'batch' {@('Gpu','Threads')}
+        'gpu' {@('Threads','Batch','UseMMap')}
+        'threads' {@('Gpu','Batch','UseMMap')}
+        'batch' {@('Gpu','Threads','UseMMap')}
         default {return $null}
     }
     foreach ($field in $fields) {if ($Baseline.Probe.$field -ne $Trial.Probe.$field) {return $null}}
@@ -96,7 +103,7 @@ function Invoke-AdaptiveModelQualification {
         [Parameter(Mandatory)]$Candidate,
         [Parameter(Mandatory)][int]$LogicalCpus,
         [Parameter(Mandatory)][scriptblock]$Measure,
-        [switch]$GpuAvailable
+        [switch]$GpuAvailable,[switch]$EnableVerifiedMMap
     )
     $policy=Get-AdaptivePolicy
     $maxContext=[int]$Candidate.MaxContext
@@ -112,8 +119,8 @@ function Invoke-AdaptiveModelQualification {
         $seeds=if ($ctx -eq 2048) {$initial}else{@($previous.Probe)}
         foreach ($seed in $seeds) {
             $id=if($ctx -eq 2048){$seed.Id}else{"context-$ctx"}
-            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch
-            $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)")
+            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap
+            $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
         }
@@ -124,24 +131,32 @@ function Invoke-AdaptiveModelQualification {
         # Each lever changes one setting around the current best measurement.
         # At a proven sub-floor higher rung, do not spend more work; at 2K
         # allow up to two confirmation/rescue probes before branch pruning.
-        foreach ($lever in @('threads-auto','gpu-hybrid-mid','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')) {
+        $levers=@('threads-auto','gpu-hybrid-mid','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')
+        if ($EnableVerifiedMMap) {$levers=@('threads-auto','gpu-hybrid-mid','mmap-toggle','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')}
+        foreach ($lever in $levers) {
             $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
             $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
             $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
             if ($confirmedLow -and ($ctx -ne 2048 -or $attempts -ge $policy.BelowFloorConfirmationMaxAlternatives)) {break}
             if ($attempts -ge $policy.RungTuningMaxAlternatives) {break}
             $best=Get-AdaptiveRungBest $rows.ToArray()
-            $g=$best.Probe.Gpu;$threads=$best.Probe.Threads;$batch=$best.Probe.Batch
+            $g=$best.Probe.Gpu;$threads=$best.Probe.Threads;$batch=$best.Probe.Batch;$mmap=$best.Probe.UseMMap
             $group=($lever -split '-')[0]
             $key=switch ($group) {
-                'gpu' {"gpu/$threads/$batch"}
-                'threads' {"threads/$g/$batch"}
-                'batch' {"batch/$g/$threads"}
+                'gpu' {"gpu/$threads/$batch/$mmap"}
+                'threads' {"threads/$g/$batch/$mmap"}
+                'batch' {"batch/$g/$threads/$mmap"}
+                'mmap' {"mmap/$g/$threads/$batch"}
             }
             if ($best.Decision.ContextQualified -and $best.Decision.MinimumRate -ge ($policy.QualityMinTokensPerSecond*(1+$policy.MarginalGainFraction)) -and
                 $stagnation[$key] -ge $policy.MarginalStagnationLimit) {
                 $skipped.Add([pscustomobject]@{Lever=$lever;Reason='MARGINAL_GAIN_LIMIT';Reference=$best.Probe.Id})
                 continue
+            }
+            if ($lever -eq 'mmap-toggle') {
+                $trial=Get-AdaptiveMMapTrial $best
+                if (!$trial) {$skipped.Add([pscustomobject]@{Lever=$lever;Reason='MMAP_UNVERIFIED_OR_FORCED';Reference=$best.Probe.Id});continue}
+                $mmap=$trial.UseMMap
             }
             switch ($lever) {
                 'threads-auto' {$threads=0}
@@ -153,9 +168,9 @@ function Invoke-AdaptiveModelQualification {
                 'batch-256' {$batch=256}
                 'batch-512' {$batch=512}
             }
-            if (!$seen.Add("$g/$threads/$batch")) {continue}
+            if (!$seen.Add("$g/$threads/$batch/$mmap")) {continue}
             $attempts++
-            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch
+            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
             $observation=Get-AdaptiveMarginalObservation $best $row $group

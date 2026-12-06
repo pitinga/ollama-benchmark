@@ -73,7 +73,7 @@ try {
     }
     $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $store $state $candidate $probe}
     $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $controlled}
-    $profileVerify={param($candidate,$probe,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $controlled $cursor) $controlled.RequestedKvCache}
+    $profileVerify={param($candidate,$probe,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $controlled $cursor) $controlled.RequestedKvCache -Probe $probe}
     $measure={
         param($candidate,$probe)
         $now=Get-AdaptivePilotServerIdentity
@@ -86,7 +86,7 @@ try {
             $measurement
         } else {Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal}
     }
-    $performance=Invoke-AdaptivePerformanceCampaign $catalog $store $hardware $deadline $measure -SessionStartUtc $sessionStartUtc -ExportSanitized:$ExportSanitized
+    $performance=Invoke-AdaptivePerformanceCampaign $catalog $store $hardware $deadline $measure -SessionStartUtc $sessionStartUtc -ExportSanitized:$ExportSanitized -EnableVerifiedMMap:([bool]$controlled)
     if (($EnableHeuristicPilot -or $EnableFunctionalPilot) -and $performance.TraversalFinished) {
         $reviewMeasure={
             param($candidate,$probe,$case)
