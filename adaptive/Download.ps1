@@ -184,6 +184,12 @@ function Invoke-AdaptiveStagedDownload {
         if ($staging.Status -cnotin @('STAGING_ADMITTED','DISK_ADMISSION_DEFERRED')) {return $staging}
         # Validated candidate identity and RAM first. No current-target eviction.
         $targetDigest=ConvertTo-AdaptiveDigest $Candidate.Digest
+        $promotionPath=Assert-AdaptiveStagePath (Join-Path $root "$targetDigest/promotion.json") -MayNotExist
+        if ([IO.File]::Exists($promotionPath)) {
+            # No second copy or redownload while a private-store transaction
+            # owns this digest; its lifecycle must be resolved first.
+            return @{Status='PRIVATE_STORE_LIFECYCLE_REQUIRED';ManifestDigest=$targetDigest}
+        }
         $decision=Get-AdaptiveStageRetentionDecision $root $targetDigest
         if ($decision -and $decision.Decision.State -ceq 'REJECTED') {
             $null=Invoke-AdaptiveStageReclamationLocked $root 0 '' $DeadlineUtc $DiskFreeBytes $retentionGuard

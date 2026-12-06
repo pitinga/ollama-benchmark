@@ -177,6 +177,10 @@ function Invoke-AdaptiveStageReclamationLocked {
         # The staging lock proves no compliant transfer is still active.
         # Recover only the exact recorded partial path, even for the next target.
         Clear-AdaptiveStageTransferIntent $directory $digest $DeadlineUtc $SafetyGuard
+        # A promoted or in-flight digest belongs to the isolated store
+        # lifecycle, not staging eviction. Do not touch its receipts.
+        $promotion=Assert-AdaptiveStagePath (Join-Path $directory 'promotion.json') -MayNotExist
+        if ([IO.File]::Exists($promotion)) {continue}
         if ($digest -ceq $ExcludeDigest) {continue}
         $eviction=Assert-AdaptiveStagePath (Join-Path $directory 'eviction.json') -MayNotExist
         $interrupted=[IO.File]::Exists($eviction) -and (Read-AdaptiveStageJson $eviction).State -ceq 'INTENT'

@@ -88,3 +88,5 @@ The controlled server pilot can now test default mmap vs explicit disable as one
 V3.8 disk admission uses actual available space on the destination volume and independent safety floors, not a cumulative download ceiling. Historical V3.7 retains its original 43 GiB validation-machine policy. Transfer history is telemetry only. Automatic eviction of benchmark-owned models remains an implementation gate; no existing user model is deleted.
 
 Private staging reclamation is integrated into staged-download disk admission. Only newly registered manifest-owned staging blobs with explicit checkpoint-bound retention decisions can be reclaimed. This does not delete installed Ollama models; live scheduler decision generation and isolated installed-store management remain pending.
+
+Experimental offline private-store promotion moves exact staged blobs into a single-digest isolated Ollama store, without duplicating weights. The synthetic local name is benchmark-model:latest. This module is not yet enabled in the installed-only pilot; real server ownership, API proof and installed-model reclamation remain gates.

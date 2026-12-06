@@ -1,0 +1,74 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+foreach($module in @('Policy','Metadata','Hardware','Checkpoint','RemoteCatalog','Transport','Download','PrivateStore')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
+function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('adaptive-private-store-'+[guid]::NewGuid())
+$deadline=[datetime]::UtcNow.AddMinutes(5)
+$disk={param($directory) 16GB}
+$free={10GB}
+$offline={param($models) $true}
+$script:fixtureBlobs=@{}
+function New-StageFixture([string]$Name){
+    $items=@()
+    $types=@('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.model','application/vnd.ollama.image.license')
+    $i=0
+    foreach($text in @('{"model_format":"gguf"}',"fixture-$Name",'fixture license')){
+        $bytes=[Text.Encoding]::UTF8.GetBytes($text);$sha=Get-AdaptiveSha256 $bytes
+        $script:fixtureBlobs[$sha]=$bytes
+        $items+=@{digest="sha256:$sha";size=$bytes.Length;mediaType=$types[$i]};$i++
+    }
+    $raw=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json';config=$items[0];layers=@($items[1],$items[2])}
+    $m=ConvertFrom-AdaptiveRegistryManifest $raw
+    $dir=Join-Path $root "download-staging/$($m.Digest)"
+    $null=[IO.Directory]::CreateDirectory($dir)
+    Initialize-AdaptiveStageOwnership $dir $m.Digest $raw
+    foreach($desc in $m.Descriptors){[IO.File]::WriteAllBytes((Join-Path $dir "sha256-$($desc.Digest)"),$script:fixtureBlobs[$desc.Digest])}
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'staged.json') (Get-AdaptiveJsonBytes @{Schema=1;Status='STAGED_NOT_INSTALLED';ManifestDigest=$m.Digest;Bytes=$m.SizeBytes;Descriptors=$m.Descriptors})
+    [ordered]@{Digest=$m.Digest;Directory=$dir;Manifest=$m}
+}
+try {
+    $null=[IO.Directory]::CreateDirectory($root)
+    $protected=Join-Path $root 'user-models'
+    $null=[IO.Directory]::CreateDirectory($protected)
+    [IO.File]::WriteAllText((Join-Path $protected 'foreign'),'user data')
+    # Keep private benchmark root separate from protected user storage.
+    $root=Join-Path $root 'benchmark'
+    $a=New-StageFixture 'normal'
+    Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline {param($models) $false} -DiskFreeBytes $disk -FreeBytes $free} 'offline guard required'
+    Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $a.Digest $root $deadline $offline -DiskFreeBytes $disk -FreeBytes $free} 'overlapping model storage rejected'
+    $out=Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes {15GB} -FreeBytes $free
+    Assert-Equal $out.Status 'DISK_ADMISSION_DEFERRED' 'metadata disk reserve'
+    $out=Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    $layout=Get-AdaptivePrivateStoreLayout $root $a.Digest
+    Assert-Equal $out.Status 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED' 'offline store prepared'
+    Assert-Equal $out.WeightCopyBytes 0 'no full weight copy'
+    Assert-Equal @(Get-ChildItem -LiteralPath $a.Directory -Filter 'sha256-*' -File).Count 0 'source blobs moved'
+    Assert-Equal @(Get-ChildItem -LiteralPath $layout.Blobs -File).Count 3 'all private blobs present'
+    Assert-Equal (Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash.ToLowerInvariant() $a.Digest 'exact manifest published'
+    Assert-Equal (Read-AdaptiveStageJson (Join-Path $a.Directory 'staged.json')).Status 'PROMOTED' 'stage receipt accurate'
+    $again=Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $again.TransactionId $out.TransactionId 'idempotent replay'
+    $alias=Join-Path ([IO.Path]::GetDirectoryName($layout.Manifest)) 'foreign-alias'
+    [IO.File]::WriteAllText($alias,'unknown')
+    Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free} 'extra alias prevents replay'
+    Assert-Equal ([IO.File]::Exists($alias)) $true 'unknown alias preserved'
+    $b=New-StageFixture 'interrupted'
+    Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free -MoveBlob {param($from,$to) [IO.File]::Move($from,$to,$false);throw 'fixture interruption'}} 'crash after exact move'
+    $bl=Get-AdaptivePrivateStoreLayout $root $b.Digest
+    Assert-Equal ([IO.File]::Exists($bl.Manifest)) $false 'manifest absent until all verified'
+    Assert-Equal (Read-AdaptiveStageJson (Join-Path $b.Directory 'promotion.json')).State 'INTENT' 'durable promotion intent'
+    $out=Invoke-AdaptivePrivateStorePromotion $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $out.Status 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED' 'interrupted move recovered'
+    Assert-Equal @(Get-ChildItem -LiteralPath $bl.Blobs -File).Count 3 'all moved exactly once'
+    $c=New-StageFixture 'foreign'
+    $cl=Get-AdaptivePrivateStoreLayout $root $c.Digest
+    $null=[IO.Directory]::CreateDirectory($cl.Directory)
+    Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $c.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free} 'preexisting destination never claimed'
+    Assert-Equal @(Get-ChildItem -LiteralPath $c.Directory -Filter 'sha256-*' -File).Count 3 'staging preserved on foreign destination'
+    Assert-Equal ([IO.File]::Exists((Join-Path $protected 'foreign'))) $true 'user data untouched'
+} finally {
+    $testRoot=[IO.Path]::GetDirectoryName($root)
+    if ([IO.Path]::GetFileName($testRoot) -like 'adaptive-private-store-*' -and (Test-Path -LiteralPath $testRoot)) {Remove-Item -LiteralPath $testRoot -Recurse -Force}
+}
+Write-Host 'Private store promotion tests passed.'
