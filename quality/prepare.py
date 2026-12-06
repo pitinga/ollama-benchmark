@@ -9,6 +9,7 @@ import re
 import subprocess
 import exercise
 import godot
+import gradle_fixtures
 
 AIDER_REVISION = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 EVALPLUS_VERSION = "0.3.1"
@@ -126,6 +127,7 @@ def main():
     p.add_argument("--exercism-javascript", type=Path)
     p.add_argument("--exercism-typescript", type=Path)
     p.add_argument("--exercism-groovy", type=Path)
+    p.add_argument("--gradle-testkit", action="store_true")
     p.add_argument("--godot", action="store_true", help="Include both 15-task Godot cohorts")
     p.add_argument("--output", type=Path, default=Path("quality-data/tasks.json"))
     args = p.parse_args()
@@ -156,6 +158,11 @@ def main():
             p.error("Groovy profile requires preceding expanded-v3 cohorts.")
         tasks.extend(exercise.exercise_tasks(args.exercism_groovy, exercise.GROOVY_REVISION, "exercism-groovy", git_text))
         bundle["cohort_profile"] = "expanded-v4"
+    if args.gradle_testkit:
+        if bundle.get("cohort_profile") != "expanded-v4":
+            p.error("Gradle profile requires preceding expanded-v4 cohorts.")
+        tasks.extend(gradle_fixtures.tasks())
+        bundle["cohort_profile"] = "expanded-v5"
     bundle["sha256"] = digest(bundle)
     write_json(args.output, bundle)
     print(f"Prepared {len(tasks)} upstream tasks; SHA256 {bundle['sha256']}")

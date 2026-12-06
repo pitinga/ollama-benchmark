@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - run: python -m compileall -q quality
@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - run: docker build -f quality/Dockerfile.evalplus -t ollama-quality-evalplus:0.3.1 quality
@@ -47,3 +47,16 @@ jobs:
         env:
           RUN_DOCKER_TESTS: '1'
         run: python -m unittest discover -s quality/tests -v
+  gradle-testkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: docker build -f quality/Dockerfile.gradle -t ollama-quality-gradle:9.1.0 quality
+      - name: Validate every Gradle TestKit reference and negative control
+        env:
+          RUN_GRADLE_TESTS: '1'
+        run: python -m unittest discover -s quality/tests -p test_gradle.py -v

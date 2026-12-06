@@ -1,0 +1,7 @@
+FROM gradle:9.1.0-jdk25 AS distribution
+FROM eclipse-temurin:25-jdk-noble
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+COPY --from=distribution /opt/gradle /opt/gradle
+COPY TestKitHarness.java /opt/quality/TestKitHarness.java
+RUN javac -cp '/opt/gradle/lib/*:/opt/gradle/lib/plugins/*' -d /opt/quality /opt/quality/TestKitHarness.java && /opt/gradle/bin/gradle --version
+ENV GRADLE_HOME=/opt/gradle GRADLE_USER_HOME=/tmp/gradle-home
