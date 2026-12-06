@@ -100,7 +100,7 @@ def normalize(row, dataset, revision, file_sha256, path, language=None):
             "source":{"dataset":dataset,"revision":revision,"asset_path":path,"asset_sha256":file_sha256,
                       "description_kind":source_kind,"protocol":"model-only-reviewed-context-patch-v1"}}
 
-def build_catalog(assets):
+def build_catalog(assets, skipped_assets=()):
     """Assets: ordered (dataset, revision, path, raw bytes, language)."""
     rows=[]
     excluded=Counter()
@@ -133,7 +133,7 @@ def build_catalog(assets):
             rows.append(task)
     rows.sort(key=lambda t:(SUITES.index(t["suite"]),digest([t["suite"],t["id"]])))
     counts={suite:sum(t["suite"]==suite for t in rows) for suite in SUITES}
-    value={"schema":1,"status":"CANDIDATES_ONLY_NOT_EVALUATOR_READY","counts":counts,"excluded":dict(excluded),"tasks":rows}
+    value={"schema":1,"status":"CANDIDATES_ONLY_NOT_EVALUATOR_READY","counts":counts,"excluded":dict(excluded),"excluded_assets":list(skipped_assets),"tasks":rows}
     value["sha256"]=digest(value)
     return value
 
@@ -143,6 +143,7 @@ def fetch_assets():
     api=HfApi()
     total=0
     files=[]
+    skipped=[]
     for dataset,revision in ((POLY_DATASET,POLY_REVISION),(MULTI_DATASET,MULTI_REVISION)):
         info=api.dataset_info(dataset,revision=revision,token=False)
         if info.sha!=revision:
@@ -161,10 +162,24 @@ def fetch_assets():
                     if len(hits)!=1:
                         raise ValueError("Missing or ambiguous Multi-SWE asset: "+repo)
                     selected.append((hits[0],lang))
+        # Smallest first, with one opportunity per language per round.
+        # Do not silently replace the pinned source or exceed the budget.
+        if dataset==MULTI_DATASET:
+            groups={lang:sorted((x for x in selected if x[1]==lang),
+                                key=lambda x:(getattr(x[0],"size",None) or MAX_TOTAL+1,x[0].path))
+                    for lang in LANGUAGES[:3]}
+            selected=[groups[lang][i] for i in range(max(map(len,groups.values())))
+                      for lang in LANGUAGES[:3] if i<len(groups[lang])]
         for entry,lang in selected:
             size=getattr(entry,"size",None)
-            if type(size) is not int or size<=0 or size>MAX_FILE or total+size>MAX_TOTAL:
-                raise ValueError("dataset asset exceeds preparation budget: "+entry.path)
+            if type(size) is not int or size<=0:
+                raise ValueError("invalid dataset asset size: "+entry.path)
+            if size>MAX_FILE or total+size>MAX_TOTAL:
+                if dataset==POLY_DATASET:
+                    raise ValueError("required dataset asset exceeds preparation budget: "+entry.path)
+                skipped.append({"dataset":dataset,"revision":revision,"path":entry.path,
+                                "language":lang,"bytes":size,"reason":"PREPARATION_BUDGET"})
+                continue
             total+=size
             file=Path(hf_hub_download(dataset,entry.path,repo_type="dataset",revision=revision,token=False))
             raw=file.read_bytes()
@@ -177,19 +192,20 @@ def fetch_assets():
             elif hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()!=entry.blob_id:
                 raise ValueError("dataset Git blob digest mismatch")
             files.append((dataset,revision,entry.path,raw,lang))
-    return files
+    return files,skipped
 
 def main():
     from prepare import write_json
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output",type=Path,default=Path("quality-data/swe-catalog.json"))
     args=p.parse_args()
-    value=build_catalog(fetch_assets())
+    files,skipped=fetch_assets()
+    value=build_catalog(files,skipped)
     if any(n<15 for n in value["counts"].values()):
         raise ValueError("A pinned cohort has fewer than 15 normalized candidates: "+str(value["counts"]))
     write_json(args.output,value)
     # No issue text, patches, tests or proprietary data in CI logs.
-    print(json.dumps({"counts":value["counts"],"excluded":value["excluded"],"sha256":value["sha256"]},sort_keys=True))
+    print(json.dumps({"counts":value["counts"],"excluded":value["excluded"],"excluded_assets":value["excluded_assets"],"sha256":value["sha256"]},sort_keys=True))
 
 if __name__=="__main__":
     main()
