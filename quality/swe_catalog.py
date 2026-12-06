@@ -1,5 +1,6 @@
 """Pinned upstream SWE data preparation. Reads data, never runs upstream code."""
 import argparse
+import ast
 from collections import Counter
 import csv
 import hashlib
@@ -30,7 +31,21 @@ def digest(value):
 
 def test_names(value):
     if isinstance(value,str):
-        value=json.loads(value)
+        if len(value.encode("utf-8"))>1024*1024:
+            raise ValueError("oversized test-name set")
+        try:
+            value=json.loads(value)
+        except json.JSONDecodeError:
+            # Verified PolyBench CSV stores Python-style string lists.
+            # Parse only a flat list of string constants, never execute code.
+            try:
+                node=ast.parse(value,mode="eval").body
+            except (SyntaxError,ValueError,RecursionError) as exc:
+                raise ValueError("invalid test-name list") from exc
+            if not isinstance(node,ast.List) or len(node.elts)>MAX_TEST_NAMES or not all(
+                    isinstance(item,ast.Constant) and isinstance(item.value,str) for item in node.elts):
+                raise ValueError("unsupported test-name list literal")
+            value=[item.value for item in node.elts]
     if isinstance(value,dict):
         value=list(value)
     if not isinstance(value,list) or len(value)>MAX_TEST_NAMES or not all(isinstance(n,str) and n and len(n)<=2000 for n in value):
@@ -201,11 +216,12 @@ def main():
     args=p.parse_args()
     files,skipped=fetch_assets()
     value=build_catalog(files,skipped)
+    # Report aggregate exclusion diagnostics even when admission fails.
+    # No issue text, patches, test names or source content in CI logs.
+    print(json.dumps({"counts":value["counts"],"excluded":value["excluded"],"excluded_assets":value["excluded_assets"],"sha256":value["sha256"]},sort_keys=True))
     if any(n<15 for n in value["counts"].values()):
         raise ValueError("A pinned cohort has fewer than 15 normalized candidates: "+str(value["counts"]))
     write_json(args.output,value)
-    # No issue text, patches, tests or proprietary data in CI logs.
-    print(json.dumps({"counts":value["counts"],"excluded":value["excluded"],"excluded_assets":value["excluded_assets"],"sha256":value["sha256"]},sort_keys=True))
 
 if __name__=="__main__":
     main()

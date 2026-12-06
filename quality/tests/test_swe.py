@@ -42,6 +42,13 @@ class SWETests(unittest.TestCase):
             self.assertEqual(t["baseline"]["new"],"MISSING")
             self.assertNotIn("PR description",t["prompt"])
 
+    def test_polybench_python_style_test_names(self):
+        self.assertEqual(cat.test_names("['regression', 'fix', 'fix']"),["fix","regression"])
+        self.assertEqual(cat.test_names("[]"),[])
+        for invalid in ("[1]", "[call()]", "[[1]]", "'plain'"):
+            with self.assertRaises(ValueError):
+                cat.test_names(invalid)
+
     def test_controls_and_prompt_separation(self):
         task=normalized()
         swe.validate(task,require_controls=False)
