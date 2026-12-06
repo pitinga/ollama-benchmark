@@ -34,10 +34,10 @@ if ((Get-AdaptiveQ5Decision $ref $q5 $qualification).Admitted) {throw 'Insuffici
 $qualification.Measurements[-1].MinFreeRamBytes=3GB
 $ref.QualityEligible=$true
 $q5.Status='WAITING_Q4_EVIDENCE'
-$q5b=New-Variant 'example:q5-other' 'Q5_K_M' '1' 7GB
+$q5b=New-Variant 'example:q5-other' 'Q5_K_M' '1' (6GB+64MB)
 $q5b.Status='WAITING_Q4_EVIDENCE'
 Resolve-AdaptiveQ5Queue @($ref,$q5,$q5b) @($qualification)
-if ($q5.Status -ne 'PENDING' -or $q5b.Status -ne 'SKIPPED_CONDITIONAL_Q5') {throw 'Q5 limit not enforced.'}
+if ($q5.Status -ne 'PENDING' -or $q5b.Status -ne 'SKIPPED_CONDITIONAL_Q5' -or $q5b.Q5Decision.Reason -ne 'Q5_COMPARISON_LIMIT') {throw 'Q5 limit not enforced.'}
 $ref.Release=$null
 if ((Get-AdaptiveQ5Decision $ref $q5 $qualification).Admitted) {throw 'Unknown counterpart admitted.'}
 Write-Host '8 compression candidate assertions passed.'

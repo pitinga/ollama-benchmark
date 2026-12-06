@@ -4,15 +4,17 @@ foreach ($module in @('Policy','Metadata','Hardware','Compression','Scheduler','
 $script:checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"};$script:checks++}
 $tag=@{name='example:2b';digest=('a'*64);size=2GB;details=@{quantization_level='Q4_K_M';parameter_size='2B'}}
+$f16=@{name='z-example:f16';digest=('c'*64);size=4GB;details=@{quantization_level='F16';parameter_size='2B'}}
 $show=@{capabilities=@('completion');model_info=@{'general.architecture'='qwen2';'qwen2.context_length'=8192;'qwen2.block_count'=24;'qwen2.attention.head_count_kv'=4;'qwen2.attention.head_count'=16;'qwen2.embedding_length'=2048}}
 $catalog=Get-AdaptiveInstalledPilotCatalog ([datetime]::UtcNow.AddMinutes(5)) -Request {
     param($path,$body,$timeout,$deadline)
-    if($path -eq '/api/tags'){@{Data=@{models=@($tag,@{name='test:cloud';digest=('b'*64);size=100})}}}
+    if($path -eq '/api/tags'){@{Data=@{models=@($tag,@{name='test:cloud';digest=('b'*64);size=100},$f16)}}}
     else{@{Data=$show}}
 }
 $c=$catalog.Candidates[0]
 Assert-Equal $c.Status 'PENDING' 'verified installed metadata'
 Assert-Equal $catalog.Candidates[1].Status 'EXCLUDED_REMOTE' 'remote excluded'
+Assert-Equal $catalog.Candidates[2].Status 'EXCLUDED_WEIGHT_QUANTIZATION' 'FP16 weights excluded'
 Assert-Equal $c.KeyLength 128 'key length from embedding and heads'
 $estimate=Get-AdaptiveContextBufferEstimate $c 2048
 Assert-Equal $estimate.KvBytes (2048L*24*4*256*2) 'unverified conservative cache bound'
