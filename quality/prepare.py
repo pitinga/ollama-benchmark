@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import exercise
 
 AIDER_REVISION = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 EVALPLUS_VERSION = "0.3.1"
@@ -120,6 +121,9 @@ def main():
     p.add_argument("--aider-revision", default=AIDER_REVISION)
     p.add_argument("--multipl-e-revision", required=True)
     p.add_argument("--expanded", action="store_true", help="Include MBPP+ and MultiPL-E Java/TypeScript")
+    p.add_argument("--exercism-java", type=Path)
+    p.add_argument("--exercism-javascript", type=Path)
+    p.add_argument("--exercism-typescript", type=Path)
     p.add_argument("--output", type=Path, default=Path("quality-data/tasks.json"))
     args = p.parse_args()
     tasks = evalplus_tasks() + aider_tasks(args.aider_checkout, args.aider_revision) + multiple_tasks(args.multipl_e_revision)
@@ -128,6 +132,17 @@ def main():
     bundle = {"schema": 1, "tasks": tasks}
     if args.expanded:
         bundle["cohort_profile"] = "expanded-v1"
+    tracks = {lang: getattr(args, "exercism_"+lang) for lang in exercise.REVISIONS}
+    if any(tracks.values()):
+        if not args.expanded or not all(tracks.values()):
+            p.error("Expanded exercise profile requires all three pinned Exercism checkouts and --expanded.")
+        for lang in ("java", "javascript"):
+            rows = exercise.exercise_tasks(args.aider_checkout, args.aider_revision, "aider-"+lang, git_text)
+            tasks.extend(rows)
+            tasks.extend(exercise.exercise_tasks(tracks[lang], exercise.REVISIONS[lang], "exercism-"+lang, git_text,
+                                                excluded={t["id"] for t in rows}))
+        tasks.extend(exercise.exercise_tasks(tracks["typescript"], exercise.REVISIONS["typescript"], "exercism-typescript", git_text))
+        bundle["cohort_profile"] = "expanded-v2"
     bundle["sha256"] = digest(bundle)
     write_json(args.output, bundle)
     print(f"Prepared {len(tasks)} upstream tasks; SHA256 {bundle['sha256']}")

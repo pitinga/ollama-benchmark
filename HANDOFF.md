@@ -307,3 +307,5 @@ Advanced profile CI passed (47674071006, 47674199665). Added opt-in expanded bun
 Original heuristic pilot integrated: all 14 exact original cases and rubric extracted from unchanged V3.7, independent 16K review checkpoints and heuristic summary, no generated-code execution. Explicit EnableHeuristicPilot or EnableFunctionalPilot, same runtime guards and controlled-profile revalidation. Per-case load/unload initially; actual notebook and CI pending.
 
 CI follow-up: corrected Java container entrypoint python3 after attachment failure (TS/MBPP controls passed); fixed old mock readiness race by atomic port publication and validated port wait; added heuristic runtime control. Historical production script unchanged; revalidation pending.
+
+Shared exercise adapter added (Aider Java/JS and Exercism Java/JS/TS), pinned committed files, single-source runtime subset with disabled learning tests enabled, distinct nonoverlapping same-language Aider/Exercism slugs, JUnit/Jest isolated evaluator and positive/negative controls. 11/22 cohorts implemented pending CI/actual upstream smoke. Remaining 11 cohorts pending, not review-ready.

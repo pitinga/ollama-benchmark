@@ -23,10 +23,13 @@ import uuid
 
 from prepare import digest, write_json
 import adaptive_policy
+import exercise
 
 HERE = Path(__file__).resolve().parent
 SUITES = ("evalplus", "aider-polyglot", "multipl-e")
 EXPANDED_SUITES = SUITES + ("evalplus-mbpp", "multipl-e-java", "multipl-e-typescript")
+EXERCISE_SUITES = tuple(exercise.SUITES)
+ALL_SUITES = EXPANDED_SUITES + EXERCISE_SUITES
 EVALPLUS_SUITES = ("evalplus", "evalplus-mbpp")
 MULTIPLE_SUITES = ("multipl-e", "multipl-e-java", "multipl-e-typescript")
 TERMINAL = {"PASS", "FAIL", "EVAL_TIMEOUT", "INVALID_OUTPUT"}
@@ -75,7 +78,7 @@ def load_bundle(path):
     seen = set()
     for task in bundle["tasks"]:
         key = (task["suite"], task["id"])
-        if task["suite"] not in EXPANDED_SUITES or key in seen or not isinstance(task["id"], str):
+        if task["suite"] not in ALL_SUITES or key in seen or not isinstance(task["id"], str):
             raise ValueError("Unknown or duplicate task.")
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError("Missing task prompt.")
@@ -90,6 +93,8 @@ def load_bundle(path):
         elif task["suite"] == "aider-polyglot":
             if not re.fullmatch(r"[a-z][a-z0-9_]*", task["module"]) or not task["tests"].strip():
                 raise ValueError("Invalid Aider task.")
+        elif task["suite"] in EXERCISE_SUITES:
+            exercise.validate(task)
         else:
             languages = {"multipl-e": "javascript", "multipl-e-java": "java", "multipl-e-typescript": "typescript"}
             if (task["language"] != languages[task["suite"]] or not task["tests"].strip()
@@ -115,6 +120,8 @@ def select_tasks(bundle, suites, limit):
 
 
 def make_prompt(task):
+    if task["suite"] in EXERCISE_SUITES:
+        return ("Implement this "+task["language"]+" exercise. Return the entire replacement source file only; preserve its public API.\n\n"+task["prompt"]+"\n\nInitial source:\n"+task["stub"])
     if task["suite"] == "aider-polyglot":
         return ("Implement this Python exercise. Return the entire replacement source file only, "
                 "without explanation. Preserve its public API.\n\n" + task["prompt"] +
@@ -161,7 +168,8 @@ def sandbox_args(image, task, name):
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
         raise ValueError("Use an inspected local image ID.")
     is_js = task["suite"] in ("multipl-e", "multipl-e-typescript")
-    worker = (HERE / ("worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
+    is_exercise = task["suite"] in EXERCISE_SUITES
+    worker = (HERE / ("exercise_worker.py" if is_exercise else "worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
     return ["create", "--name", name, "--interactive", "--pull=never",
             "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
             "--workdir=/tmp", "--user=65534:65534", "--cap-drop=ALL",
@@ -169,7 +177,7 @@ def sandbox_args(image, task, name):
             "--cpus=1", "--pids-limit=64", "--ulimit", "fsize=16777216:16777216",
             "--log-driver=none", "--env", "HOME=/tmp", "--env", "XDG_CACHE_HOME=/tmp",
             "--env", "OPENBLAS_NUM_THREADS=1", "--env", "OMP_NUM_THREADS=1",
-            "--entrypoint", "node" if is_js else ("python3" if task["suite"] == "multipl-e-java" else "python"), image,
+            "--entrypoint", "node" if is_js else ("python3" if is_exercise or task["suite"] == "multipl-e-java" else "python"), image,
             *(["-e", worker] if is_js else ["-I", "-c", worker])]
 
 
@@ -515,7 +523,7 @@ def generate(task, model, options, thinking_supported, timeout, keep_alive=0):
 
 def summarize(tasks, records, adaptive=False):
     report = {}
-    for suite in EXPANDED_SUITES:
+    for suite in ALL_SUITES:
         selected = [t for t in tasks if t["suite"] == suite]
         if not selected:
             continue
@@ -650,9 +658,10 @@ def run(args):
     if adaptive and (args.limit != 15 or args.suite):
         raise InfrastructureError("V3.8 initial cohort requires exactly 15 tasks per supported suite.")
     profile = bundle.get("cohort_profile", "initial")
-    if profile not in ("initial", "expanded-v1"):
+    profiles = {"initial": SUITES, "expanded-v1": EXPANDED_SUITES, "expanded-v2": ALL_SUITES}
+    if profile not in profiles:
         raise InfrastructureError("Unknown cohort profile.")
-    required = EXPANDED_SUITES if profile == "expanded-v1" else SUITES
+    required = profiles[profile]
     tasks = select_tasks(bundle, args.suite or required, args.limit)
     if adaptive and any(sum(t["suite"] == suite for t in tasks) != 15 for suite in required):
         raise InfrastructureError("Incomplete 15-task adaptive cohort; prepare the trusted datasets.")
@@ -674,6 +683,8 @@ def run(args):
         for suite in {t["suite"] for t in tasks}:
             image = {"multipl-e": args.js_image, "multipl-e-java": getattr(args, "java_image", "ollama-quality-java:25"),
                      "multipl-e-typescript": getattr(args, "ts_image", "ollama-quality-typescript:24")}.get(suite, args.python_image)
+            if suite in EXERCISE_SUITES:
+                image = getattr(args, "java_image", "ollama-quality-java:25") if exercise.SUITES[suite] == "java" else getattr(args, "exercise_node_image", "ollama-quality-exercise-node:24")
             images[suite] = image_id(image)
         model_digest = installed_digest(args.model)
         options, provenance = settings(args, model_digest)
@@ -686,7 +697,7 @@ def run(args):
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
         code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py")}
+                       for name in ("run.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py")}
         hardware = {}
         if args.campaign:
             hardware_file = args.campaign / "hardware.json"
@@ -776,7 +787,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, help="Exact installed model tag")
     p.add_argument("--tasks", type=Path, default=Path("quality-data/tasks.json"))
-    p.add_argument("--suite", action="append", choices=EXPANDED_SUITES)
+    p.add_argument("--suite", action="append", choices=ALL_SUITES)
     p.add_argument("--limit", type=int, help="Tasks per suite; adaptive 15, legacy 5; legacy 0 selects all")
     p.add_argument("--adaptive-admission", type=Path, help="Trusted local V3.8 qualification evidence")
     p.add_argument("--campaign", type=Path, help="Completed hardware run directory")
@@ -786,6 +797,7 @@ def main():
     p.add_argument("--js-image", default="node:24-bookworm-slim")
     p.add_argument("--java-image", default="ollama-quality-java:25")
     p.add_argument("--ts-image", default="ollama-quality-typescript:24")
+    p.add_argument("--exercise-node-image", default="ollama-quality-exercise-node:24")
     p.add_argument("--ctx", type=int)
     p.add_argument("--gpu", type=int)
     p.add_argument("--threads", type=int)

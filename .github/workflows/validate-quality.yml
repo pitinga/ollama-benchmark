@@ -34,6 +34,7 @@ jobs:
       - run: docker pull node:24-bookworm-slim
       - run: docker build -f quality/Dockerfile.java -t ollama-quality-java:25 quality
       - run: docker build -f quality/Dockerfile.typescript -t ollama-quality-typescript:24 quality
+      - run: docker build -f quality/Dockerfile.exercise-node -t ollama-quality-exercise-node:24 quality
       - name: Exercise supported adapters inside restricted Linux containers
         env:
           RUN_DOCKER_TESTS: '1'
