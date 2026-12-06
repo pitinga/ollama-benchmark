@@ -42,7 +42,7 @@ function New-AdaptivePrivateQueue {
         }
         $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
             Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
-            Candidate=$item;Review=$review;Attempted=$false})
+            Candidate=$item;Review=$review;Attempted=$false;Quality=$null})
     }
     # Unknown review digests cannot silently authorize a future catalog.
     foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
@@ -112,11 +112,20 @@ function Invoke-AdaptivePrivateQueue {
     param([Parameter(Mandatory)]$Nodes,[Parameter(Mandatory)][datetime]$DeadlineUtc,
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
-        [Parameter(Mandatory)][scriptblock]$Reject)
+        [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality)
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
     $history=[Collections.Generic.List[string]]::new()
     & $Save $Nodes
+    # Resume quality of previously qualified candidates without re-running
+    # their complete performance traversal.
+    if ($RunQuality) {
+        foreach($qualityNode in @($Nodes|Where-Object {$_.Status -ceq 'QUALITY_PENDING'})) {
+            if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
+            $qualityNode.Quality=& $RunQuality $qualityNode $DeadlineUtc
+            & $Save $Nodes
+        }
+    }
     while($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
         $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
         $node=Get-AdaptiveNextCandidate $eligible $history.ToArray()
@@ -140,6 +149,9 @@ function Invoke-AdaptivePrivateQueue {
             # recovered from the durable per-digest evidence.
             & $Save $Nodes
             if ($node.Status -ceq 'CONFIRMED_REJECTED') {& $Reject $node $DeadlineUtc}
+            elseif ($node.Status -ceq 'QUALITY_PENDING' -and $RunQuality -and $DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
+                $node.Quality=& $RunQuality $node $DeadlineUtc
+            }
         }
         & $Save $Nodes
     }

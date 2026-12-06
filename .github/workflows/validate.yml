@@ -138,6 +138,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.PrivateQueue.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Private queue tests failed' }
+      - name: Run V3.8 private quality replay tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.PrivateQuality.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Private quality replay tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -198,3 +203,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version owned server controls failed' }
           & $exe -NoProfile -File tests/Adaptive.PrivateQueue.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version private queue tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.PrivateQuality.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version private quality replay tests failed' }

@@ -6,7 +6,7 @@ param([Parameter(Mandatory)][string]$CatalogPath,[Parameter(Mandatory)][string]$
     [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
-foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue')) {
+foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateQuality')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 if (!$ProtectedModelsDirectory) {
@@ -70,7 +70,7 @@ try {
         param($queueRows)
         $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
-            Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
+            Quality=$row.Quality;Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
             GlobalCoverageComplete=$false;QualityComplete=$false;UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows})) -Replace
     }
@@ -118,6 +118,10 @@ try {
         @{Status='PERFORMANCE_RECORDED';Profile=$ref}
     }
     $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode $queueId}
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject
+    $runQuality={
+        param($queueNode,$until)
+        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port
+    }
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality
     Write-Host "Reviewed private queue results: $summaryPath"
 } finally {foreach($lock in $locks){$lock.Dispose()}}

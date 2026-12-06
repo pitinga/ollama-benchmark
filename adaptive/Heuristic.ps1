@@ -222,7 +222,7 @@ function Get-AdaptiveReviewEvidence($Case,[string]$Answer) {
 function Invoke-AdaptiveHeuristicReviews {
     param([Parameter(Mandatory)]$Qualifications,[Parameter(Mandatory)]$Catalog,
         [Parameter(Mandatory)]$Store,[Parameter(Mandatory)][string]$Version,
-        [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$ReviewMeasure)
+        [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$ReviewMeasure,[string]$ReplayEvidenceSha256)
     $cases=@(Get-AdaptiveReviewCases)
     if ($cases.Count -ne 14) {throw 'REVIEW: legacy fixture count changed.'}
     $results=[Collections.Generic.List[object]]::new()
@@ -231,9 +231,10 @@ function Invoke-AdaptiveHeuristicReviews {
     $save={
         $data=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;ScoreType='HEURISTIC_LEXICAL_EVIDENCE_NOT_FUNCTIONAL_CORRECTNESS'
             CasesPerVariant=$cases.Count;Models=$results.ToArray()}
+        if ($ReplayEvidenceSha256) {$data.ReplayEvidenceSha256=$ReplayEvidenceSha256}
         Write-AdaptiveAtomicBytes $summary (Get-AdaptiveJsonBytes $data) -Replace
     }
-    foreach ($qualification in @($Qualifications|Where-Object QualityEligible -eq $true)) {
+    foreach ($qualification in @($Qualifications|Where-Object {$_.QualityEligible -eq $true})) {
         if (!(Get-AdaptiveFunctionalAdmission $qualification $Version)) {throw 'REVIEW: missing sequential quality admission.'}
         $candidate=@($Catalog.Candidates|Where-Object {$_.Name -ceq $qualification.Name -and $_.Digest -ceq $qualification.Digest})
         if ($candidate.Count -ne 1) {throw 'REVIEW: candidate identity mismatch.'}
@@ -250,15 +251,16 @@ function Invoke-AdaptiveHeuristicReviews {
             $probe.Repeats=1
             $probe.Retrieval=$false
             $probe.FixtureSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $case)
+            if ($ReplayEvidenceSha256) {$probe.ReplayEvidenceSha256=$ReplayEvidenceSha256}
             $caseForReview=$case
             $cb={param($model,$settings) & $reviewService $model $settings $caseForReview}
             $measurement=Invoke-AdaptiveCheckpointedProbe $Store $candidate[0] $probe $cb
             $row.Cases+=@($measurement)
             $row.Attempted=@($row.Cases|Where-Object {$_.Status -in @('OK','INVALID_SAMPLE')}).Count
-            $row.Valid=@($row.Cases|Where-Object Status -eq 'OK').Count
+            $row.Valid=@($row.Cases|Where-Object {$_.Status -eq 'OK'}).Count
             $row.Completed=($row.Attempted -eq $cases.Count)
             if ($row.Completed) {
-                $row.EvidencePct=[math]::Round((($row.Cases|Where-Object Status -eq 'OK'|ForEach-Object {$_.Quality.EvidencePct}|Measure-Object -Sum).Sum / $cases.Count),2)
+                $row.EvidencePct=[math]::Round((($row.Cases|Where-Object {$_.Status -eq 'OK'}|ForEach-Object {$_.Quality.EvidencePct}|Measure-Object -Sum).Sum / $cases.Count),2)
             }
             & $save
         }
