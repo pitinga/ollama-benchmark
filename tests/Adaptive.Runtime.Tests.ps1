@@ -1,0 +1,53 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../adaptive/Policy.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Metadata.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Qualification.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Transport.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Runtime.ps1')
+$script:Checks=0
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
+$c=@{Name='example:2b';Digest=('a'*64);Installed=$true;Locality='LOCAL_VERIFIED';TextGeneration=$true}
+$p=New-AdaptiveProbe 'probe' 0 8 4096
+$script:loaded=$false;$script:events=[Collections.Generic.List[string]]::new();$script:fail=$false
+$request={
+    param($path,$body,$timeout,$deadline,$guard)
+    if ($guard) {& $guard}
+    switch ($path) {
+        '/api/tags' {@{Data=@{models=@(@{name=$c.Name;digest=$c.Digest})}}}
+        '/api/show' {@{Data=@{capabilities=@('completion','thinking')}}}
+        '/api/ps' {@{Data=@{models=@(if($script:loaded){@{name=$c.Name;digest=$c.Digest;context_length=$p.Context;size=2GB;size_vram=0}})}}}
+        '/api/generate' {
+            if ($body.keep_alive -eq 0) {$script:loaded=$false;$script:events.Add('unload');return @{Data=@{done=$true}}}
+            if (!$body.prompt) {$script:loaded=$true;$script:events.Add('load');return @{Data=@{done=$true};WallSec=1}}
+            if ($script:fail) {throw 'mock transport failure'}
+            $script:events.Add('generate')
+            $answer='valid output';$output=$p.OutputTarget
+            if ($body.prompt -match 'policyCode: POLICY-([a-f0-9]+)') {$answer="POLICY-$($Matches[1]) LAST-$($Matches[1])";$output=24}
+            @{Data=@{done=$true;done_reason='stop';eval_count=$output;eval_duration=$output*1e9/12;prompt_eval_count=$p.InputTarget;prompt_eval_duration=$p.InputTarget*1e9/100};Answer=$answer;FirstTextSec=1.0;ThinkingObserved=$false;WallSec=2}
+        }
+    }
+}
+$journal={param($state,$candidate,$probe);$script:events.Add($state)}
+$admit={param($candidate,$probe);@{Status='PENDING'}}
+$free={3GB}
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'OK' 'measurement'
+Assert-Equal $d.Samples.Count 2 'repeat count'
+Assert-Equal $d.RetrievalPassed $true 'retrieval'
+Assert-Equal $d.Samples[0].Rate 12 'API token counter rate'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,generate,unload,CLEARED' 'ownership and reuse'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'runtime feeds ladder'
+Assert-Equal $d.MinFreeRamBytes 3GB 'sampled memory'
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) { @{Status='RAM_ADMISSION_DEFERRED'} } $journal -Request {throw 'must not request'} -FreeBytes $free
+Assert-Equal $d.Status 'RAM_ADMISSION_DEFERRED' 'preflight denial'
+$script:events.Clear();$script:fail=$true
+$failed=$false
+try {Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'transport failure stops session'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,REVIEW_REQUIRED' 'failure cleanup and durable review'
+$failed=$false
+try {Get-AdaptiveOwnedRunner @{Data=@{models=@(@{name='other';digest=('b'*64)})}} $c|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'foreign runner rejected'
+Assert-Equal ((Get-AdaptivePhysicalFreeBytes) -gt 0) $true 'real host RAM API'
+Write-Host "$script:Checks adaptive runtime assertions passed."
