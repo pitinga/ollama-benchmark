@@ -1,20 +1,59 @@
 #requires -Version 7.2
 # Bounded pre-download evidence. Prefix bytes are not a full blob hash;
 # full content-addressed staging and runtime geometry checks remain mandatory.
+function Get-AdaptiveLicenseReferences {
+    $items=[ordered]@{}
+    foreach($id in @('Apache-2.0','MIT','BSD-2-Clause','BSD-3-Clause','Unlicense','CC0-1.0')){
+        $path=Join-Path $PSScriptRoot "licenses/$id.txt"
+        $items[$id]=[IO.File]::ReadAllText($path,[Text.UTF8Encoding]::new($false,$true))
+    }
+    $items
+}
+function Get-AdaptiveLicenseReferenceIdentity {
+    $references=Get-AdaptiveLicenseReferences
+    $records=@(foreach($id in $references.Keys){
+        [ordered]@{Id=$id;Sha256=(Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($references[$id])))}
+    })
+    Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $records)
+}
+function Get-AdaptiveRecognizedLicenseText {
+    param([string]$Text,$References)
+    $normalize={param([string]$s) [regex]::Replace($s.Trim(), '[ \t\r\n]+',' ')}
+    $actual=& $normalize $Text
+    foreach($id in $References.Keys){
+        $ref=& $normalize $References[$id]
+        if ($actual -ceq $ref){return $id}
+        if ($id -cin @('MIT','BSD-2-Clause','BSD-3-Clause')){
+            # Only a conventional single-line copyright notice may differ.
+            $raw=$Text.Trim() -replace '\r\n',[string][char]10
+            $lines=$raw.Split([char]10)
+            $header=if($id -ceq 'MIT' -and $lines[0].Trim() -ceq 'MIT License'){1}else{0}
+            while($header -lt $lines.Count -and !$lines[$header].Trim()){$header++}
+            if ($header -ge $lines.Count -or $lines[$header].Trim() -cnotmatch '^Copyright \(c\) [0-9]{4}(?:-[0-9]{4})? [\p{L}\p{N} .,&()_@-]{1,180}$'){continue}
+            $replacement=if($id -ceq 'MIT'){'Copyright (c) <year> <copyright holders>'}elseif($id -ceq 'BSD-3-Clause'){'Copyright (c) <year> <owner>.'}else{'Copyright (c) <year> <owner>'}
+            $lines[$header]=$replacement
+            $candidate=& $normalize ($lines -join [char]10)
+            if ($id -ceq 'MIT' -and !$candidate.StartsWith('MIT License ',[StringComparison]::Ordinal)){$candidate="MIT License $candidate"}
+            if ($candidate -ceq $ref){return $id}
+        }
+    }
+}
 function Get-AdaptiveApprovedLicense {
     param($Catalog,$Manifest)
-    $reference=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'licenses/Apache-2.0.txt'),[Text.UTF8Encoding]::new($false,$true))
-    $normalize={param([string]$s) [regex]::Replace($s.Trim(), '[ \t\r\n]+',' ')}
-    $expected=& $normalize $reference
+    $references=Get-AdaptiveLicenseReferences
     $licenses=@($Manifest.LicenseDigests|Sort-Object -Unique)
     if (!$licenses.Count){return}
+    $recognized=[Collections.Generic.List[string]]::new()
     foreach($digest in $licenses){
         if ($digest -cnotmatch '^[a-f0-9]{64}$' -or !$Catalog.LicenseTexts -or !$Catalog.LicenseTexts.Contains($digest)){return}
         $text=$Catalog.LicenseTexts[$digest]
         if ($text -isnot [string] -or $text.Length -gt 256KB -or
-            (Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($text))) -cne $digest -or (& $normalize $text) -cne $expected){return}
+            (Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($text))) -cne $digest){return}
+        $id=Get-AdaptiveRecognizedLicenseText $text $references
+        if (!$id){return}
+        $recognized.Add($id)
     }
-    'Apache-2.0'
+    (@($recognized.ToArray()|Sort-Object -Unique) -join ' + ')
 }
 function Get-AdaptiveRegistryGgufPrefix {
     param([string]$Family,$Descriptor,[datetime]$Deadline,[scriptblock]$Guard)

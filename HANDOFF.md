@@ -444,3 +444,6 @@ Automatic admission increment: previous completion CIs 47708536157 and 477086973
 
 
 Automatic review follow-up: after full digest-verified promotion and before launching the private server, compare the exact reviewed prefix hash with a bounded streaming read of the installed model blob; repeat before quality replay following redownload. Reject changed prefix, descriptor, geometry receipt or size; this bridges provisional range evidence to content-addressed full staging. The Apache reference hash is included in queue source identity. Synthetic positive/negative prefix check added. CI pending.
+
+
+Automatic admission: expanded conservative complete-text license matching to MIT, BSD-2-Clause, BSD-3-Clause, Unlicense and CC0-1.0 using SPDX v3.26.0 references, with restricted conventional copyright notice substitutions for MIT/BSD. Every license layer must be recognized and digest verified. All reference hashes participate in queue identity. Prior automatic-review and prefix CIs 47709881909 and 47709987957 passed. New CI pending; no live registry validation.

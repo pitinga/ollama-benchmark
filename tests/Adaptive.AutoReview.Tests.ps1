@@ -14,6 +14,18 @@ $bad='Apache-2.0';$badHash=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($b
 $catalog.LicenseTexts[$badHash]=$bad;$manifest.LicenseDigests=@($badHash)
 Assert-Equal ($null -eq (Get-AdaptiveApprovedLicense $catalog $manifest)) $true 'identifier alone refused'
 $catalog.LicenseTexts[$ld]=$license;$manifest.LicenseDigests=@($ld)
+$references=Get-AdaptiveLicenseReferences
+foreach($id in @('MIT','BSD-2-Clause','BSD-3-Clause','Unlicense','CC0-1.0')){
+    $text=$references[$id].Replace('<year>','2026').Replace('<copyright holders>','Example Foundation').Replace('<owner>','Example Foundation')
+    $digest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($text))
+    $catalog.LicenseTexts[$digest]=$text;$manifest.LicenseDigests=@($digest)
+    Assert-Equal (Get-AdaptiveApprovedLicense $catalog $manifest) $id "known complete $id"
+    $modified="$text Additional restriction applies."
+    $badDigest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($modified))
+    $catalog.LicenseTexts[$badDigest]=$modified;$manifest.LicenseDigests=@($digest,$badDigest)
+    Assert-Equal ($null -eq (Get-AdaptiveApprovedLicense $catalog $manifest)) $true 'any unknown layer blocks approval'
+}
+$manifest.LicenseDigests=@($ld)
 $mem=[IO.MemoryStream]::new();$bw=[IO.BinaryWriter]::new($mem)
 function Write-Str([string]$value){$data=[Text.Encoding]::UTF8.GetBytes($value);$bw.Write([uint64]$data.Length);$bw.Write($data)}
 $bw.Write([uint32]0x46554747);$bw.Write([uint32]3);$bw.Write([uint64]1);$bw.Write([uint64]7)
