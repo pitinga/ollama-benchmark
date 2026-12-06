@@ -145,3 +145,68 @@ function Invoke-AdaptivePrivateQueue {
     }
     & $Save $Nodes
 }
+
+
+function Get-AdaptivePrivateQueueComparison {
+    param([string]$Root,$Node,[string]$QueueIdentity)
+    # Compare the best measured configuration of each cache independently.
+    # This is not a paired single-lever experiment or a functional score.
+    $policy=Get-AdaptivePolicy
+    $records=[Collections.Generic.List[object]]::new()
+    $profiles=@($Node.Profiles)
+    if (@($profiles|Group-Object {$_.Cache}|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate comparison cache.'}
+    foreach($profile in $profiles) {
+        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity
+        if (@($data.Qualifications).Count -gt 1) {throw 'QUEUE: invalid comparison qualification count.'}
+        if (@($data.Qualifications).Count -eq 0) {continue}
+        $qualification=$data.Qualifications[0]
+        if ($qualification.Name -cne 'benchmark-model:latest' -or (ConvertTo-AdaptiveDigest $qualification.Digest) -cne $Node.Digest) {throw 'QUEUE: comparison qualification identity mismatch.'}
+        foreach($rung in @($qualification.ContextResults)) {
+            if ($rung.Context -notin $policy.ContextSteps -or $rung.BestSettings.Context -ne $rung.Context) {throw 'QUEUE: invalid comparison rung.'}
+            $matching=@($qualification.Measurements|Where-Object {$_.Id -ceq $rung.BestSettings.Id -and $_.Context -eq $rung.Context})
+            if ($matching.Count -ne 1) {throw 'QUEUE: comparison measurement identity mismatch.'}
+            $m=$matching[0]
+            # Recompute from saved repeated samples, never from a headline.
+            $decision=Get-AdaptiveContextDecision $rung.BestSettings $m
+            if ($decision.ContextQualified -ne $rung.Decision.ContextQualified -or $decision.RateEvidenceValid -ne $rung.Decision.RateEvidenceValid -or
+                ($decision.RateEvidenceValid -and [math]::Abs($decision.MinimumRate-$rung.Decision.MinimumRate) -gt 0.000001)) {throw 'QUEUE: comparison decision differs from saved samples.'}
+            $records.Add([ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256
+                Context=$rung.Context;Probe=$rung.BestSettings;Decision=$decision;Measurement=$m
+                ProfileCompleted=($data.Completed -eq $true -and $data.TraversalFinished -eq $true)
+                QualitySettingsMatch=($qualification.QualityEligible -eq $true -and $qualification.QualityContext -eq $rung.Context -and
+                    (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $qualification.QualitySettings)) -ceq (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $rung.BestSettings)))})
+        }
+    }
+    $rungs=@(foreach($ctx in $policy.ContextSteps) {
+        $rows=@($records.ToArray()|Where-Object {$_.Context -eq $ctx})
+        if (!$rows.Count) {continue}
+        if (@($rows|Group-Object {$_.Cache}|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate comparison rung.'}
+        $qualified=@($rows|Where-Object {$_.Decision.ContextQualified})
+        $best=$null
+        if ($qualified.Count) {
+            $best=$qualified|Sort-Object @{Expression={$_.Decision.MinimumRate};Descending=$true},@{Expression={if($_.Cache -ceq 'q8_0'){0}else{1}}}|Select-Object -First 1
+            $near=@($qualified|Where-Object {$_.Decision.MinimumRate -ge $best.Decision.MinimumRate*(1-$policy.MarginalGainFraction)})
+            if (@($near|Where-Object {$null -eq $_.Measurement.MinFreeRamBytes -or $_.Measurement.MinFreeRamBytes -lt $policy.ReserveRamBytes}).Count -eq 0) {
+                $best=$near|Sort-Object @{Expression={$_.Measurement.MinFreeRamBytes};Descending=$true},
+                    @{Expression={$_.Decision.MinimumRate};Descending=$true},@{Expression={if($_.Cache -ceq 'q8_0'){0}else{1}}}|Select-Object -First 1
+            }
+        }
+        $both=($rows.Count -eq 2 -and @($rows|Where-Object {!$_.Decision.ContextEvidenceValid}).Count -eq 0)
+        $summaryRows=@(foreach($row in $rows){
+            [ordered]@{Cache=$row.Cache;Campaign=$row.Campaign;SummarySha256=$row.SummarySha256
+                Qualified=$row.Decision.ContextQualified;MinimumRate=if($row.Decision.RateEvidenceValid){$row.Decision.MinimumRate}else{$null}
+                MinFreeRamBytes=if($row.Decision.RateEvidenceValid){$row.Measurement.MinFreeRamBytes}else{$null}
+                MedianTtftSec=if($row.Decision.RateEvidenceValid){$row.Measurement.MedianTtftSec}else{$null}
+                MedianPromptRate=if($row.Decision.RateEvidenceValid){$row.Measurement.MedianPromptRate}else{$null}
+                Probe=$row.Probe;ProfileCompleted=$row.ProfileCompleted}
+        })
+        [ordered]@{Context=$ctx;Profiles=$summaryRows;BothContextEvidenceValid=$both
+            PreferredMeasuredCache=if($best){$best.Cache}else{$null}
+            PreferenceScope=if(!$best){'NO_QUALIFIED_PROFILE'}elseif($both){'BEST_MEASURED_BOTH_CACHES'}else{'PROVISIONAL_MISSING_OR_INVALID_OTHER_CACHE'}
+            QualityReplayCandidate=if($ctx -eq $policy.FunctionalMinContext -and $best -and $best.QualitySettingsMatch -and $best.Decision.QualityEligible) {
+                [ordered]@{Cache=$best.Cache;Campaign=$best.Campaign;SummarySha256=$best.SummarySha256;Probe=$best.Probe
+                    Status='RECORDED_NOT_REPLAYED';Provisional=(!$both -or !$best.ProfileCompleted)}
+            }else{$null}}
+    })
+    [ordered]@{Method='BEST_MEASURED_PROFILE_BY_CONTEXT_V1';Rungs=$rungs;QualityReplayCandidate=(@($rungs|Where-Object Context -eq $policy.FunctionalMinContext)|Select-Object -First 1).QualityReplayCandidate;QualityComplete=$false}
+}

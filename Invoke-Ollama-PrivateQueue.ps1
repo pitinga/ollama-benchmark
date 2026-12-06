@@ -69,7 +69,8 @@ try {
     $save={
         param($queueRows)
         $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
-            SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)}})
+            SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
+            Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
             GlobalCoverageComplete=$false;QualityComplete=$false;UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows})) -Replace
     }

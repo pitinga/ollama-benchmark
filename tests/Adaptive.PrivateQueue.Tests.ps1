@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Scheduler','Checkpoint','Download','OwnedServer','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Scheduler','Qualification','Checkpoint','Download','OwnedServer','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Candidate($Family,$Tag,$Digest,$Size,$Quant='Q4_K_M'){
     [ordered]@{Name="$Family"+':'+$Tag;Family=$Family;Tag=$Tag;Digest=$Digest;ParametersB=$Size;SizeBytes=$Size*1GB
@@ -84,5 +84,38 @@ try {
     $path=Join-Path $root "$($n.Profiles[1].Campaign)/performance-summary.json"
     [IO.File]::AppendAllText($path,' ')
     Assert-Throws {Get-AdaptivePrivateQueueOutcome $root $n $queueId} 'mutated summary rejected'
+} finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('private-queue-comparison-'+[guid]::NewGuid())
+function Make-ComparisonProfile([string]$Cache,[double]$Rate,[long]$Ram) {
+    $identity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';QueueIdentity=$queueId;ManifestDigest=$digest;RuntimeProfile=@{RequestedKvCache=$Cache}}
+    $bytes=Get-AdaptiveJsonBytes $identity;$id=Get-AdaptiveSha256 $bytes
+    $dir=Join-Path $root $id;$null=[IO.Directory]::CreateDirectory($dir)
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'identity.json') $bytes
+    $probe=New-AdaptiveProbe 'context-16384' 0 8 16384
+    $samples=@(1..$probe.Repeats|ForEach-Object {@{Status='OK';Rate=$Rate;InputTokens=$probe.InputTarget;OutputTokens=$probe.OutputTarget;DoneReason='length'}})
+    $measurement=@{Id=$probe.Id;Context=$probe.Context;Status='OK';Stable=$true;RetrievalPassed=$true;Samples=$samples;MinFreeRamBytes=$Ram
+        MedianTtftSec=1;MedianPromptRate=30;EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$Cache;FlashAttention=$true}}
+    $decision=Get-AdaptiveContextDecision $probe $measurement
+    Assert-Equal $decision.QualityEligible $true 'comparison fixture qualified'
+    $summary=@{Protocol='3.8';Campaign=$id;Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT';Completed=$true;TraversalFinished=$true
+        Candidates=@(@{Name='benchmark-model:latest';Digest=$digest;DeferredProbes=0})
+        Qualifications=@(@{Name='benchmark-model:latest';Digest=$digest;QualityEligible=$true;QualityContext=16384;QualitySettings=$probe
+            Measurements=@($measurement);ContextResults=@(@{Context=16384;BestSettings=$probe;Decision=$decision})})}
+    $data=Get-AdaptiveJsonBytes $summary
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'performance-summary.json') $data
+    @{Cache=$Cache;Campaign=$id;SummarySha256=(Get-AdaptiveSha256 $data)}
+}
+try {
+    $null=[IO.Directory]::CreateDirectory($root)
+    $n=@{Digest=$digest;Profiles=@((Make-ComparisonProfile 'q8_0' 12 2GB))}
+    $comparison=Get-AdaptivePrivateQueueComparison $root $n $queueId
+    Assert-Equal $comparison.Rungs[0].PreferenceScope 'PROVISIONAL_MISSING_OR_INVALID_OTHER_CACHE' 'single-cache preference provisional'
+    $n.Profiles+=@((Make-ComparisonProfile 'q4_0' 11.9 3GB))
+    $comparison=Get-AdaptivePrivateQueueComparison $root $n $queueId
+    Assert-Equal $comparison.Rungs[0].PreferredMeasuredCache 'q4_0' 'near-equivalent faster RAM margin preferred'
+    Assert-Equal $comparison.Rungs[0].BothContextEvidenceValid $true 'both independently qualified'
+    Assert-Equal $comparison.QualityReplayCandidate.Cache 'q4_0' '16K profile identified'
+    Assert-Equal $comparison.QualityReplayCandidate.Status 'RECORDED_NOT_REPLAYED' 'no quality claim'
+    Assert-Equal $comparison.QualityComplete $false 'performance never marks quality complete'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'
