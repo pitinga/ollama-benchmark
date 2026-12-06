@@ -32,3 +32,23 @@ function Get-AdaptiveHardwareAdmission {
     $result.Status='PENDING'
     return $result
 }
+
+function Get-AdaptiveContextBufferEstimate {
+    param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][int]$Context)
+    # Conservative f16 KV estimate from explicit transformer metadata, using
+    # all layers and KV heads (no credit for sliding windows or quantization).
+    # Runtime buffers are a provisional estimate, not a measured hard limit.
+    if ($Context -lt 2048 -or $Context -gt 65536 -or $Candidate.SizeBytes -le 0) {return}
+    $blocks=$Candidate.Blocks;$heads=$Candidate.KvHeads
+    $key=$Candidate.KeyLength;$value=$Candidate.ValueLength
+    foreach ($n in @($blocks,$heads,$key,$value)) {
+        if ($null -eq $n -or $n -is [string] -or ![double]::IsFinite([double]$n) -or $n -lt 1 -or $n -gt 65536 -or [math]::Floor([double]$n) -ne $n) {return}
+    }
+    # Some hybrid/recurrent architectures require additional state. Admit
+    # only explicitly supported conventional transformer architectures here.
+    if ($Candidate.Architecture -notin @('llama','qwen2','qwen3','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
+    $kv=[double]$Context*$blocks*$heads*($key+$value)*2
+    $buffer=[math]::Ceiling($kv*1.25+1GB+0.10*$Candidate.SizeBytes)
+    if ($buffer -gt 10TB -or $buffer -le 0) {return}
+    [pscustomobject]@{Bytes=[long]$buffer;KvBytes=[long]$kv;Method='f16-full-kv-plus-25pct-and-1gib-plus-10pct-weights-v1';EstimatedOnly=$true}
+}

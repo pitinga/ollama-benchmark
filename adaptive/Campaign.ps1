@@ -1,0 +1,123 @@
+#requires -Version 7.2
+# Installed-only pilot catalog. No model pull, deletion or inferred family
+# equivalence. Official remote discovery/enrichment remains a separate stage.
+function Get-AdaptiveInstalledPilotCatalog {
+    param([Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [scriptblock]$Request={param($path,$body,$timeout,$deadline) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline})
+    $tags=& $Request '/api/tags' $null 30 $DeadlineUtc
+    if ($tags.Data.models -isnot [array] -and $tags.Data.models -isnot [System.Collections.IList]) {throw 'CATALOG: invalid installed inventory.'}
+    $rows=[Collections.Generic.List[object]]::new()
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($m in @($tags.Data.models|Sort-Object name)) {
+        $name=[string]$m.name
+        if (!$name -or !$seen.Add($name)) {throw 'CATALOG: empty or duplicate exact tag.'}
+        $family=($name -split ':',2)[0]
+        $tag=if($name.Contains(':')){($name -split ':',2)[1]}else{'latest'}
+        $candidate=[ordered]@{Name=$name;Family=$family;Tag=$tag;Digest=(ConvertTo-AdaptiveDigest $m.digest)
+            SizeBytes=$m.size;Installed=$true;Status='METADATA_REQUIRED';Locality='UNVERIFIED';TextGeneration=$null
+            ParametersB=$null;Architecture=$null;Quantization=$null;Release=$null;ModelKind=$null;Tuning=$null;BackendProfile=$null
+            MaxContext=$null;Blocks=$null;KvHeads=$null;KeyLength=$null;ValueLength=$null}
+        if ($name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)' -or $m.remote_model -or $m.remote_host) {
+            $candidate.Status='EXCLUDED_REMOTE';$rows.Add($candidate);continue
+        }
+        if (!$candidate.Digest -or $m.size -le 0) {$rows.Add($candidate);continue}
+        if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(30)) {throw 'TIME_BUDGET: installed catalog incomplete.'}
+        $show=(& $Request '/api/show' @{model=$name} 30 $DeadlineUtc).Data
+        if ($show.remote_model -or $show.remote_host -or $show.details.remote_model -or $show.details.remote_host -or 'cloud' -cin @($show.capabilities)) {
+            $candidate.Status='EXCLUDED_REMOTE';$rows.Add($candidate);continue
+        }
+        $candidate=Merge-AdaptiveInstalledMetadata $candidate $m $show
+        $arch=[string]$candidate.Architecture
+        $info=$show.model_info
+        if ($candidate.TextGeneration -ne $true) {$candidate.Status='UNSUPPORTED_PROFILE'}
+        elseif ($arch -and $info."$arch.context_length" -ge 2048) {
+            $candidate.MaxContext=[int][math]::Min(65536,[double]$info."$arch.context_length")
+            $candidate.Blocks=$info."$arch.block_count"
+            $candidate.KvHeads=$info."$arch.attention.head_count_kv"
+            $candidate.KeyLength=$info."$arch.attention.key_length"
+            $candidate.ValueLength=$info."$arch.attention.value_length"
+            $heads=$info."$arch.attention.head_count";$embedding=$info."$arch.embedding_length"
+            if ($heads -gt 0 -and $embedding -gt 0 -and $embedding % $heads -eq 0) {
+                if (!$candidate.KeyLength) {$candidate.KeyLength=[int]($embedding/$heads)}
+                if (!$candidate.ValueLength) {$candidate.ValueLength=[int]($embedding/$heads)}
+            }
+            if (Get-AdaptiveContextBufferEstimate $candidate 2048) {$candidate.Status='PENDING'}
+        }
+        $rows.Add($candidate)
+    }
+    $aliases=@(Get-AdaptiveDigestAliases $rows.ToArray())
+    foreach ($alias in $aliases) {
+        $row=$rows|Where-Object {$_.Name -ceq $alias.Name}|Select-Object -First 1
+        if ($row.Status -eq 'PENDING') {$row.Status='DUPLICATE_DIGEST';$row.CanonicalName=$alias.CanonicalName}
+    }
+    [ordered]@{SchemaVersion=1;Method='installed-only-pilot-v1';Coverage='INSTALLED_ONLY';Candidates=$rows.ToArray()}
+}
+function Get-AdaptiveDiskBytes {
+    param([string]$Path)
+    $full=[IO.Path]::GetFullPath($Path)
+    if (![IO.Directory]::Exists($full)) {throw 'DISK: model or report directory missing.'}
+    [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full)).AvailableFreeSpace
+}
+function Get-AdaptivePilotHardware {
+    if (!$IsWindows) {throw 'Pilot supports Windows only.'}
+    $system=Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 10 -ErrorAction Stop
+    $cpu=@(Get-CimInstance Win32_Processor -OperationTimeoutSec 10 -ErrorAction Stop|Sort-Object DeviceID|ForEach-Object {
+        [ordered]@{Name=$_.Name;Cores=$_.NumberOfCores;LogicalCpus=$_.NumberOfLogicalProcessors}
+    })
+    $gpu=@(Get-CimInstance Win32_VideoController -OperationTimeoutSec 10 -ErrorAction Stop|Sort-Object PNPDeviceID|ForEach-Object {
+        [ordered]@{Name=$_.Name;Driver=$_.DriverVersion;Status=$_.Status}
+    })
+    $os=Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction Stop
+    $logical=[int]($cpu.LogicalCpus|Measure-Object -Sum).Sum
+    if ($system.TotalPhysicalMemory -le 0 -or $logical -lt 1) {throw 'HARDWARE: incomplete inventory.'}
+    [ordered]@{CPU=$cpu;GPU=$gpu;RamBytes=[long]$system.TotalPhysicalMemory;LogicalCpus=$logical
+        OS=[ordered]@{Version=$os.Version;Build=$os.BuildNumber};PowerShell=$PSVersionTable.PSVersion.ToString()
+        GpuAvailable=(@($gpu|Where-Object {$_.Status -eq 'OK' -and $_.Name -notmatch 'Basic Display|Remote Display'}).Count -gt 0)
+        DedicatedCreditBytes=0}
+}
+function Get-AdaptivePilotServerIdentity {
+    # Bind checkpoints to the observed running server process, not the
+    # caller's environment masquerading as an effective server profile.
+    $listeners=@(Get-NetTCPConnection -State Listen -LocalPort 11434 -ErrorAction Stop|Where-Object {$_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::1')})
+    $owners=@($listeners.OwningProcess|Sort-Object -Unique)
+    if ($owners.Count -ne 1) {throw 'PROFILE: ambiguous Ollama listener.'}
+    $process=Get-Process -Id $owners[0] -ErrorAction Stop
+    if ($process.ProcessName -notmatch '^ollama( app)?$' -or !$process.Path) {throw 'PROFILE: unexpected server executable.'}
+    [ordered]@{Mode='UNCHANGED_EXISTING_SERVER_PILOT';ProcessId=$process.Id;StartedUtc=$process.StartTime.ToUniversalTime().ToString('o')
+        ExecutableSha256=(Get-FileHash -LiteralPath $process.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        EffectiveAdvancedOptions='UNVERIFIED';Backend='OBSERVED_ALLOCATION_ONLY'}
+}
+function Invoke-AdaptivePerformanceCampaign {
+    param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
+        [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure)
+    $queue=@($Catalog.Candidates|ForEach-Object {
+        $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
+    })
+    $history=[Collections.Generic.List[string]]::new()
+    $results=[Collections.Generic.List[object]]::new()
+    $summaryPath=Join-Path $Store.Directory 'performance-summary.json'
+    $save={
+        $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
+            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray()
+            Completed=(@($queue|Where-Object Status -eq 'PENDING').Count -eq 0);UpdatedUtc=[datetime]::UtcNow.ToString('o')}
+        Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $snapshot) -Replace
+    }
+    & $save
+    while ($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(60)) {
+        $candidate=Get-AdaptiveNextCandidate $queue $history.ToArray()
+        if (!$candidate) {break}
+        $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $Store $c $p $Measure}
+        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback
+        $candidate.Status=$qualification.Status
+        $candidate.QualityEligible=$qualification.QualityEligible
+        $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext
+        $candidate.StopReason=$qualification.StopReason
+        $results.Add($qualification);$history.Add($candidate.Family)
+        foreach ($skipped in @(Get-AdaptivePrunedDescendants $candidate $qualification $queue)) {
+            $descendant=$queue|Where-Object {$_.Name -ceq $skipped.Name}|Select-Object -First 1
+            $descendant.Status=$skipped.Status;$descendant.PrunedBy=$skipped.Ancestor
+        }
+        & $save
+    }
+    Get-Content -LiteralPath $summaryPath -Raw|ConvertFrom-Json -AsHashtable
+}

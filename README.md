@@ -74,3 +74,7 @@ The hardware benchmark is deliberately not executed on hosted CI runners.
 Independent static reviews and design decisions: [review history](docs/review/).
 
 See [HANDOFF.md](HANDOFF.md) for the agreed roadmap (functional code tests, hardware-aware catalog, recommendations, community dataset, advanced agent benchmarks and platform portability), current validation status, and explicit gaps.
+
+### V3.8 development branch
+
+An installed-only adaptive pilot entry is under development in Ollama-Benchmark-Adaptive.ps1. It is not the released benchmark and must not be used before CI and safety review. It requires explicit pilot/exclusive server-use acknowledgement; no downloads, no model deletion, no persistent Ollama setting changes. Remote catalog, advanced profiles, full quality coverage and live validation remain pending. The V3.7 instructions above remain historical.
