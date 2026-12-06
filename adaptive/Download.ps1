@@ -1,6 +1,7 @@
 #requires -Version 7.2
 # Experimental digest-pinned staging service. No native pull of a mutable
 # tag; never write to or delete from the user's Ollama store.
+. (Join-Path $PSScriptRoot 'Retention.ps1')
 function New-AdaptiveStagingPlan {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][byte[]]$RawManifest,
         [Parameter(Mandatory)]$Reviewed,[Parameter(Mandatory)]$Hardware,
@@ -154,7 +155,10 @@ function Invoke-AdaptiveStagedDownload {
     $lock=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try {
         $guard=if($ResourceGuard){$ResourceGuard}else{{param([long]$upcoming=0) Assert-AdaptiveStagingGuard $root $DeadlineUtc $FreeBytes $upcoming}}
-        & $guard
+        # Reclamation must be possible even below the disk floor; use a
+        # separate guard without a disk-space assertion until admission.
+        $retentionGuard=if($ResourceGuard){$ResourceGuard}else{{if ($DeadlineUtc -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt $p.ReserveRamBytes) {throw 'RETENTION: resource/deadline guard.'}}}
+        & $retentionGuard
         $ledgerPath=Assert-AdaptiveStagePath (Join-Path $root 'ledger.json') -MayNotExist
         $ledger=if([IO.File]::Exists($ledgerPath)){
             $data=Get-Content -LiteralPath $ledgerPath -Raw|ConvertFrom-Json -AsHashtable
@@ -177,9 +181,21 @@ function Invoke-AdaptiveStagedDownload {
         # First validate identity, license, RAM, and current disk floors.
         # Calculate additional bytes only after verifying existing blobs.
         $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0
+        if ($staging.Status -cnotin @('STAGING_ADMITTED','DISK_ADMISSION_DEFERRED')) {return $staging}
+        # Validated candidate identity and RAM first. No current-target eviction.
+        $targetDigest=ConvertTo-AdaptiveDigest $Candidate.Digest
+        $decision=Get-AdaptiveStageRetentionDecision $root $targetDigest
+        if ($decision -and $decision.Decision.State -ceq 'REJECTED') {return @{Status='REJECTED_STAGED_VARIANT';ManifestDigest=$targetDigest}}
+        $null=Invoke-AdaptiveStageReclamationLocked $root 0 $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
+        $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
+        $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0
         if ($staging.Status -cne 'STAGING_ADMITTED') {return $staging}
         $directory=Assert-AdaptiveStagePath (Join-Path $root $staging.ManifestDigest) -MayNotExist
         $null=[IO.Directory]::CreateDirectory($directory)
+        Initialize-AdaptiveStageOwnership $directory $staging.ManifestDigest $RawManifest
+        $evictionPath=Assert-AdaptiveStagePath (Join-Path $directory 'eviction.json') -MayNotExist
+        if ([IO.File]::Exists($evictionPath) -and (Read-AdaptiveStageJson $evictionPath).State -cne 'DONE') {throw 'RETENTION: interrupted eviction must be recovered first.'}
         $receiptPath=Assert-AdaptiveStagePath (Join-Path $directory 'staged.json') -MayNotExist
         $manifestPath=Assert-AdaptiveStagePath (Join-Path $directory 'manifest.json') -MayNotExist
         $missing=[Collections.Generic.List[object]]::new()
@@ -196,6 +212,12 @@ function Invoke-AdaptiveStagedDownload {
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
         $needed=$charge+[long]$RawManifest.Length+1MB
         $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed
+        if ($admission.Status -ceq 'DISK_ADMISSION_DEFERRED') {
+            $null=Invoke-AdaptiveStageReclamationLocked $root $needed $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
+            $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
+            $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+            $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed
+        }
         if ($admission.Status -cne 'STAGING_ADMITTED') {return $admission}
         # Record expected transfer bytes before the attempt for telemetry.
         # This counter never limits new downloads or retries.

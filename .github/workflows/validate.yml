@@ -118,6 +118,11 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Download.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive download staging tests failed' }
+      - name: Run V3.8 staging retention tests
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File tests/Adaptive.Retention.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive staging retention tests failed' }
       - name: Static analysis (errors are blocking)
         shell: pwsh
         run: |
@@ -170,3 +175,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version remote catalog tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Download.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version staging tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Retention.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version staging retention tests failed' }
