@@ -13,13 +13,22 @@ function Get-AdaptiveFunctionalSummaries {
     $root=Join-Path $Store.Directory 'functional'
     if (![IO.Directory]::Exists($root)) {return}
     $admissions=@{}
+    $deferredAdmissions=@{}
     foreach ($file in @(Get-ChildItem -LiteralPath $Store.Directory -File -Filter 'functional-admission-*.json')) {
         if ($file.Name -cnotmatch '^functional-admission-([a-f0-9]{64})\.json$') {continue}
         $hash=$Matches[1]
         if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $hash) {throw 'REPORT: functional admission integrity mismatch.'}
         $ad=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -AsHashtable
         $matches=@($Performance.Qualifications|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest -and $_.QualityEligible -eq $true})
-        if ($ad.protocol -cne '3.8' -or $matches.Count -ne 1 -or $ad.qualification.QualityContext -ne 16384) {throw 'REPORT: functional admission is not linked to this campaign.'}
+        if ($ad.protocol -cne '3.8' -or $ad.qualification.QualityContext -ne 16384) {throw 'REPORT: invalid functional admission.'}
+        # During replay, prior functional artifacts can precede rehydration of
+        # their corresponding performance qualification. Do not publish them
+        # until the exact qualification has been restored and checked.
+        if ($matches.Count -eq 0 -and !$Performance.TraversalFinished -and @($Performance.Candidates|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest}).Count -eq 1) {
+            $deferredAdmissions[$hash]=$true
+            continue
+        }
+        if ($matches.Count -ne 1) {throw 'REPORT: functional admission is not linked to this campaign.'}
         $expected=Get-AdaptiveFunctionalAdmission $matches[0] $ad.ollama
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $expected)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $ad))) {throw 'REPORT: qualification evidence changed.'}
         $admissions[$hash]=$ad
@@ -33,6 +42,7 @@ function Get-AdaptiveFunctionalSummaries {
         $data=Get-Content -LiteralPath $summary -Raw|ConvertFrom-Json -AsHashtable
         $meta=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json -AsHashtable
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $data.manifest)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $meta))) {throw 'REPORT: functional summary manifest mismatch.'}
+        if ($deferredAdmissions.ContainsKey([string]$meta.source.admission_sha256)) {continue}
         $ad=$admissions[[string]$meta.source.admission_sha256]
         if (!$ad -or $meta.protocol -cne 'functional-adaptive-v2' -or $meta.model -cne $ad.qualification.Name -or
             (ConvertTo-AdaptiveDigest $meta.digest) -cne (ConvertTo-AdaptiveDigest $ad.qualification.Digest) -or
@@ -56,7 +66,7 @@ function Get-AdaptiveFunctionalSummaries {
 }
 function New-AdaptiveReport {
     param([Parameter(Mandatory)]$Performance,$Heuristic,[object[]]$Functional=@(),
-        [datetime]$DeadlineUtc,[datetime]$SessionStartUtc,[switch]$Sanitized)
+        [datetime]$DeadlineUtc=[datetime]::MinValue,[datetime]$SessionStartUtc=[datetime]::MinValue,[switch]$Sanitized)
     if ($Performance.Protocol -cne '3.8') {throw 'REPORT: incompatible performance protocol.'}
     if ($Heuristic -and ($Heuristic.Protocol -cne '3.8' -or $Heuristic.Campaign -cne $Performance.Campaign)) {throw 'REPORT: incompatible heuristic summary.'}
     $families=[ordered]@{}
@@ -92,7 +102,7 @@ function New-AdaptiveReport {
                 if ($elapsed -gt 0 -and !$c.DeferredProbes -and $c.StopReason -ne 'UNCONFIRMED' -and $c.Status -in @('QUALIFIED','PERFORMANCE_QUALIFIED','REDUCED_TUNING_EXHAUSTED','BELOW_PERFORMANCE_FLOOR')) {$times.Add($elapsed)}
             }
         }
-        $heur=@($Heuristic.Models|Where-Object {$_.Name -ceq $c.Name -and $_.Digest -ceq $c.Digest})
+        $heur=@($Heuristic.Models|Where-Object {$q.QualityEligible -eq $true -and $_.Name -ceq $c.Name -and $_.Digest -ceq $c.Digest})
         if ($heur.Count -gt 1) {throw 'REPORT: duplicate heuristic result.'}
         $heuristicScore=if($heur.Count -eq 1){[ordered]@{Type='HEURISTIC_LEXICAL_EVIDENCE';Scheduled=14;Attempted=$heur[0].Attempted;Valid=$heur[0].Valid
             EvidencePct=if($heur[0].Completed -eq $true -and $heur[0].Attempted -eq 14){Get-AdaptiveReportedNumber $heur[0].EvidencePct}else{$null}}}else{$null}
@@ -105,11 +115,11 @@ function New-AdaptiveReport {
             SizeGiB=if($c.SizeBytes -gt 0){Get-AdaptiveReportedNumber ($c.SizeBytes/1GB)}else{$null}
             Status=$c.Status;StopReason=$c.StopReason;PrunedBy=if($c.PrunedBy){if($Sanitized){$names[[string]$c.PrunedBy]}else{$c.PrunedBy}}else{$null}
             MaximumQualifiedContext=$q.MaximumQualifiedContext;QualityEligible=($q.QualityEligible -eq $true)
-            Rungs=$rungs;RecordedProbeElapsedSec=$elapsed;Heuristic=$heuristicScore;FunctionalRuns=$runs}
+            Rungs=$rungs;DeferredProbes=$c.DeferredProbes;RecordedProbeElapsedSec=$elapsed;Heuristic=$heuristicScore;FunctionalRuns=$runs}
         $rows.Add($row)
     }
     $pending=@($rows|Where-Object Status -in @('PENDING','WAITING_Q4_EVIDENCE')).Count
-    $blocked=@($rows|Where-Object {$_.Status -in @('METADATA_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.StopReason -eq 'UNCONFIRMED'}).Count
+    $blocked=@($rows|Where-Object {$_.Status -in @('METADATA_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED','DOWNLOAD_BUDGET_DEFERRED') -or $_.StopReason -eq 'UNCONFIRMED' -or $_.DeferredProbes -gt 0}).Count
     $range=$null
     if ($pending -eq 0) {$range=[ordered]@{LowerSec=0;UpperSec=0;MeasuredCandidates=$times.Count}}
     elseif ($times.Count -ge 2) {
@@ -117,7 +127,7 @@ function New-AdaptiveReport {
     }
     [ordered]@{Protocol='3.8';Campaign=if($Sanitized){$null}else{$Performance.Campaign};Sanitized=[bool]$Sanitized
         Coverage=$Performance.Coverage;TraversalFinished=$Performance.TraversalFinished;PerformanceCompleted=$Performance.Completed
-        GlobalCoverageComplete=$false;StatusCounts=[ordered]@{Total=$rows.Count;Measured=@($rows|Where-Object {$_.Rungs.Count -gt 0}).Count
+        GlobalCoverageComplete=$false;StatusCounts=[ordered]@{Total=$rows.Count;Measured=@($rows|Where-Object {@($_.Rungs|Where-Object {$null -ne $_.GenerationTokSec}).Count -gt 0}).Count
             Qualified=@($rows|Where-Object QualityEligible).Count;PendingQueue=$pending;Blocked=$blocked}
         Timing=[ordered]@{SessionElapsedSec=if($SessionStartUtc -ne [datetime]::MinValue){[math]::Round([math]::Max(0,([datetime]::UtcNow-$SessionStartUtc).TotalSeconds),1)}else{$null}
             SessionRemainingSec=if($DeadlineUtc -ne [datetime]::MinValue){[math]::Round([math]::Max(0,($DeadlineUtc-[datetime]::UtcNow).TotalSeconds),1)}else{$null}
@@ -131,7 +141,7 @@ function ConvertTo-AdaptiveReportCell {
     ([string]$Value).Replace('\','\\').Replace('|','\|').Replace([char]13,' ').Replace([char]10,' ').Replace('<','&lt;').Replace('>','&gt;')
 }
 function Write-AdaptiveCampaignReport {
-    param([Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Performance,[datetime]$DeadlineUtc,[datetime]$SessionStartUtc,[switch]$ExportSanitized)
+    param([Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Performance,[datetime]$DeadlineUtc=[datetime]::MinValue,[datetime]$SessionStartUtc=[datetime]::MinValue,[switch]$ExportSanitized)
     if ($Performance.Campaign -cne $Store.IdentityHash) {throw 'REPORT: campaign mismatch.'}
     $heuristic=$null
     $hp=Join-Path $Store.Directory 'heuristic-summary.json'
@@ -139,7 +149,7 @@ function Write-AdaptiveCampaignReport {
     $functional=@(Get-AdaptiveFunctionalSummaries $Store $Performance)
     $modes=if($ExportSanitized){@($false,$true)}else{@($false)}
     foreach ($public in $modes) {
-        $report=New-AdaptiveReport $Performance $heuristic $functional $DeadlineUtc $SessionStartUtc -Sanitized:$public
+        $report=New-AdaptiveReport -Performance $Performance -Heuristic $heuristic -Functional $functional -DeadlineUtc $DeadlineUtc -SessionStartUtc $SessionStartUtc -Sanitized:$public
         $prefix=if($public){'public-summary'}else{'campaign-report'}
         Write-AdaptiveAtomicBytes (Join-Path $Store.Directory "$prefix.json") (Get-AdaptiveJsonBytes $report) -Replace
         $lines=[Collections.Generic.List[string]]::new()
