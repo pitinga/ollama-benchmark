@@ -1,5 +1,7 @@
 """Model-only patch evaluation inside an explicit, offline prepared image."""
+import hashlib
 import json
+import stat
 import os
 from pathlib import Path
 import re
@@ -100,6 +102,43 @@ def paths_in_patch(root, patch):
         raise ValueError("Empty patch")
     return paths
 
+def protected_fingerprints(root, paths):
+    """Bounded integrity check for test-patch files, not adversarial proof."""
+    evidence={}
+    total=0
+    for name in sorted(paths):
+        if not safe(name):
+            raise HarnessError("SWE_PROTECTED_PATH_INVALID")
+        path=root/name
+        # Even deleted files must not become aliases of another path.
+        if path.resolve()!=path:
+            raise HarnessError("SWE_PROTECTED_PATH_INVALID")
+        if not path.exists():
+            evidence[name]=None
+            continue
+        before=path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise HarnessError("SWE_PROTECTED_PATH_INVALID")
+        total+=before.st_size
+        if total>MAX_SOURCE:
+            raise HarnessError("SWE_PROTECTED_FILE_BUDGET")
+        digest=hashlib.sha256()
+        remaining=before.st_size
+        with path.open("rb") as stream:
+            while remaining:
+                chunk=stream.read(min(remaining,1024*1024))
+                if not chunk:
+                    raise HarnessError("SWE_PROTECTED_FILE_CHANGED")
+                digest.update(chunk)
+                remaining-=len(chunk)
+            if stream.read(1):
+                raise HarnessError("SWE_PROTECTED_FILE_CHANGED")
+        after=path.lstat()
+        if (before.st_size,before.st_mtime_ns,before.st_ino)!=(after.st_size,after.st_mtime_ns,after.st_ino):
+            raise HarnessError("SWE_PROTECTED_FILE_CHANGED")
+        evidence[name]=(before.st_size,stat.S_IMODE(before.st_mode),digest.hexdigest())
+    return evidence
+
 def apply(root, patch):
     for opts in (["--check"],[]):
         result=subprocess.run(["git","apply","--whitespace=nowarn",*opts,"-"],cwd=root,input=patch.encode(),
@@ -137,6 +176,7 @@ def evaluate(payload):
         protected=paths_in_patch(root,test_patch)
         if not apply(root,test_patch):
             raise HarnessError("SWE_TEST_PATCH_FAILED")
+        protected_before=protected_fingerprints(root,protected)
         if patch.strip():
             try:
                 paths=paths_in_patch(root,patch)
@@ -148,11 +188,15 @@ def evaluate(payload):
                 return {"status":"FAIL","reason":"PATCH_OUTSIDE_REVIEWED_SOURCE"}
             if not apply(root,patch):
                 return {"status":"FAIL","reason":"PATCH_DID_NOT_APPLY"}
+        if protected_fingerprints(root,protected)!=protected_before:
+            raise HarnessError("SWE_PROTECTED_TEST_CHANGED")
         output=Path(temp)/"test-results.json"
         # Trusted image-local adapter runs with explicit project/output args;
         # it must normalize actual test results, never infer a pass from exit 0.
         proc=subprocess.run(["/bin/bash",str(RUNNER),str(root),str(output)],cwd=root,
                             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=540,check=False)
+        if protected_fingerprints(root,protected)!=protected_before:
+            raise HarnessError("SWE_PROTECTED_TEST_CHANGED")
         if proc.returncode:
             diagnostic={21:"SWE_RECIPE_INVALID",22:"SWE_TEST_COMMAND_TIMEOUT",
                         23:"SWE_TEST_COMMAND_UNAVAILABLE",24:"SWE_REPORT_MISSING",
