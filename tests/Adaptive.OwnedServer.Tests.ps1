@@ -27,6 +27,47 @@ try {
     Assert-Equal ($null -eq (Get-AdaptivePrivatePilotRejection $summary $digest)) $true 'incomplete campaign retained'
     $summary.Completed=$true;$summary.Qualifications[0].Screen.MaximumObservedRate=5
     Assert-Equal ($null -eq (Get-AdaptivePrivatePilotRejection $summary $digest)) $true 'floor is strict less than five'
+    # Exercise real nested task-wait scope without HTTP or an Ollama install.
+    # The mock deliberately binds Guard/Session/file variables to reproduce
+    # the downstream dynamic shadowing from the real integration failure.
+    & {
+        function Assert-AdaptiveOwnedServer {param($Session);$script:ownedGuardAssertions++}
+        function Invoke-AdaptiveLocalRequest {
+            param($Path,$Body,$TimeoutSeconds,$DeadlineUtc,[scriptblock]$Guard,$GenerationWallBudgetSec,$Port)
+            $Session=@{Wrapper=@{HasExited=$true}}
+            $file='foreign'
+            $completion=[Threading.Tasks.TaskCompletionSource[string]]::new()
+            $completion.SetResult('transport-ok')
+            $cancel=[Threading.CancellationTokenSource]::new()
+            try {
+                $value=Wait-AdaptiveHttpTask $completion.Task $cancel $Guard
+                @{Data=@{version=$value}}
+            }finally{$cancel.Dispose()}
+        }
+        $script:ownedGuardAssertions=0
+        $script:ownedGuardCalls=0
+        $stdout=Join-Path $root 'stdout.log';$stderr=Join-Path $root 'stderr.log'
+        [IO.File]::WriteAllText($stdout,'fixture');[IO.File]::WriteAllText($stderr,'fixture')
+        $fakeJob=[pscustomobject]@{}
+        $fakeJob|Add-Member -MemberType ScriptMethod -Name Contains -Value {param($Process);$true}
+        $ownedSession=@{Wrapper=@{HasExited=$false};Process=@{HasExited=$false};Job=$fakeJob;Port=11435;Stdout=$stdout;Stderr=$stderr}
+        $until=[datetime]::UtcNow.AddMinutes(1)
+        $value=Invoke-AdaptiveOwnedServerRequest $ownedSession '/api/version' $null 15 $until {$script:ownedGuardCalls++}
+        Assert-Equal $value.Data.version 'transport-ok' 'nested transport returns exact result'
+        Assert-Equal $script:ownedGuardCalls 1 'caller safety guard called once, not recursively'
+        Assert-Equal $script:ownedGuardAssertions 2 'owned server asserted before and after transport'
+        $value=Invoke-AdaptiveOwnedServerRequest $ownedSession '/api/version' $null 15 $until
+        Assert-Equal $value.Data.version 'transport-ok' 'null guard still checks ownership'
+        Assert-Equal $script:ownedGuardCalls 1 'no stale guard reused'
+        $failure=$null
+        try{Invoke-AdaptiveOwnedServerRequest $ownedSession '/api/version' $null 15 $until {throw 'fixture emergency RAM'}|Out-Null}catch{$failure=$_.Exception.Message}
+        Assert-Equal $failure 'fixture emergency RAM' 'caller safety failure propagated'
+        $ownedSession.Wrapper.HasExited=$true
+        $failure=$null
+        try{Invoke-AdaptiveOwnedServerRequest $ownedSession '/api/version' $null 15 $until {$script:ownedGuardCalls++}|Out-Null}catch{$failure=$_.Exception.Message}
+        Assert-Equal $failure 'SERVER: owned process exited.' 'exited process remains blocked'
+        Assert-Equal $script:ownedGuardCalls 1 'no caller guard after lost ownership'
+    }
     if ($IsWindows) {
         Initialize-AdaptiveOwnedJob
         $job=[AdaptiveBenchmark.OwnedJob]::new()

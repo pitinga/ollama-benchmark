@@ -44,14 +44,21 @@ function Invoke-AdaptiveOwnedServerRequest {
     param([Parameter(Mandatory)]$Session,[string]$Path,[hashtable]$Body,[int]$Timeout,[datetime]$Deadline,
         [scriptblock]$Guard,[double]$WallBudget=0)
     Assert-AdaptiveOwnedServer $Session
-    $localGuard={
-        if ($Session.Wrapper.HasExited -or $Session.Process.HasExited -or !$Session.Job.Contains($Session.Process)) {throw 'SERVER: owned process exited.'}
-        if ($Guard) {& $Guard}
-        foreach($file in @($Session.Stdout,$Session.Stderr)){
-            if ([IO.FileInfo]::new($file).Length -gt 64MB) {throw 'SERVER: log budget exceeded.'}
+    # PowerShell resolves scriptblock variables dynamically. The HTTP
+    # transport and task waiter both bind a parameter named Guard; reading
+    # $Guard inside the wrapper would resolve to the wrapper itself.
+    # Use invocation-specific names distinct from the downstream scopes.
+    $ownedRequestCallerGuard=$Guard
+    $ownedRequestSession=$Session
+    $ownedRequestGuard={
+        if ($ownedRequestSession.Wrapper.HasExited -or $ownedRequestSession.Process.HasExited -or
+            !$ownedRequestSession.Job.Contains($ownedRequestSession.Process)) {throw 'SERVER: owned process exited.'}
+        if ($ownedRequestCallerGuard) {& $ownedRequestCallerGuard}
+        foreach($ownedRequestLog in @($ownedRequestSession.Stdout,$ownedRequestSession.Stderr)){
+            if ([IO.FileInfo]::new($ownedRequestLog).Length -gt 64MB) {throw 'SERVER: log budget exceeded.'}
         }
     }
-    $response=Invoke-AdaptiveLocalRequest $Path $Body $Timeout $Deadline $localGuard -GenerationWallBudgetSec $WallBudget -Port $Session.Port
+    $response=Invoke-AdaptiveLocalRequest $Path $Body $Timeout $Deadline $ownedRequestGuard -GenerationWallBudgetSec $WallBudget -Port $Session.Port
     Assert-AdaptiveOwnedServer $Session
     $response
 }

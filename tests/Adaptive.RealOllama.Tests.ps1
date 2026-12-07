@@ -69,6 +69,7 @@ try {
         Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
     $installed=Get-AdaptiveInstalledPilotCatalog $deadline -Request $request
     $local=$installed.Candidates[0]
+    Write-Host 'REAL_CI: installed catalog acquired; validating geometry.'
     if ($installed.Candidates.Count -ne 1 -or $local.Digest -cne $manifest.Digest -or $local.Quantization -cne 'Q2_K'){throw 'REAL_CI: installed identity mismatch.'}
     $estimate=Get-AdaptiveContextBufferEstimate $local 2048
     if (!$estimate -or $estimate.Bytes -gt $review.ContextBufferBytes){throw 'REAL_CI: runtime geometry differs from review.'}
@@ -93,7 +94,11 @@ try {
     $profileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $session $cursor) 'q4_0' -Probe $p}
     $measure={param($c,$p)
         Invoke-AdaptiveRuntimeProbe $c $p $deadline $admit $journal -Request $request -ProfileStart $profileStart -ProfileVerify $profileVerify}
+    Write-Host 'REAL_CI: starting real CPU runtime probe.'
     $result=Invoke-AdaptiveCheckpointedProbe $store $local $probe $measure
+    [ordered]@{Stage='RUNTIME_PROBE';Status=$result.Status;ProfileStatus=$result.EffectiveProfile.Status;
+        EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention;
+        SampleCount=@($result.Samples).Count;Admission=$result.Admission.Status}|ConvertTo-Json -Compress
     # A tiny model may stop before 64 tokens. Preserve actual sample status;
     # do not loosen the qualification policy or count invalid samples as OK.
     if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or

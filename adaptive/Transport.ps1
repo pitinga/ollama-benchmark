@@ -7,15 +7,16 @@ function Test-AdaptiveGenerationWallBudgetExceeded {
 }
 # Bounded local-only transport, with no proxy or redirects.
 function Wait-AdaptiveHttpTask {
-    param([System.Threading.Tasks.Task]$Task,[System.Threading.CancellationTokenSource]$Cancellation,[scriptblock]$Guard,[scriptblock]$DuringWait)
+    param([System.Threading.Tasks.Task]$Task,[System.Threading.CancellationTokenSource]$Cancellation,
+        [Alias('Guard')][scriptblock]$HttpWaitGuard,[Alias('DuringWait')][scriptblock]$HttpWaitBudgetGuard)
     while (!$Task.IsCompleted) {
         $Cancellation.Token.ThrowIfCancellationRequested()
-        if ($Guard) {& $Guard}
-        if ($DuringWait) {& $DuringWait}
+        if ($HttpWaitGuard) {& $HttpWaitGuard}
+        if ($HttpWaitBudgetGuard) {& $HttpWaitBudgetGuard}
         Start-Sleep -Milliseconds 100
     }
     $Cancellation.Token.ThrowIfCancellationRequested()
-    if ($Guard) {& $Guard}
+    if ($HttpWaitGuard) {& $HttpWaitGuard}
     $Task.GetAwaiter().GetResult()
 }
 function Invoke-AdaptiveLocalRequest {
@@ -24,7 +25,7 @@ function Invoke-AdaptiveLocalRequest {
         [hashtable]$Body,
         [Parameter(Mandatory)][int]$TimeoutSeconds,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
-        [scriptblock]$Guard,
+        [Alias('Guard')][scriptblock]$HttpRequestGuard,
         [ValidateRange(0,1800)][double]$GenerationWallBudgetSec=0,
         [ValidateRange(11434,65535)][int]$Port=11434
     )
@@ -52,13 +53,13 @@ function Invoke-AdaptiveLocalRequest {
     }
     try {
         if ($null -ne $Body) {$req.Content=[Net.Http.StringContent]::new((ConvertTo-Json -InputObject $Body -Depth 16 -Compress),[Text.Encoding]::UTF8,'application/json')}
-        $resp=Wait-AdaptiveHttpTask ($client.SendAsync($req,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token)) $cts $Guard
+        $resp=Wait-AdaptiveHttpTask ($client.SendAsync($req,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token)) $cts $HttpRequestGuard
         if (!$resp.IsSuccessStatusCode) {throw "HTTP_ERROR: $([int]$resp.StatusCode) from $Path"}
-        $stream=Wait-AdaptiveHttpTask ($resp.Content.ReadAsStreamAsync($cts.Token)) $cts $Guard
+        $stream=Wait-AdaptiveHttpTask ($resp.Content.ReadAsStreamAsync($cts.Token)) $cts $HttpRequestGuard
         $reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true))
         $buffer=[char[]]::new(4096)
         while ($true) {
-            $count=Wait-AdaptiveHttpTask ($reader.ReadAsync($buffer,0,$buffer.Length)) $cts $Guard $budgetGuard
+            $count=Wait-AdaptiveHttpTask ($reader.ReadAsync($buffer,0,$buffer.Length)) $cts $HttpRequestGuard $budgetGuard
             if (!$count) {break}
             $total+=$count
             if ($total -gt 4MB) {throw 'HTTP_ERROR: response exceeds character limit.'}
