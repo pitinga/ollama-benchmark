@@ -112,10 +112,15 @@ def score(baseline, observed):
     expected=set(baseline)
     if not isinstance(observed,dict) or not all(isinstance(k,str) and v in ("PASS","FAIL","SKIP") for k,v in observed.items()):
         raise HarnessError("SWE_TEST_RESULT_INVALID")
-    baseline_ok=all(observed.get(n,"MISSING")==status for n,status in baseline.items())
-    passed=all(observed.get(n)=="PASS" for n in expected)
-    return {"status":"PASS" if passed else "FAIL","baseline_ok":baseline_ok,
-            "expected_tests":len(expected),"passed_tests":sum(observed.get(n)=="PASS" for n in expected)}
+    states=("PASS","FAIL","SKIP","MISSING")
+    transitions={a:{b:0 for b in states} for a in states}
+    for name, before in baseline.items():
+        transitions[before][observed.get(name,"MISSING")]+=1
+    baseline_ok=all(transitions[a][b]==0 for a in states for b in states if a!=b)
+    passed_tests=sum(transitions[a]["PASS"] for a in states)
+    return {"status":"PASS" if passed_tests==len(expected) else "FAIL","baseline_ok":baseline_ok,
+            "expected_tests":len(expected),"passed_tests":passed_tests,
+            "transition_counts":transitions}
 
 def evaluate(payload):
     task,patch=payload["task"],payload["solution"]
