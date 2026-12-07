@@ -159,3 +159,12 @@ For direct adaptive functional evaluation, use campaign `functional-standalone`;
     python quality/recover_functional.py --campaign swe-preparation --clear-sha256 <JournalSha256> --confirm-stopped
 
 Both benchmark locks, the same engine, zero session containers, and exact journal identity are mandatory. The original bytes are archived under their SHA-256 before the active record is cleared. This tool does not stop Ollama, remove containers, or clear performance runner ownership. Physical Windows/Docker Desktop recovery still requires homologation.
+
+
+### Large-file reviewed contexts and Maven real-control matrix
+
+A reviewed plan may optionally contain `context_ranges`, an object mapping a context path to a single inclusive, one-based line interval. For example, `"context_ranges": {"src/main/java/example/Adapter.java": [20, 100]}`. The full file must be a regular committed blob no larger than 512 KiB. Preparation records SHA-256 of its complete bytes and extracts the exact lines. The isolated worker checks the complete file hash and excerpt bytes against the same base commit. The prompt includes only the reviewed text and its line interval; the original 32 KiB aggregate prompt/context budget is unchanged. Source files remain restricted to the explicit editable path list; no test/config/build files are newly editable.
+
+The existing `swe_reviewed_gson.py` and `swe-reviewed-gson.yml` paths now implement a shared offline Maven real-control matrix. The reviewed case table contains three Gson and two RocketMQ instances, each bound to the immutable inventory and independently reviewed issue/base paths. For large multi-module RocketMQ projects the recipe includes every expected fully qualified test class from the dataset's exact identifiers, with a bounded class selector and reactor modules; BASE and GOLD must still reproduce all expected test transitions. No gold patch is used to select context or test classes. The matrix is preparation/control evidence, not an automatically reusable task bundle or proof of all 105 cases.
+
+The metadata-only upstream image preflight can try explicit unprivileged Git binaries with a copied Git directory. It records sanitized diagnostic categories and confirms exact ownership before removing a probe container. Concurrent Docker auto-removal is accepted only after confirming the exact container name is absent. No root evaluator fallback is permitted.
