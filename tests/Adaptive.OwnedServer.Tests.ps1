@@ -1,7 +1,8 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Advanced','Transport','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Advanced','Transport','Checkpoint','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
+function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('owned-server-test-'+[guid]::NewGuid())
 $null=[IO.Directory]::CreateDirectory($root)
 try {
@@ -39,6 +40,16 @@ try {
             $job.Assign($process)
             Assert-Equal $job.Contains($process) $true 'exact process job membership'
             Assert-Equal ($job.ActiveCount() -ge 1) $true 'active process count'
+            $receipt=@{Pid=$process.Id;StartedUtcTicks=$process.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture)}
+            $roundTrip=ConvertFrom-AdaptiveJson ([Text.Encoding]::UTF8.GetString((Get-AdaptiveJsonBytes $receipt)))
+            $hash=(Get-FileHash -LiteralPath $process.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            Assert-AdaptiveOwnedChildIdentity $job $process $roundTrip $process.Path $hash
+            $wrong=@{}+$roundTrip;$wrong.StartedUtcTicks='1'
+            Assert-Throws {Assert-AdaptiveOwnedChildIdentity $job $process $wrong $process.Path $hash} 'reject wrong creation time'
+            $wrong=@{}+$roundTrip;$wrong.Pid=$process.Id+1
+            Assert-Throws {Assert-AdaptiveOwnedChildIdentity $job $process $wrong $process.Path $hash} 'reject wrong PID'
+            Assert-Throws {Assert-AdaptiveOwnedChildIdentity $job $process $roundTrip $process.Path ('a'*64)} 'reject wrong executable hash'
+            Assert-Throws {Assert-AdaptiveOwnedChildIdentity $job $process $roundTrip 'C:\foreign.exe' $hash} 'reject wrong executable path'
             $job.Dispose()
             Assert-Equal $process.WaitForExit(10000) $true 'kill on close stops owned process'
         } finally {

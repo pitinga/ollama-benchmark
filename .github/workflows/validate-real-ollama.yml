@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/validate-real-ollama.yml'
       - 'tests/Adaptive.RealOllama.Tests.ps1'
+      - 'adaptive/OwnedServer.ps1'
+      - 'adaptive/OwnedServerChild.ps1'
+      - 'adaptive/OwnedJob.cs'
   pull_request:
     branches: [main]
     types: [ready_for_review]

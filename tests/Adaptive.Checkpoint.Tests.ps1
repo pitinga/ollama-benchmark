@@ -7,6 +7,14 @@ function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expecte
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $root=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {
+    if ($PSVersionTable.PSVersion -ge [version]'7.5.0') {
+        $timestamp='2026-12-07T17:44:03.8928297Z'
+        $raw=Get-AdaptiveJsonBytes ([ordered]@{StartedUtc=$timestamp;Nested=@{Utc=$timestamp}})
+        $parsed=ConvertFrom-AdaptiveJson ([Text.Encoding]::UTF8.GetString($raw))
+        Assert-Equal ($parsed.StartedUtc -is [string]) $true 'ISO timestamp remains a string'
+        Assert-Equal $parsed.StartedUtc $timestamp 'exact UTC timestamp'
+        Assert-Equal (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $parsed)) (Get-AdaptiveSha256 $raw) 'timestamp roundtrip preserves digest'
+    }
     $identity=[ordered]@{Protocol='3.8';Hardware=@{CPU='mock'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};RuntimeProfile=@{Mode='mock'}}
     $store=New-AdaptiveCampaignStore $root $identity
     $c=@{Name='test:1b';Digest=('c'*64)}

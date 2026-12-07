@@ -5,7 +5,7 @@ function Read-AdaptiveStageJson {
     param([string]$Path)
     $null=Assert-AdaptiveStagePath $Path
     if ([IO.FileInfo]::new($Path).Length -gt 4MB) {throw 'RETENTION: oversized local record.'}
-    Get-Content -LiteralPath $Path -Raw|ConvertFrom-Json -AsHashtable
+    ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $Path -Raw)
 }
 function Initialize-AdaptiveStageOwnership {
     param([string]$Directory,[string]$Digest,[byte[]]$RawManifest)

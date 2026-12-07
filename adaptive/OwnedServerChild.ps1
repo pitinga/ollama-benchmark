@@ -14,7 +14,7 @@ if ([IO.File]::ReadAllText($gate) -cne $Nonce) {exit 42}
 $process=Start-Process -FilePath $OllamaExecutable -ArgumentList 'serve' -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $SessionDirectory 'stdout.log') -RedirectStandardError (Join-Path $SessionDirectory 'stderr.log')
 $receipt=Join-Path $SessionDirectory 'child.json'
 $temp="$receipt.tmp"
-[IO.File]::WriteAllText($temp,(ConvertTo-Json -Compress @{Pid=$process.Id;StartedUtc=$process.StartTime.ToUniversalTime().ToString('o');Nonce=$Nonce}))
+[IO.File]::WriteAllText($temp,(ConvertTo-Json -Compress @{Pid=$process.Id;StartedUtcTicks=$process.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture);Nonce=$Nonce}))
 [IO.File]::Move($temp,$receipt,$false)
 $process.WaitForExit()
 exit $process.ExitCode

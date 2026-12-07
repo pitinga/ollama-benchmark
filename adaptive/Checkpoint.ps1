@@ -6,6 +6,17 @@ function Get-AdaptiveJsonBytes {
     param([Parameter(Mandatory)]$Value)
     [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $Value -Depth 60 -Compress))
 }
+function ConvertFrom-AdaptiveJson {
+    param([Parameter(Mandatory)][string]$Json)
+    # PowerShell 7.5+ defaults to interpreting ISO timestamps. This
+    # changes string identity and can change hashes on reserialization.
+    # Older supported hosts have no DateKind parameter.
+    if ($PSVersionTable.PSVersion -ge [version]'7.5.0') {
+        ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -ErrorAction Stop
+    } else {
+        ConvertFrom-Json -InputObject $Json -AsHashtable -ErrorAction Stop
+    }
+}
 function Get-AdaptiveSha256 {
     param([Parameter(Mandatory)][byte[]]$Bytes)
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
@@ -55,7 +66,7 @@ function New-AdaptiveCampaignStore {
     if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ine $hash) {throw 'IDENTITY: campaign manifest changed.'}
     $journal=Join-Path $directory 'ownership.json'
     if ([IO.File]::Exists($journal)) {
-        $record=Get-Content -LiteralPath $journal -Raw|ConvertFrom-Json -AsHashtable
+        $record=ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $journal -Raw)
         if ($record.Campaign -cne $hash -or $record.State -cne 'CLEARED') {throw 'OWNERSHIP: interrupted session requires explicit operator review.'}
     }
     [pscustomobject]@{Directory=$directory;IdentityHash=$hash;Journal=$journal}
@@ -65,7 +76,7 @@ function Set-AdaptiveOwnershipJournal {
     $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
     if (!$digest) {throw 'OWNERSHIP: invalid candidate digest.'}
     if ([IO.File]::Exists($Store.Journal)) {
-        $previous=Get-Content -LiteralPath $Store.Journal -Raw|ConvertFrom-Json -AsHashtable
+        $previous=ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $Store.Journal -Raw)
         if ($previous.Campaign -cne $Store.IdentityHash -or $previous.State -cnotin @('CLEARED','OWNED_INTENT')) {throw 'OWNERSHIP: journal requires review.'}
         if ($State -eq 'OWNED_INTENT' -and $previous.State -ne 'CLEARED') {throw 'OWNERSHIP: outstanding prior intent.'}
         if ($State -ne 'OWNED_INTENT' -and ($previous.State -ne 'OWNED_INTENT' -or $previous.Model -cne $Candidate.Name -or $previous.Digest -cne $digest -or $previous.Probe -cne $Probe.Id)) {throw 'OWNERSHIP: journal identity mismatch.'}
@@ -85,7 +96,7 @@ function Invoke-AdaptiveCheckpointedProbe {
     $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity)
     $path=Join-Path (Join-Path $Store.Directory 'probes') "$key.json"
     if ([IO.File]::Exists($path)) {
-        $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
+        $record=ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $path -Raw)
         if ($record.Key -cne $key -or (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Identity)) -cne $key -or
             $record.Measurement.Id -cne $Probe.Id -or $record.Measurement.Context -ne $Probe.Context -or
             (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Measurement)) -cne $record.MeasurementSha256) {
@@ -121,7 +132,7 @@ function Assert-AdaptiveNoOutstandingOwnership {
         foreach($file in @('ownership.json','functional-ownership.json')){
             $path=Join-Path $dir.FullName $file
             if (![IO.File]::Exists($path)) {continue}
-            $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
+            $record=ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $path -Raw)
             if ($record.Campaign -cne $dir.Name -or $record.State -cne 'CLEARED') {throw "OWNERSHIP: unresolved $file in $($dir.Name); explicit review required."}
         }
     }

@@ -62,7 +62,9 @@ try {
     $promotion=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline
     if ($promotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw "REAL_CI: promotion $($promotion.Status)"}
     Assert-AdaptiveAutomaticReviewStore $root $manifest.Digest $review $deadline
+    Write-Host 'REAL_CI: staging, promotion and automatic review verified; starting owned server.'
     $session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $deadline -Cache q4_0 -Port $port
+    Write-Host 'REAL_CI: owned server identity and private inventory verified.'
     $request={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
         Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
     $installed=Get-AdaptiveInstalledPilotCatalog $deadline -Request $request

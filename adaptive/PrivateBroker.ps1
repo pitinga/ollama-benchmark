@@ -229,18 +229,22 @@ function Get-AdaptivePrivateFunctionalResult {
             $task[1] -isnot [string] -or [string]::IsNullOrWhiteSpace($task[1]) -or !$seen.Add("$($task[0])|$($task[1])")){throw 'BROKER: invalid or duplicate selected task.'}
     }
     foreach($suite in $suites){if(@($selected|Where-Object {$_[0] -ceq $suite.Suite}).Count -ne 15){throw 'BROKER: incorrect selected cohort size.'}}
-    if ($result.cohort_profile -ceq 'expanded-v6') {
+    if ($result.cohort_profile -cin @('expanded-v5','expanded-v6')) {
         $expected=@('evalplus','aider-polyglot','multipl-e','evalplus-mbpp','multipl-e-java','multipl-e-typescript',
             'aider-java','aider-javascript','exercism-java','exercism-javascript','exercism-typescript','exercism-groovy',
-            'godot-llm-bench','godot-mobile','gradle-testkit','swe-polybench-java','swe-polybench-javascript',
-            'swe-polybench-typescript','swe-polybench-python','multi-swe-bench-java','multi-swe-bench-javascript','multi-swe-bench-typescript')
-        if ((@($expected|Sort-Object) -join ',') -cne (@($suites.Suite|Sort-Object) -join ',')){throw 'BROKER: incorrect full cohort set.'}
+            'godot-llm-bench','godot-mobile','gradle-testkit')
+        if ($result.cohort_profile -ceq 'expanded-v6') {
+            $expected+=@('swe-polybench-java','swe-polybench-javascript','swe-polybench-typescript','swe-polybench-python',
+                'multi-swe-bench-java','multi-swe-bench-javascript','multi-swe-bench-typescript')
+        }
+        if ((@($expected|Sort-Object) -join ',') -cne (@($suites.Suite|Sort-Object) -join ',')){throw 'BROKER: incorrect expanded cohort set.'}
     }
     $selectedSuites=@($selected|ForEach-Object {$_[0]}|Sort-Object -Unique)
     if (!$suites.Count -or ($suites.Suite -join ',') -cne ($selectedSuites -join ',') -or $selected.Count -ne (15*$suites.Count) -or
         ($result.cohort_profile -ceq 'expanded-v6' -and $suites.Count -ne 22)) {throw 'BROKER: unexpected functional cohort coverage.'}
     [ordered]@{Status=if($ExitCode -eq 0){'FUNCTIONAL_POLICY_FINISHED'}else{'FUNCTIONAL_RESUMABLE'};ExitCode=$ExitCode
         Complete=($ExitCode -eq 0 -and $result.cohort_profile -ceq 'expanded-v6' -and $suites.Count -eq 22);Profile=$result.cohort_profile
+        OperationalSubsetComplete=($ExitCode -eq 0 -and $result.cohort_profile -ceq 'expanded-v5' -and $suites.Count -eq 15)
         Run=$result.run;SummarySha256=$result.summary_sha256;AdmissionSha256=$Admission.AdmissionSha256
         BundleSha256=$summary.manifest.bundle_sha256;Suites=$suites}
 }

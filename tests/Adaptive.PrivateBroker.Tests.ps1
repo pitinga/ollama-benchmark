@@ -123,6 +123,11 @@ try{
     Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
     $full=Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0
     Assert-Equal $full.Complete $true 'all 22 terminal cohorts accepted'
+    $receipt.cohort_profile='expanded-v5'
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} '22 cohorts cannot masquerade as operational 15'
+    $receipt.cohort_profile='expanded-v6'
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
     Assert-Equal $full.Suites.Count 22 'full cohort count'
     $summary.results['evalplus'].attempted=0
     Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
