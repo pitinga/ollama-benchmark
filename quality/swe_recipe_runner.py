@@ -12,6 +12,11 @@ import swe_results
 RECIPE = Path("/opt/quality/recipe.json")
 MAX_REPORTS = 128
 
+class RecipeFailure(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
 def no_duplicates(pairs):
     result = {}
     for key, value in pairs:
@@ -59,30 +64,54 @@ def execute(recipe, root):
     validate(recipe)
     root = root.resolve(strict=True)
     if find_reports(root, recipe["report_globs"]):
-        raise ValueError("Preexisting test reports; refusing stale evidence")
+        raise RecipeFailure("Preexisting test reports; refusing stale evidence", 27)
     env = os.environ.copy()
     env.update({"CI": "true", "PIP_NO_INDEX": "1", "npm_config_offline": "true",
                 "npm_config_audit": "false", "npm_config_fund": "false",
                 "PYTHONDONTWRITEBYTECODE": "1"})
-    result = subprocess.run(recipe["argv"], cwd=root, env=env,
-                            stdout=sys.stderr, stderr=sys.stderr,
-                            timeout=480, check=False)
+    try:
+        result = subprocess.run(recipe["argv"], cwd=root, env=env,
+                                stdout=sys.stderr, stderr=sys.stderr,
+                                timeout=480, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RecipeFailure("Reviewed command timed out", 22) from exc
+    except OSError as exc:
+        raise RecipeFailure("Reviewed command unavailable", 23) from exc
     reports = find_reports(root, recipe["report_globs"])
     if not reports:
-        raise ValueError("Command produced no test reports")
-    rows = swe_results.merge(reports, recipe["report_format"], root)
-    return {"tests": swe_results.normalize(rows, recipe["test_ids"], result.returncode)}
+        raise RecipeFailure("Command produced no test reports", 24)
+    try:
+        rows = swe_results.merge(reports, recipe["report_format"], root)
+    except (ValueError, OSError, TypeError, KeyError, SyntaxError) as exc:
+        raise RecipeFailure("Malformed test reports", 25) from exc
+    try:
+        normalized = swe_results.normalize(rows, recipe["test_ids"], result.returncode)
+    except ValueError as exc:
+        raise RecipeFailure("Test reports or command exit inconsistent", 26) from exc
+    return {"tests": normalized}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    recipe = json.loads(swe_results.read_report(RECIPE), object_pairs_hook=no_duplicates)
-    value = execute(recipe, args.root)
+    try:
+        recipe = json.loads(swe_results.read_report(RECIPE), object_pairs_hook=no_duplicates)
+        validate(recipe)
+    except (ValueError, OSError, TypeError, KeyError):
+        sys.exit(21)
+    try:
+        value = execute(recipe, args.root)
+    except RecipeFailure as exc:
+        sys.exit(exc.code)
+    except (ValueError, OSError, TypeError, KeyError, SyntaxError):
+        sys.exit(25)
     # Output lives outside the candidate repository in the worker's scratch.
-    with args.output.open("x", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=True, separators=(",", ":"))
+    try:
+        with args.output.open("x", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=True, separators=(",", ":"))
+    except OSError:
+        sys.exit(28)
 
 if __name__ == "__main__":
     main()
