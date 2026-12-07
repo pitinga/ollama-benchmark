@@ -168,4 +168,38 @@ $changed=New-ExternalPrefix 'qwen2' 15 'different'
 $external.Descriptors[1].Bytes=$changed.Length
 $candidate.DraftConfig.Architecture='qwen2'
 Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'different tokenizer refused'
+# Real byte files with content-derived descriptors, not arbitrary digest labels.
+$target=New-ExternalPrefix 'qwen2' 15 'b'
+$draftPrefix=New-ExternalPrefix 'qwen2' 12 'b'
+$targetDigest=Get-AdaptiveSha256 $target;$draftDigest=Get-AdaptiveSha256 $draftPrefix
+$external.Descriptors=@(@{Digest=$targetDigest;Bytes=$target.Length;MediaType='application/vnd.ollama.image.model'},
+    @{Digest=$draftDigest;Bytes=$draftPrefix.Length;MediaType='application/vnd.ollama.image.draft'})
+$external.SizeBytes=$target.Length+$draftPrefix.Length
+$candidate.SizeBytes=$external.SizeBytes;$candidate.DraftConfig.Architecture='qwen2'
+$pref=Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 16GB
+$e2=Get-AdaptiveExternalDraftRungEstimate $pref 2048
+$e16=Get-AdaptiveExternalDraftRungEstimate $pref 16384
+Assert-Equal ($e16.RequiredRamBytes -gt $e2.RequiredRamBytes) $true 'both caches scale by rung'
+Assert-Equal ($null -eq (Get-AdaptiveExternalDraftRungEstimate $pref 32768)) $true 'draft context ceiling'
+Assert-Equal ($null -eq (Get-AdaptiveExternalDraftRungEstimate $pref 2048 -Cache q4_0)) $true 'no unverified cache credit'
+$e4=Get-AdaptiveExternalDraftRungEstimate $pref 2048 -Cache q4_0 -VerifiedFlashAttention
+Assert-Equal ($e4.BufferBytes -lt $e2.BufferBytes) $true 'verified quantized dual cache'
+$root=Join-Path ([IO.Path]::GetTempPath()) ('dual-blob-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($root)
+    $targetPath=Join-Path $root "sha256-$targetDigest";$draftPath=Join-Path $root "sha256-$draftDigest"
+    [IO.File]::WriteAllBytes($targetPath,$target);[IO.File]::WriteAllBytes($draftPath,$draftPrefix)
+    $until=[datetime]::UtcNow.AddMinutes(1)
+    $pair=Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {}
+    Assert-Equal $pair.Method 'EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1' 'dual full blob verification'
+    Assert-Equal $pair.CanExecute $false 'blob evidence not runtime authorization'
+    $pref.DraftGeometry.Blocks=2
+    Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {}} 'changed draft geometry'
+    $pref=Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 16GB
+    $changed=[byte[]]$draftPrefix.Clone();$changed[-1]=$changed[-1] -bxor 1
+    [IO.File]::WriteAllBytes($draftPath,$changed)
+    Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {}} 'tampered auxiliary weight'
+    [IO.File]::WriteAllBytes($draftPath,$draftPrefix)
+    Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {throw 'guard'}} 'RAM guard honored'
+}finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Automatic remote review controls passed.'

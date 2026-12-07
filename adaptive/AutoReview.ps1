@@ -133,7 +133,7 @@ function Get-AdaptiveRemoteGgufGeometry {
         # No comparison or Q5 permission from a partial directory.
     }
     [ordered]@{Architecture=$arch;ContextBufferBytes=$estimate.Bytes;PrefixSha256=(Get-AdaptiveSha256 $Prefix)
-        PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method;Comparison=$comparison}
+        PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method;Comparison=$comparison;MemoryGeometry=$row;MaximumContext=$ctx}
 }
 function Get-AdaptiveExternalDraftPreflight {
     param($Candidate,$Manifest,[byte[]]$TargetPrefix,[byte[]]$DraftPrefix,[long]$TotalRamBytes)
@@ -160,7 +160,7 @@ function Get-AdaptiveExternalDraftPreflight {
     $draftCtx=Get-AdaptiveGeometryInteger $di["$da.context_length"] 2048 2147483647
     if (!$targetCtx -or !$draftCtx){return $out}
     $kind='EXTERNAL_STANDARD'
-    $draftEstimate=$null
+    $draftEstimate=$null;$draftGeometry=$null;$featureWidth=0
     if ($da -ceq 'eagle3'){
         $kind='EXTERNAL_EAGLE3'
         $layers=$di["$da.target_layers"]
@@ -184,13 +184,13 @@ function Get-AdaptiveExternalDraftPreflight {
             KeyLength=(Get-AdaptiveLayerDimension $di["$da.attention.key_length"] $blocks)
             ValueLength=(Get-AdaptiveLayerDimension $di["$da.attention.value_length"] $blocks)}
         $draftEstimate=Get-AdaptiveContextBufferEstimate $row 2048
-        if ($draftEstimate){$draftEstimate=[long]$draftEstimate.Bytes+256MB}
+        if ($draftEstimate){$draftGeometry=$row;$featureWidth=$hidden;$draftEstimate=[long]$draftEstimate.Bytes+256MB}
     }else{
         if ($ta -cne $da -or $ti['_tokenizer_sha256'] -cnotmatch '^[a-f0-9]{64}$' -or
             $ti['_tokenizer_sha256'] -cne $di['_tokenizer_sha256']){ $out.Status='EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED';return $out }
         if ($di["$da.nextn_predict_layers"] -gt 0){$out.Status='EXTERNAL_MTP_REVIEW_REQUIRED';return $out}
         $g=Get-AdaptiveRemoteGgufGeometry $DraftPrefix @{Quantization=$quant;SizeBytes=$draft[0].Bytes}
-        if ($g){$draftEstimate=[long]$g.ContextBufferBytes}
+        if ($g){$draftGeometry=$g.MemoryGeometry;$draftEstimate=[long]$g.ContextBufferBytes}
     }
     if (!$draftEstimate){return $out}
     $total=[long]$Manifest.SizeBytes+[long]$target.ContextBufferBytes+$draftEstimate+(Get-AdaptivePolicy).ReserveRamBytes
@@ -198,11 +198,93 @@ function Get-AdaptiveExternalDraftPreflight {
     $out.TargetDigest=$model[0].Digest;$out.DraftDigest=$draft[0].Digest
     $out.TargetPrefixSha256=Get-AdaptiveSha256 $TargetPrefix;$out.DraftPrefixSha256=Get-AdaptiveSha256 $DraftPrefix
     $out.DraftQuantization=$quant;$out.DraftWeightBytes=[long]$draft[0].Bytes
+    $out.TargetWeightBytes=[long]$model[0].Bytes;$out.TargetPrefixBytes=$TargetPrefix.Length;$out.DraftPrefixBytes=$DraftPrefix.Length
+    $out.TargetGeometry=$target.MemoryGeometry;$out.DraftGeometry=$draftGeometry;$out.FeatureWidth=$featureWidth
+    $out.ManifestBytes=[long]$Manifest.SizeBytes
     $out.TargetContextBufferBytes=$target.ContextBufferBytes;$out.DraftContextBufferBytes=$draftEstimate
     $out.MaximumContext=[math]::Min(65536,[math]::Min($targetCtx,$draftCtx))
     $out.EstimatedRequiredRamBytes=$total
     $out.Status=if($total -gt $TotalRamBytes){'EXTERNAL_DRAFT_HARDWARE_INELIGIBLE'}else{'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'}
     $out
+}
+function Get-AdaptiveExternalDraftRungEstimate {
+    param($Evidence,[int]$Context,[ValidateSet('UNVERIFIED','q8_0','q4_0')][string]$Cache='UNVERIFIED',[switch]$VerifiedFlashAttention)
+    if ($Evidence.Status -cne 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED' -or
+        $Evidence.Kind -cnotin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3') -or
+        $Context -cnotin (Get-AdaptivePolicy).ContextSteps -or $Context -gt $Evidence.MaximumContext -or
+        $Evidence.TargetWeightBytes -le 0 -or $Evidence.DraftWeightBytes -le 0 -or
+        $Evidence.ManifestBytes -lt ([double]$Evidence.TargetWeightBytes+$Evidence.DraftWeightBytes) -or
+        $Evidence.TargetGeometry.SizeBytes -ne $Evidence.TargetWeightBytes -or
+        $Evidence.DraftGeometry.SizeBytes -ne $Evidence.DraftWeightBytes){return}
+    $target=Get-AdaptiveContextBufferEstimate $Evidence.TargetGeometry $Context -EffectiveKvCache $Cache -VerifiedFlashAttention:$VerifiedFlashAttention
+    $draft=Get-AdaptiveContextBufferEstimate $Evidence.DraftGeometry $Context -EffectiveKvCache $Cache -VerifiedFlashAttention:$VerifiedFlashAttention
+    if (!$target -or !$draft){return}
+    $extra=0.0
+    if ($Evidence.Kind -ceq 'EXTERNAL_EAGLE3'){
+        $width=Get-AdaptiveGeometryInteger $Evidence.FeatureWidth
+        if (!$width){return}
+        # Conservative full-context feature copies, independent of cache
+        # compression. Not a measured runner allocation or a credit.
+        $extra=256MB+2.0*3*$width*$Context*4
+    }elseif ($Evidence.FeatureWidth -ne 0){return}
+    $buffer=[math]::Ceiling([double]$target.Bytes+$draft.Bytes+$extra)
+    $required=$buffer+$Evidence.ManifestBytes+(Get-AdaptivePolicy).ReserveRamBytes
+    if (![double]::IsFinite($required) -or $required -gt 10TB -or $buffer -le 0){return}
+    [ordered]@{Context=$Context;Cache=$Cache;TargetBufferBytes=$target.Bytes;DraftBufferBytes=$draft.Bytes
+        FeatureBufferBytes=[long]$extra;BufferBytes=[long]$buffer;RequiredRamBytes=[long]$required;EstimatedOnly=$true}
+}
+function Read-AdaptiveVerifiedExternalDraftPrefix {
+    param($Descriptor,[string]$BlobPath,[string]$ExpectedPrefixSha256,[datetime]$Deadline,[scriptblock]$Guard)
+    if ($Descriptor.Digest -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedPrefixSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $Descriptor.Bytes -lt 24){throw 'EXTERNAL_DRAFT: invalid blob evidence.'}
+    $path=Assert-AdaptiveStagePath $BlobPath
+    # Keep the same handle for full digest and prefix reads. Deny writes
+    # during the operation; callers also hold the private campaign locks.
+    $stream=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    $hash=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try{
+        if ($stream.Length -ne $Descriptor.Bytes){throw 'EXTERNAL_DRAFT: blob length changed.'}
+        $prefix=[byte[]]::new([int][math]::Min(32MB,[long]$Descriptor.Bytes))
+        $buf=[byte[]]::new(65536);$offset=0L
+        while($offset -lt $stream.Length){
+            if ($Deadline -le [datetime]::UtcNow){throw 'EXTERNAL_DRAFT: verification deadline.'}
+            if ($Guard){& $Guard}
+            $n=$stream.Read($buf,0,[int][math]::Min($buf.Length,$stream.Length-$offset))
+            if (!$n){throw 'EXTERNAL_DRAFT: truncated blob.'}
+            $hash.AppendData($buf,0,$n)
+            if ($offset -lt $prefix.Length){
+                [Array]::Copy($buf,0L,$prefix,$offset,[long][math]::Min($n,$prefix.Length-$offset))
+            }
+            $offset+=$n
+        }
+        if ([Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant() -cne $Descriptor.Digest -or
+            (Get-AdaptiveSha256 $prefix) -cne $ExpectedPrefixSha256){throw 'EXTERNAL_DRAFT: full digest or prefix mismatch.'}
+        return ,$prefix
+    }finally{$hash.Dispose();$stream.Dispose()}
+}
+function Get-AdaptiveVerifiedExternalDraftPair {
+    param($Candidate,$Manifest,$Evidence,[string]$BlobsDirectory,[long]$TotalRamBytes,[datetime]$Deadline,[scriptblock]$Guard)
+    if ($Evidence.Status -cne 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED' -or
+        $Evidence.ManifestDigest -cne $Manifest.Digest -or (ConvertTo-AdaptiveDigest $Candidate.Digest) -cne $Manifest.Digest -or
+        $Evidence.ManifestBytes -ne $Manifest.SizeBytes -or $Candidate.SizeBytes -ne $Manifest.SizeBytes){throw 'EXTERNAL_DRAFT: manifest identity mismatch.'}
+    $models=@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
+    $drafts=@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+    if ($models.Count -ne 1 -or $drafts.Count -ne 1 -or $models[0].Digest -cne $Evidence.TargetDigest -or
+        $drafts[0].Digest -cne $Evidence.DraftDigest -or $models[0].Bytes -ne $Evidence.TargetWeightBytes -or
+        $drafts[0].Bytes -ne $Evidence.DraftWeightBytes){throw 'EXTERNAL_DRAFT: reviewed layers differ from manifest.'}
+    $directory=Assert-AdaptiveStagePath $BlobsDirectory
+    $targetPrefix=Read-AdaptiveVerifiedExternalDraftPrefix $models[0] (Join-Path $directory "sha256-$($models[0].Digest)") $Evidence.TargetPrefixSha256 $Deadline $Guard
+    $draftPrefix=Read-AdaptiveVerifiedExternalDraftPrefix $drafts[0] (Join-Path $directory "sha256-$($drafts[0].Digest)") $Evidence.DraftPrefixSha256 $Deadline $Guard
+    $actual=Get-AdaptiveExternalDraftPreflight $Candidate $Manifest $targetPrefix $draftPrefix $TotalRamBytes
+    if ($actual.Status -cne 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED' -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $actual)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Evidence))){
+        throw 'EXTERNAL_DRAFT: installed geometry or evidence changed.'
+    }
+    $estimate=Get-AdaptiveExternalDraftRungEstimate $actual 2048
+    if (!$estimate -or $estimate.RequiredRamBytes -gt $TotalRamBytes){throw 'EXTERNAL_DRAFT: pair exceeds conservative 2K bound.'}
+    [ordered]@{Method='EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1';ManifestDigest=$Manifest.Digest
+        EvidenceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $actual));Evidence=$actual;InitialEstimate=$estimate
+        CanStage=$false;CanExecute=$false}
 }
 function New-AdaptiveAutomaticReviews {
     param($Catalog,[string]$CatalogSha256,[datetime]$Deadline,[long]$TotalRamBytes,
