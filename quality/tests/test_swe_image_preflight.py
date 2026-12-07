@@ -76,3 +76,20 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNone(preflight.git_observation("/testbed/subdir","/testbed\n"+commit+"\n"))
         self.assertIsNone(preflight.git_observation("/testbed",commit+"\n"))
         self.assertIsNone(preflight.git_observation("/testbed","/testbed\n"+"bad"+"\n"))
+
+    def test_git_probe_diagnostics_and_non_root_identity(self):
+        denied=subprocess.CompletedProcess([],128,"","fatal: permission denied")
+        missing=subprocess.CompletedProcess([],128,"","fatal: not a git repository")
+        self.assertEqual(preflight.git_failure(denied),"GIT_ACCESS_DENIED")
+        self.assertEqual(preflight.git_failure(missing),"GIT_REPOSITORY_NOT_FOUND")
+        calls=[]
+        def command(*args,**kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args,0,"","")
+        preflight.isolated("sha256:"+"a"*64,"probe","/","git",["--version"],command,uid=1000)
+        self.assertIn("--user=1000:1000",calls[0])
+        self.assertIn("--read-only",calls[0])
+        self.assertIn("--network=none",calls[0])
+        with self.assertRaises(ValueError):
+            preflight.isolated("sha256:"+"a"*64,"probe","/","git",[],command,uid=0)
+        self.assertEqual(len(calls),1)
