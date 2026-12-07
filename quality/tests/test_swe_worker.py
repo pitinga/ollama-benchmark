@@ -87,6 +87,21 @@ class SnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(worker.HarnessError,"SWE_PROTECTED_PATH_INVALID"):
                     worker.protected_fingerprints(root,names)
 
+    def test_reviewed_excerpt_checks_full_source_and_exact_lines(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            source=root/"source.java"
+            raw=b"first\nsecond\nthird\n"
+            source.write_bytes(raw)
+            meta={"start_line":2,"end_line":2,"file_sha256":hashlib.sha256(raw).hexdigest()}
+            self.assertTrue(worker.context_matches(root,"source.java","second\n",meta))
+            self.assertFalse(worker.context_matches(root,"source.java","second",meta))
+            self.assertFalse(worker.context_matches(root,"source.java","second\n",dict(meta,end_line=9)))
+            self.assertFalse(worker.context_matches(root,"source.java","second\n",dict(meta,start_line=True)))
+            source.write_bytes(b"changed outside snippet\nsecond\nthird\n")
+            self.assertFalse(worker.context_matches(root,"source.java","second\n",meta))
+
     def test_regular_source_rejects_parent_symlink(self):
         if sys.platform=="win32":
             self.skipTest("Linux worker path contract")
