@@ -1,0 +1,225 @@
+"""Hosted preparation of a specifically reviewed real SWE instance.
+
+No model inference, arbitrary dataset command, gold-derived context, or
+publication of upstream source/patches. A green run requires real controls.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import prepare
+import run
+import swe
+import swe_catalog
+import swe_image_preflight as preflight
+import swe_plan
+import swe_results
+import verify_swe
+
+HERE = Path(__file__).resolve().parent
+REVIEW = {
+    "suite": "swe-polybench-java",
+    "id": "google__gson-2549",
+    "repo": "google/gson",
+    "base_commit": "5471932375be4bb0c27a8a1d38f9f4566d6da7db",
+    "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.google__gson-2549@sha256:0babceda9ba919037873fe6811fc43fbfcc7c7ecc9b29ebcdf07b60aab359553",
+    "issue": "https://github.com/google/gson/issues/2547",
+    "context_paths": [
+        "gson/src/main/java/com/google/gson/internal/bind/DefaultDateTypeAdapter.java",
+    ],
+    "argv": ["mvn", "-B", "-o", "-Dmaven.repo.local=/opt/quality-m2",
+             "-Duser.home=/tmp", "-pl", "gson", "test"],
+    "report_globs": ["gson/target/surefire-reports/TEST-*.xml"],
+}
+INVENTORY_SHA = "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb"
+
+def maven_ids(baseline):
+    """Exact Class.method convention of upstream JavaGenericParser.
+
+    Parameterized method names may contain dots inside their suffix. Do not
+    guess package/class aliases or accept an ambiguous/unrecognized format.
+    """
+    mapping = {}
+    for identifier in sorted(baseline):
+        match = re.fullmatch(
+            r"((?:[A-Za-z_$][A-Za-z0-9_$]*\.)+[A-Za-z_$][A-Za-z0-9_$]*)\."
+            r"([A-Za-z_$][A-Za-z0-9_$]*(?:\[[^\r\n]*\])?)", identifier)
+        if match is None:
+            raise ValueError("Unrecognized exact Maven test identifier")
+        classname, name = match.groups()
+        raw = swe_results.raw_id(classname, name)
+        if raw in mapping or classname + "." + name != identifier:
+            raise ValueError("Ambiguous Maven test identifier")
+        mapping[raw] = identifier
+    return mapping
+
+def checked_review(inventory):
+    rows = [row for row in inventory["tasks"]
+            if (row["suite"], row["id"]) == (REVIEW["suite"], REVIEW["id"])]
+    if len(rows) != 1:
+        raise ValueError("Reviewed instance missing or duplicated in inventory")
+    row = rows[0]
+    for key in ("suite", "id", "repo", "base_commit", "pinned_reference"):
+        if row[key] != REVIEW[key]:
+            raise ValueError("Reviewed immutable image or task identity changed")
+    preflight.valid_pin(row)
+    return row
+
+def checked_command(*args, timeout=120):
+    subprocess.run(args, check=True, timeout=timeout,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def image_contract(ref):
+    image = preflight.inspect(ref)
+    if image is None:
+        raise ValueError("Pinned upstream image not present")
+    swe.inspect_image(run.docker, image["Id"])
+    if (preflight.canonical_ref(ref) not in
+            {preflight.canonical_ref(x) for x in image.get("RepoDigests") or []}
+            or image.get("Config", {}).get("OnBuild")):
+        raise ValueError("Pinned image identity or build contract not confirmed")
+    if image.get("Config", {}).get("WorkingDir") != "/testbed":
+        raise ValueError("Reviewed upstream checkout layout changed")
+    return image["Id"]
+
+def build_recipe(row, work):
+    recipe = {"schema": 1, "argv": REVIEW["argv"], "report_format": "junit",
+              "report_globs": REVIEW["report_globs"],
+              "test_ids": maven_ids(row["baseline"])}
+    context = work / "build-context"
+    context.mkdir()
+    # Only fixed reviewed build operations; no data-supplied Dockerfile,
+    # commands, gold patch, network or host bind mounts.
+    pin = REVIEW["pinned_reference"]
+    (context / "Dockerfile").write_text(
+        f"FROM {pin} AS upstream\n"
+        "FROM upstream\n"
+        "USER 0:0\n"
+        'SHELL ["/bin/sh", "-c"]\n'
+        "WORKDIR /\n"
+        "COPY --from=upstream /testbed/.git /opt/quality-repo/.git\n"
+        "COPY --from=upstream /root/.m2/repository /opt/quality-m2\n"
+        "COPY swe_results.py swe_recipe_runner.py recipe.json /opt/quality/\n"
+        "COPY swe-recipe-tests.sh /opt/quality/run-tests.sh\n"
+        "RUN chmod -R a+rX /opt/quality-repo /opt/quality-m2 /opt/quality "
+        "&& chmod 755 /opt/quality/run-tests.sh\n"
+        "USER 65534:65534\n", encoding="utf-8")
+    for name in ("swe_results.py", "swe_recipe_runner.py", "swe-recipe-tests.sh"):
+        shutil.copyfile(HERE / name, context / name)
+    prepare.write_json(context / "recipe.json", recipe)
+    return context, swe_catalog.digest(recipe)
+
+def fetch_catalog(output):
+    from huggingface_hub import hf_hub_download
+    source = Path(hf_hub_download(swe_catalog.POLY_DATASET, "test.csv",
+                                  repo_type="dataset",
+                                  revision=swe_catalog.POLY_REVISION, token=False))
+    if source.stat().st_size > swe_catalog.MAX_FILE:
+        raise ValueError("Pinned dataset exceeds budget")
+    catalog = swe_catalog.build_catalog([(swe_catalog.POLY_DATASET,
+        swe_catalog.POLY_REVISION, "test.csv", source.read_bytes(), None)])
+    prepare.write_json(output, catalog)
+    return catalog
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    if not verify_swe.hosted_control_environment():
+        parser.error("Use only a disposable Linux GitHub-hosted runner")
+    if args.inventory.resolve() == args.report.resolve() or args.report.exists():
+        parser.error("Report must be a distinct new path")
+    inventory, sha = swe_plan.read_bound(args.inventory, "UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED")
+    if sha != INVENTORY_SHA:
+        raise ValueError("Inventory digest differs from reviewed input")
+    checked_review(inventory)
+    report = {"schema": 1, "suite": REVIEW["suite"], "id": REVIEW["id"],
+              "base_commit": REVIEW["base_commit"], "inventory_sha256": sha,
+              "review_sha256": swe_catalog.digest(REVIEW), "controls_verified": False}
+    def record(status):
+        report["status"] = status
+        value = dict(report)
+        value["sha256"] = swe_catalog.digest(value)
+        prepare.write_json(args.report, value)
+        print(status, flush=True)
+    record("PREPARATION_STARTED")
+    with tempfile.TemporaryDirectory(prefix="swe-reviewed-") as temp:
+        work = Path(temp)
+        try:
+            catalog_file = work / "catalog.json"
+            catalog = fetch_catalog(catalog_file)
+            selected = [r for r in catalog["tasks"] if
+                        (r["suite"], r["id"]) == (REVIEW["suite"], REVIEW["id"])]
+            if len(selected) != 1:
+                raise ValueError("Reviewed task missing from pinned dataset")
+            row = selected[0]
+            if row["repo"] != REVIEW["repo"] or row["base_commit"] != REVIEW["base_commit"]:
+                raise ValueError("Reviewed dataset identity changed")
+            report["catalog_sha256"] = catalog["sha256"]
+            context, report["recipe_sha256"] = build_recipe(row, work)
+            if shutil.disk_usage("/").free < preflight.RESERVE_DISK + 2 * preflight.MAX_IMAGE_BYTES:
+                raise RuntimeError("Insufficient disk for isolated derived image")
+            record("RECIPE_PREPARED")
+            pin = REVIEW["pinned_reference"]
+            checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
+            report["upstream_image_id"] = image_contract(pin)
+            checkout = work / "checkout"
+            checkout.mkdir()
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True, timeout=30)
+            subprocess.run(["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null",
+                            "fetch", "--quiet", "--no-tags", "--depth=1",
+                            "https://github.com/google/gson.git", REVIEW["base_commit"]],
+                           env=env, check=True, timeout=120)
+            if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
+                raise RuntimeError("Disk reserve would be exceeded by derived image")
+            tag = "ollama-quality-swe-reviewed:gson-2549"
+            # Unique disposable runner; do not replace an existing tag.
+            if preflight.inspect(tag) is not None:
+                raise RuntimeError("Reviewed image tag already exists")
+            checked_command("docker", "build", "--network=none", "--pull=false",
+                            "--platform=linux/amd64", "-t", tag, str(context), timeout=600)
+            image = run.image_id(tag)
+            swe.inspect_image(run.docker, image)
+            report["derived_image_id"] = image
+            entry = {"suite": row["suite"], "id": row["id"], "checkout": str(checkout),
+                     "context_paths": REVIEW["context_paths"], "editable_paths": REVIEW["context_paths"],
+                     "image_id": image}
+            plan = work / "plan.json"
+            prepare.write_json(plan, [entry])
+            output = work / "verified.json"
+            # No source/patch/test IDs in the artifact. The controls still use
+            # the full exact catalog, image, context and evaluator identity.
+            task = verify_swe.reviewed_task(row, entry)
+            report["task_identity"] = swe.key(task)
+            record("CONTROLS_STARTED")
+            result = subprocess.run([sys.executable, str(HERE / "verify_swe.py"),
+                        "--github-hosted", "--catalog", str(catalog_file), "--plan", str(plan),
+                        "--output", str(output), "--hours", "0.5",
+                        "--continue-on-control-mismatch"], timeout=1800, check=False)
+            existing = verify_swe.read_existing_controls(output, {(row["suite"], row["id"]): row})
+            verified = existing.get((row["suite"], row["id"]))
+            if result.returncode or verified is None:
+                record("CONTROL_MISMATCH_OR_INFRASTRUCTURE")
+                raise RuntimeError("Real base/gold controls not verified")
+            report["control_identity"] = verified["controls"]["identity"]
+            report["controls_verified"] = True
+            report["base"] = "FAIL_WITH_EXACT_TRANSITIONS"
+            report["gold"] = "PASS"
+            record("VERIFIED")
+        except Exception as exc:
+            if report["status"] != "CONTROL_MISMATCH_OR_INFRASTRUCTURE":
+                report["error_type"] = type(exc).__name__
+                record("PREPARATION_OR_INFRASTRUCTURE_FAILED")
+            raise
+
+if __name__ == "__main__":
+    main()
