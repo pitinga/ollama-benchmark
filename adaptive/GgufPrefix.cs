@@ -11,7 +11,7 @@ namespace AdaptiveBenchmark {
     public static class GgufPrefix {
         static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         static readonly Regex GeometryKey = new Regex(
-            @"^[a-z0-9_]+\.(context_length|block_count|embedding_length|attention\.(head_count|head_count_kv|key_length|value_length|recurrent_layers)|ssm\.(inner_size|state_size|conv_kernel|group_count|time_step_rank)|full_attention_interval|nextn_predict_layers|expert_count|expert_used_count)$",
+            @"^[a-z0-9_]+\.(context_length|block_count|embedding_length|attention\.(head_count|head_count_kv|key_length|value_length|recurrent_layers)|ssm\.(inner_size|state_size|conv_kernel|group_count|time_step_rank)|full_attention_interval|feed_forward_length|nextn_predict_layers|expert_count|expert_used_count)$",
             RegexOptions.CultureInvariant);
         static void Skip(BinaryReader r, ulong n) {
             if (n > (ulong)(r.BaseStream.Length-r.BaseStream.Position)) throw new EndOfStreamException();

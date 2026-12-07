@@ -61,6 +61,31 @@ $memory=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;Rep
 Assert-Equal (Get-AdaptiveHardwareAdmission $moe $memory (Get-AdaptiveContextBufferEstimate $moe 2048).Bytes).Status 'RAM_ADMISSION_DEFERRED' 'all MoE weights charged'
 $moe.ExpertGeometry.ExpertsUsed=65
 Assert-Equal ($null -eq (Get-AdaptiveContextBufferEstimate $moe 2048)) $true 'invalid expert routing rejected'
+# Explicit layer-wise Mamba hybrids, as defined by pinned llama.cpp.
+foreach($arch in @('granitehybrid','jamba','nemotron_h','nemotron_h_moe')){
+    $info=@{'general.architecture'=$arch}
+    $info["$arch.context_length"]=65536;$info["$arch.block_count"]=4
+    $info["$arch.embedding_length"]=2048;$info["$arch.attention.head_count"]=@(0,16,0,8)
+    $info["$arch.attention.head_count_kv"]=@(0,4,0,2)
+    $info["$arch.ssm.inner_size"]=4096;$info["$arch.ssm.state_size"]=128
+    $info["$arch.ssm.conv_kernel"]=4;$info["$arch.ssm.time_step_rank"]=32
+    $info["$arch.ssm.group_count"]=8
+    $info["$arch.feed_forward_length"]=@(0,8192,8192,8192)
+    $g=Get-AdaptiveHybridGeometry $info $arch
+    $nemotron=$arch -like 'nemotron*'
+    Assert-Equal $g.RecurrentBlocks $(if($nemotron){1}else{2}) "$arch recurrent layout"
+    Assert-Equal $g.AttentionBlocks $(if($nemotron){3}else{2}) "$arch upper attention bound"
+    Assert-Equal (Get-AdaptiveHeadDimensionFallback $info $arch 4) 256 "$arch largest head dimension"
+    $candidate=@{Architecture=$arch;Blocks=4;KvHeads=4;KeyLength=256;ValueLength=256;SizeBytes=2GB;HybridGeometry=$g}
+    $estimate=Get-AdaptiveContextBufferEstimate $candidate 16384 -EffectiveKvCache q4_0 -VerifiedFlashAttention
+    Assert-Equal $estimate.KvBytes (16384L*$g.AttentionBlocks*4*16*18) "$arch quantized KV"
+    Assert-Equal ($estimate.RecurrentStateBytes -gt 0) $true "$arch recurrent state charged"
+    $info["$arch.attention.recurrent_layers"]=@($false,$false,$false,$false)
+    Assert-Equal ($null -eq (Get-AdaptiveHybridGeometry $info $arch)) $true "$arch contradictory mask rejected"
+    $info.Remove("$arch.attention.recurrent_layers")
+    $info["$arch.attention.head_count_kv"]=4
+    Assert-Equal ($null -eq (Get-AdaptiveHybridGeometry $info $arch)) $true "$arch unknown layer layout deferred"
+}
 $root=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 try {
     $identity=[ordered]@{Protocol='3.8';Hardware=@{CPU='mock'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};RuntimeProfile=@{Mode='mock'}}

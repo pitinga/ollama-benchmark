@@ -122,6 +122,93 @@ function Get-AdaptiveQwenHybridGeometry {
     [ordered]@{Kind='QWEN_GATED_DELTANET';Source=$source;AttentionBlocks=$attention;RecurrentBlocks=$recurrent
         RecurrentStateBytes=[long][math]::Ceiling($bytes);NextNPredictLayers=$nextn;StateRows=4}
 }
+function Get-AdaptiveMambaHybridGeometry {
+    param($Info,[string]$Architecture)
+    if ($Architecture -cnotin @('granitehybrid','jamba','nemotron_h','nemotron_h_moe')){return}
+    $blocks=Get-AdaptiveGeometryInteger $Info."$Architecture.block_count" 1 1024
+    $inner=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.inner_size"
+    $state=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.state_size"
+    $conv=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.conv_kernel" 1 128
+    $rank=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.time_step_rank"
+    if (!$blocks -or !$inner -or !$state -or !$conv -or !$rank){return}
+    $nemotron=$Architecture -cin @('nemotron_h','nemotron_h_moe')
+    $groups=1
+    if ($Architecture -cne 'jamba'){
+        $groups=Get-AdaptiveGeometryInteger $Info."$Architecture.ssm.group_count"
+        if (!$groups -or $groups -gt $rank -or $inner % $rank -ne 0 -or $rank % $groups -ne 0){return}
+    }
+    if (!$nemotron){
+        $embedding=Get-AdaptiveGeometryInteger $Info."$Architecture.embedding_length"
+        if (!$embedding -or 2*$embedding -ne $inner){return}
+    }
+    $nextn=0
+    if ($null -ne $Info."$Architecture.nextn_predict_layers"){
+        $nextn=Get-AdaptiveGeometryInteger $Info."$Architecture.nextn_predict_layers" 0 ($blocks-1)
+        if ($null -eq $nextn -or (!$nemotron -and $nextn -ne 0)){return}
+    }
+    # Pinned llama.cpp b12973: Granite/Jamba use zero KV heads to
+    # identify recurrent layers. Nemotron additionally requires n_ff=0
+    # and excludes appended MTP layers. No default layer pattern guessed.
+    $kv=$Info."$Architecture.attention.head_count_kv"
+    if ($kv -isnot [Collections.IList] -or $kv.Count -ne $blocks){return}
+    $ff=$Info."$Architecture.feed_forward_length"
+    if ($nemotron -and ($ff -isnot [Collections.IList] -or $ff.Count -ne $blocks)){return}
+    $mask=$Info."$Architecture.attention.recurrent_layers"
+    if ($null -ne $mask -and ($mask -isnot [Collections.IList] -or $mask.Count -ne $blocks)){return}
+    $recurrent=0;$attention=0;$other=0
+    for($i=0;$i -lt $blocks;$i++){
+        $heads=Get-AdaptiveGeometryInteger $kv[$i] 0
+        if ($null -eq $heads){return}
+        $isRecurrent=$heads -eq 0
+        if ($nemotron){
+            $nff=Get-AdaptiveGeometryInteger $ff[$i] 0 2147483647
+            if ($null -eq $nff){return}
+            $isRecurrent=$isRecurrent -and $nff -eq 0 -and $i -lt $blocks-$nextn
+        }
+        if ($null -ne $mask -and ($mask[$i] -isnot [bool] -or $mask[$i] -ne $isRecurrent)){return}
+        if ($isRecurrent){$recurrent++}
+        elseif ($heads -gt 0){$attention++}
+        else{$other++}
+    }
+    if (!$recurrent -or !$attention){return}
+    # n_embd_r / n_embd_s: cost both at 4 bytes, with four working
+    # rows as in the existing Qwen estimate. Jamba Mamba1 is costed
+    # conservatively with the extra grouped convolution term too.
+    $bytes=([double]($conv-1)*($inner+2.0*$groups*$state)+[double]$state*$inner)*4.0*4.0*$recurrent
+    if (![double]::IsFinite($bytes) -or $bytes -le 0 -or $bytes -gt 10TB){return}
+    # Charge every non-recurrent layer for attention, including
+    # Nemotron feed-forward-only layers: deliberately an upper bound.
+    [ordered]@{Kind='MAMBA_HYBRID';Architecture=$Architecture;Source='explicit-layer-kv-and-ffn'
+        AttentionBlocks=($attention+$other);RecurrentBlocks=$recurrent;ObservedAttentionBlocks=$attention
+        OtherBlocks=$other;RecurrentStateBytes=[long][math]::Ceiling($bytes);StateRows=4;NextNPredictLayers=$nextn}
+}
+function Get-AdaptiveHybridGeometry {
+    param($Info,[string]$Architecture)
+    if ($Architecture -cin @('qwen35','qwen35moe')){Get-AdaptiveQwenHybridGeometry $Info $Architecture}
+    elseif ($Architecture -cin @('granitehybrid','jamba','nemotron_h','nemotron_h_moe')){Get-AdaptiveMambaHybridGeometry $Info $Architecture}
+}
+function Get-AdaptiveHeadDimensionFallback {
+    param($Info,[string]$Architecture,[int]$Blocks)
+    $heads=$Info."$Architecture.attention.head_count"
+    $embedding=Get-AdaptiveGeometryInteger $Info."$Architecture.embedding_length"
+    if (!$embedding){return}
+    if ($heads -is [Collections.IList]){
+        if ($Architecture -cnotin @('granitehybrid','jamba','nemotron_h','nemotron_h_moe') -or $heads.Count -ne $Blocks){return}
+        $max=0
+        foreach($v in $heads){
+            $n=Get-AdaptiveGeometryInteger $v 0
+            if ($null -eq $n){return}
+            if ($n -gt 0){
+                if ($embedding % $n -ne 0){return}
+                $max=[math]::Max($max,$embedding/$n)
+            }
+        }
+        if ($max -gt 0){return [int]$max}
+    }else{
+        $n=Get-AdaptiveGeometryInteger $heads
+        if ($n -gt 0 -and $embedding % $n -eq 0){return [int]($embedding/$n)}
+    }
+}
 function Get-AdaptiveExpertGeometry {
     param($Info,[string]$Architecture)
     if ($Architecture -cnotin @('qwen3moe','qwen35moe')) {return}
@@ -153,14 +240,23 @@ function Get-AdaptiveContextBufferEstimate {
     # only explicitly supported conventional transformer architectures here.
     $arch=$Candidate.Architecture
     $attentionBlocks=$blocks;$recurrentBytes=0L
-    $hybrid=$arch -cin @('qwen35','qwen35moe')
-    if ($hybrid) {
+    $qwenHybrid=$arch -cin @('qwen35','qwen35moe')
+    $mambaHybrid=$arch -cin @('granitehybrid','jamba','nemotron_h','nemotron_h_moe')
+    $hybrid=$qwenHybrid -or $mambaHybrid
+    if ($qwenHybrid) {
         $g=$Candidate.HybridGeometry
         if ($g.Kind -cne 'QWEN_GATED_DELTANET' -or $g.Source -cnotin @('explicit-recurrent-mask','explicit-full-attention-interval-upper-estimate') -or
             $g.StateRows -ne 4 -or $g.AttentionBlocks -lt 1 -or $g.AttentionBlocks -gt $blocks -or
             $g.RecurrentBlocks -lt 1 -or $g.RecurrentBlocks -gt $blocks -or
             $g.AttentionBlocks+$g.RecurrentBlocks -lt $blocks -or $g.AttentionBlocks+$g.RecurrentBlocks -gt $blocks+1 -or
             $g.RecurrentStateBytes -le 0 -or $g.RecurrentStateBytes -gt 10TB) {return}
+        $attentionBlocks=$g.AttentionBlocks;$recurrentBytes=[long]$g.RecurrentStateBytes
+    } elseif ($mambaHybrid) {
+        $g=$Candidate.HybridGeometry
+        if ($g.Kind -cne 'MAMBA_HYBRID' -or $g.Architecture -cne $arch -or $g.Source -cne 'explicit-layer-kv-and-ffn' -or
+            $g.StateRows -ne 4 -or $g.AttentionBlocks -lt 1 -or $g.RecurrentBlocks -lt 1 -or
+            $g.AttentionBlocks+$g.RecurrentBlocks -ne $blocks -or $g.RecurrentStateBytes -le 0 -or $g.RecurrentStateBytes -gt 10TB -or
+            $g.ObservedAttentionBlocks -lt 1 -or $g.OtherBlocks -lt 0 -or $g.ObservedAttentionBlocks+$g.OtherBlocks -ne $g.AttentionBlocks){return}
         $attentionBlocks=$g.AttentionBlocks;$recurrentBytes=[long]$g.RecurrentStateBytes
     } elseif ($arch -cnotin @('llama','qwen2','qwen3','qwen3moe','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
     if ($arch -cin @('qwen3moe','qwen35moe')) {
@@ -179,6 +275,6 @@ function Get-AdaptiveContextBufferEstimate {
     $buffer=[math]::Ceiling(($kv+$recurrentBytes)*1.25+1GB+0.10*$Candidate.SizeBytes)
     if ($buffer -gt 10TB -or $buffer -le 0) {return}
     [pscustomobject]@{Bytes=[long]$buffer;KvBytes=[long]$kv;RecurrentStateBytes=$recurrentBytes;AttentionBlocks=$attentionBlocks
-        Method=if($hybrid){'qwen-hybrid-kv-plus-recurrent-working-state-v1'}else{'full-kv-plus-25pct-and-1gib-plus-10pct-weights-v2'}
+        Method=if($qwenHybrid){'qwen-hybrid-kv-plus-recurrent-working-state-v1'}elseif($mambaHybrid){'mamba-hybrid-kv-plus-recurrent-working-state-v1'}else{'full-kv-plus-25pct-and-1gib-plus-10pct-weights-v2'}
         EffectiveKvCache=$EffectiveKvCache;ConservativeUnverifiedBound=($EffectiveKvCache -eq 'UNVERIFIED');EstimatedOnly=$true}
 }

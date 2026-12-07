@@ -40,13 +40,12 @@ function Get-AdaptiveInstalledPilotCatalog {
                 $candidate.ValueLength=Get-AdaptiveLayerDimension $info."$arch.attention.value_length" $candidate.Blocks
                 # Only use the conventional scalar fallback if the field is
                 # absent; invalid explicit geometry must not be replaced.
-                $heads=Get-AdaptiveGeometryInteger $info."$arch.attention.head_count"
-                $embedding=Get-AdaptiveGeometryInteger $info."$arch.embedding_length"
-                if ($heads -gt 0 -and $embedding -gt 0 -and $embedding % $heads -eq 0) {
-                    if ($null -eq $info."$arch.attention.key_length") {$candidate.KeyLength=[int]($embedding/$heads)}
-                    if ($null -eq $info."$arch.attention.value_length") {$candidate.ValueLength=[int]($embedding/$heads)}
+                $headDimension=Get-AdaptiveHeadDimensionFallback $info $arch $candidate.Blocks
+                if ($headDimension) {
+                    if ($null -eq $info."$arch.attention.key_length") {$candidate.KeyLength=$headDimension}
+                    if ($null -eq $info."$arch.attention.value_length") {$candidate.ValueLength=$headDimension}
                 }
-                $candidate.HybridGeometry=Get-AdaptiveQwenHybridGeometry $info $arch
+                $candidate.HybridGeometry=Get-AdaptiveHybridGeometry $info $arch
                 $candidate.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
                 if ($candidate.ExpertGeometry) {$candidate.ModelKind='moe'}
                 elseif ($arch -ceq 'qwen35' -and $candidate.HybridGeometry -and !$info."$arch.expert_count") {$candidate.ModelKind='dense'}

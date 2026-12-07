@@ -118,13 +118,12 @@ function Get-AdaptiveRemoteGgufGeometry {
         KvHeads=(Get-AdaptiveLayerDimension $info["$arch.attention.head_count_kv"] $blocks)
         KeyLength=(Get-AdaptiveLayerDimension $info["$arch.attention.key_length"] $blocks)
         ValueLength=(Get-AdaptiveLayerDimension $info["$arch.attention.value_length"] $blocks)}
-    $heads=Get-AdaptiveGeometryInteger $info["$arch.attention.head_count"]
-    $embedding=Get-AdaptiveGeometryInteger $info["$arch.embedding_length"]
-    if ($heads -gt 0 -and $embedding -gt 0 -and $embedding%$heads -eq 0){
-        if (!$info.ContainsKey("$arch.attention.key_length")){$row.KeyLength=[int]($embedding/$heads)}
-        if (!$info.ContainsKey("$arch.attention.value_length")){$row.ValueLength=[int]($embedding/$heads)}
+    $headDimension=Get-AdaptiveHeadDimensionFallback $info $arch $blocks
+    if ($headDimension){
+        if (!$info.ContainsKey("$arch.attention.key_length")){$row.KeyLength=$headDimension}
+        if (!$info.ContainsKey("$arch.attention.value_length")){$row.ValueLength=$headDimension}
     }
-    $row.HybridGeometry=Get-AdaptiveQwenHybridGeometry $info $arch
+    $row.HybridGeometry=Get-AdaptiveHybridGeometry $info $arch
     $row.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
     $estimate=Get-AdaptiveContextBufferEstimate $row 2048
     if (!$estimate){return}
