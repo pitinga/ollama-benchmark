@@ -11,6 +11,8 @@ MEMORY_MIB=3072
 TMPFS_MIB=1024
 MIN_TIMEOUT=600
 MAX_CONTEXT_BYTES=32*1024
+MAX_REVIEWED_FILE_BYTES=512*1024
+MAX_REVIEWED_LINES=100000
 MAX_IMAGE_BYTES=8*1024**3
 
 def safe_path(value):
@@ -50,6 +52,17 @@ def validate(task, require_controls=True):
             or not isinstance(editable,list) or not editable or len(set(editable))!=len(editable)
             or not all(p in context and safe_path(p) for p in editable)):
         raise ValueError("Invalid reviewed context or editable paths.")
+    slices=task.get("context_slices",{})
+    if not isinstance(slices,dict) or not set(slices)<=set(context):
+        raise ValueError("Invalid reviewed context excerpts.")
+    for path,meta in slices.items():
+        if (not isinstance(meta,dict) or set(meta)!={"start_line","end_line","file_sha256"}
+                or type(meta.get("start_line")) is not int or type(meta.get("end_line")) is not int
+                or not 1<=meta["start_line"]<=meta["end_line"]<=MAX_REVIEWED_LINES
+                or not isinstance(meta.get("file_sha256"),str)
+                or not re.fullmatch(r"[a-f0-9]{64}",meta["file_sha256"])
+                or len(context[path].splitlines(keepends=True))!=meta["end_line"]-meta["start_line"]+1):
+            raise ValueError("Invalid reviewed source excerpt identity.")
     if any(re.search(r"(?i)(^|/)(test|tests|__tests__|spec|specs|\.github|\.git)(/|$)|(?:^|/)(?:pom\.xml|build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|package(?:-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|pyproject\.toml|setup\.py|conftest\.py|jest\.config\.[a-z]+)$|(?:\.test|\.spec)\.",p) for p in editable):
         raise ValueError("Test/build/config paths are not editable in this restricted protocol.")
     baseline=task.get("baseline")
@@ -110,7 +123,11 @@ def make_prompt(task):
     parts=["Fix this repository issue. Return only a unified git diff (diff --git a/... b/...).",
            "Edit only these existing source files: "+", ".join(task["editable_paths"]),
            "Repository: "+task["repo"]+" at "+task["base_commit"],"Issue/description:\n"+task["prompt"]]
-    parts.extend("Base source "+p+":\n"+v for p,v in sorted(task["context"].items()))
+    for path,value in sorted(task["context"].items()):
+        meta=task.get("context_slices",{}).get(path)
+        label=(" (reviewed excerpt, lines "+str(meta["start_line"])+"–"+str(meta["end_line"])+
+               "; omitted lines not shown)") if meta else ""
+        parts.append("Base source "+path+label+":\n"+value)
     return "\n\n".join(parts)
 
 def inspect_image(docker,image):
