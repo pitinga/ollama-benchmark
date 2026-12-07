@@ -146,3 +146,23 @@ class PreflightTests(unittest.TestCase):
             time.monotonic()+900,"probe",command,lambda:40*preflight.GIB)
         self.assertEqual(result["status"],"GIT_COPY_ONBUILD_UNSUPPORTED")
         self.assertEqual(len(calls),count)
+
+    def test_cleanup_auto_remove_race_and_foreign_refusal(self):
+        name="ollama-swe-image-probe-"+"a"*32
+        ident="c"*64
+        def reply(code=0,stdout=""):
+            return subprocess.CompletedProcess([],code,stdout,"")
+        from unittest.mock import Mock
+        # A disappearing auto-remove container is not a surviving container.
+        command=Mock(side_effect=[reply(stdout=ident),reply(1),reply()])
+        preflight.release_probe_container(name,command)
+        self.assertFalse(any(c.args[0]=="rm" for c in command.call_args_list))
+        data={"Id":ident,"Name":"/"+name,
+              "Config":{"Labels":{"ollama-benchmark.image-probe":name}}}
+        command=Mock(side_effect=[reply(stdout=ident),reply(stdout=json.dumps(data)),reply(1),reply()])
+        preflight.release_probe_container(name,command)
+        self.assertTrue(any(c.args==("rm","-f",ident) for c in command.call_args_list))
+        command=Mock(side_effect=[reply(stdout=ident),reply(stdout=json.dumps(dict(data,Config={"Labels":{}})))])
+        with self.assertRaisesRegex(RuntimeError,"unverified"):
+            preflight.release_probe_container(name,command)
+        self.assertFalse(any(c.args[0]=="rm" for c in command.call_args_list))
