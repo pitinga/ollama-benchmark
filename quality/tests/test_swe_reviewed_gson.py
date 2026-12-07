@@ -1,0 +1,29 @@
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import swe_reviewed_gson as reviewed
+import swe_results
+
+class ReviewedGsonTests(unittest.TestCase):
+    def test_maven_exact_mapping(self):
+        a="com.google.gson.FooTest.testCase"
+        b="com.google.gson.FooTest.testParameter[java.lang.String]"
+        ids=reviewed.maven_ids({a:"PASS",b:"FAIL"})
+        self.assertEqual(ids,{swe_results.raw_id("com.google.gson.FooTest","testCase"):a,
+            swe_results.raw_id("com.google.gson.FooTest","testParameter[java.lang.String]"):b})
+        for bad in ("Foo#method","method","com.google.gson.Test.","com.google.gson.Test.test name"):
+            with self.assertRaises(ValueError):
+                reviewed.maven_ids({bad:"FAIL"})
+
+    def test_exact_review_inventory(self):
+        row={key:reviewed.REVIEW[key] for key in ("suite","id","repo","base_commit","pinned_reference")}
+        row.update(language="java",pull_number=2549,
+                   registry_digest=row["pinned_reference"].split("@")[1])
+        self.assertEqual(reviewed.checked_review({"tasks":[row]}),row)
+        for rows in ([],[row,row],[dict(row,base_commit="a"*40)],
+                     [dict(row,pinned_reference=row["pinned_reference"].replace("sha256:","sha512:"))]):
+            with self.assertRaises(ValueError):
+                reviewed.checked_review({"tasks":rows})
