@@ -32,7 +32,7 @@ function Assert-PackageExecutable([string]$Path,[string]$Name){
     if (!$Path -or ![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFileName($Path) -ine $Name){
         throw "PACKAGE: provide one absolute $Name path, not an alias or a list."
     }
-    $resolved=Assert-PackagePath $Path
+    try{$resolved=Assert-PackagePath $Path}catch{throw "PACKAGE: invalid or unsafe executable path '$Path': $($_.Exception.Message)"}
     if (![IO.File]::Exists($resolved)){throw "PACKAGE: executable not found: $resolved"}
     $resolved
 }
@@ -65,14 +65,16 @@ function Test-PackagePython311([string]$Executable){
 }
 function Resolve-PackagePython311 {
     param([string]$Requested,
-        [string[]]$RegisteredPaths=@(Get-PackageRegisteredPythonPaths),
-        [string[]]$PathCandidates=@(Get-PackageApplicationPaths 'python.exe'),
+        [string[]]$RegisteredPaths,
+        [string[]]$PathCandidates,
         [scriptblock]$VersionProbe={param($exePath) Test-PackagePython311 $exePath})
     if ($Requested){
         $candidate=Assert-PackageExecutable $Requested 'python.exe'
         if (!(& $VersionProbe $candidate)){throw "PACKAGE: Python 3.11.x required; incompatible interpreter: $candidate"}
         return $candidate
     }
+    if (!$PSBoundParameters.ContainsKey('RegisteredPaths')){$RegisteredPaths=@(Get-PackageRegisteredPythonPaths)}
+    if (!$PSBoundParameters.ContainsKey('PathCandidates')){$PathCandidates=@(Get-PackageApplicationPaths 'python.exe')}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($entry in @($RegisteredPaths)+@($PathCandidates)){
         try{$candidate=Assert-PackageExecutable $entry 'python.exe'}catch{continue}
