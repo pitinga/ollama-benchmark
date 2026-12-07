@@ -159,3 +159,15 @@ $stale={param($candidate,$probe,$cursor) @{Status='VERIFIED';EffectiveKvCache='q
 Assert-Throws {Invoke-AdaptivePrivateBrokerFrame (Frame 2 $draftBody) $state $c $dp 'q4_0' $deadline $request $admit $journal $start $stale $true -FreeBytes $free} 'stale draft counters cannot score next answer'
 Assert-Equal $state.Generated 1 'unverified generation not delivered'
 Write-Host 'Speculative broker usage controls passed.'
+
+$token='a'*32
+$query={param($exe,$arguments)
+    if($arguments[0] -ceq 'info'){return 'test-engine|linux'}
+    Assert-Equal $arguments[-1] "label=ollama-benchmark.functional-session=$token" 'exact owner filter'
+    return ('c'*64)
+}
+$owned=Get-AdaptivePrivateDockerOwnership 'fixture' $token $query
+Assert-Equal $owned.Containers.Count 1 'owned sandbox detected'
+Assert-Throws {Get-AdaptivePrivateDockerOwnership 'fixture' 'invalid' $query} 'invalid token rejected'
+Assert-Throws {Get-AdaptivePrivateDockerOwnership 'fixture' $token {param($exe,$arguments) if($arguments[0] -ceq 'info'){'test-engine|linux'}else{'foreign'}}} 'invalid container id rejected'
+Write-Host 'Functional Docker ownership diagnostics passed.'

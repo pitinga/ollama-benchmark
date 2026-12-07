@@ -118,9 +118,11 @@ function Assert-AdaptiveNoOutstandingOwnership {
     # An interrupted server must not be bypassed by changing the catalog.
     if (![IO.Directory]::Exists($Root)) {return}
     foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory) {
-        $path=Join-Path $dir.FullName 'ownership.json'
-        if (![IO.File]::Exists($path)) {continue}
-        $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
-        if ($record.Campaign -cne $dir.Name -or $record.State -cne 'CLEARED') {throw "OWNERSHIP: unresolved journal in $($dir.Name); explicit review required."}
+        foreach($file in @('ownership.json','functional-ownership.json')){
+            $path=Join-Path $dir.FullName $file
+            if (![IO.File]::Exists($path)) {continue}
+            $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
+            if ($record.Campaign -cne $dir.Name -or $record.State -cne 'CLEARED') {throw "OWNERSHIP: unresolved $file in $($dir.Name); explicit review required."}
+        }
     }
 }

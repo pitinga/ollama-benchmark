@@ -129,6 +129,15 @@ class QualityTests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 run.generate(AIDER, "test:1b", {}, False, 30)
 
+    def test_private_sandbox_has_exact_owner_label(self):
+        with patch.object(run, "_PRIVATE_SANDBOX_SESSION", "a" * 32):
+            args = run.sandbox_args(IMAGE, AIDER, "test")
+            self.assertEqual(args[args.index("--label")+1],
+                             "ollama-benchmark.functional-session=" + "a" * 32)
+        with patch.object(run, "_PRIVATE_SANDBOX_SESSION", "invalid"):
+            with self.assertRaises(run.InfrastructureError):
+                run.sandbox_args(IMAGE, AIDER, "test")
+
     def test_container_cleanup_even_on_error(self):
         def fake(*args, **kwargs):
             if args[0] == "create":

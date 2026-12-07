@@ -31,6 +31,11 @@ try {
     Assert-Throws {New-AdaptiveCampaignStore $root $identity} 'unfinished journal blocks resume'
     Set-AdaptiveOwnershipJournal $store 'CLEARED' $c $p
     Assert-Equal (New-AdaptiveCampaignStore $root $identity).IdentityHash $store.IdentityHash 'clean journal permits resume'
+    $functional=Join-Path $store.Directory 'functional-ownership.json'
+    Write-AdaptiveAtomicBytes $functional (Get-AdaptiveJsonBytes @{Campaign=$store.IdentityHash;State='OWNED_INTENT'})
+    Assert-Throws {Assert-AdaptiveNoOutstandingOwnership $root} 'functional Docker intent blocks different campaign'
+    Write-AdaptiveAtomicBytes $functional (Get-AdaptiveJsonBytes @{Campaign=$store.IdentityHash;State='CLEARED'}) -Replace
+    Assert-AdaptiveNoOutstandingOwnership $root
     $file=Get-ChildItem (Join-Path $store.Directory 'probes') -Filter '*.json'|Select-Object -First 1
     $record=Get-Content $file.FullName -Raw|ConvertFrom-Json -AsHashtable
     $record.Measurement.Samples[0].Rate=99

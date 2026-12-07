@@ -290,6 +290,57 @@ function Write-AdaptivePrivateFunctionalCompletion {
     Write-AdaptiveAtomicBytes $path $bytes
     (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+function Invoke-AdaptivePrivateDockerQuery {
+    param([string]$Executable,[string[]]$Arguments)
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$Executable;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    foreach($arg in $Arguments){$info.ArgumentList.Add($arg)}
+    $p=[Diagnostics.Process]::Start($info)
+    try{
+        $stdout=$p.StandardOutput.ReadToEndAsync();$stderr=$p.StandardError.ReadToEndAsync()
+        if(!$p.WaitForExit(10000)){
+            $p.Kill($true);$null=$p.WaitForExit(2000)
+            throw 'BROKER: Docker ownership query timed out.'
+        }
+        if(!$stdout.Wait(1000) -or !$stderr.Wait(1000) -or $p.ExitCode -ne 0){throw 'BROKER: Docker ownership query failed.'}
+        $value=$stdout.GetAwaiter().GetResult().Trim()
+        if($value.Length -gt 64KB){throw 'BROKER: Docker ownership response exceeds budget.'}
+        $value
+    }finally{
+        if(!$p.HasExited){$p.Kill($true)}
+        $p.Dispose()
+    }
+}
+function Get-AdaptivePrivateDockerOwnership {
+    param([string]$Executable,[string]$Token,[scriptblock]$Query={param($exe,$arguments) Invoke-AdaptivePrivateDockerQuery $exe $arguments})
+    if($Token -cnotmatch '^[a-f0-9]{32}$'){throw 'BROKER: invalid sandbox owner token.'}
+    $engine=& $Query $Executable @('info','--format','{{.ID}}|{{.OSType}}')
+    if($engine -isnot [string] -or $engine -cnotmatch '^[A-Za-z0-9:_-]{6,128}\|linux$'){throw 'BROKER: Linux Docker engine identity required.'}
+    $raw=& $Query $Executable @('ps','-aq','--no-trunc','--filter',"label=ollama-benchmark.functional-session=$Token")
+    $ids=@()
+    if($raw){
+        if($raw -isnot [string]){throw 'BROKER: invalid Docker ownership listing.'}
+        $ids=@($raw -split '\r?\n')
+        if($ids.Count -gt 128 -or @($ids|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -or
+            @($ids|Sort-Object -Unique).Count -ne $ids.Count){throw 'BROKER: invalid Docker container identity.'}
+    }
+    [ordered]@{Engine=$engine;Containers=$ids}
+}
+function Set-AdaptivePrivateFunctionalOwnership {
+    param([string]$Directory,[string]$Campaign,[string]$Token,[string]$Engine,[string]$State)
+    if($Campaign -cnotmatch '^[a-f0-9]{64}$' -or $Token -cnotmatch '^[a-f0-9]{32}$' -or
+        $Engine -cnotmatch '^[A-Za-z0-9:_-]{6,128}\|linux$' -or $State -cnotin @('OWNED_INTENT','CLEARED')){throw 'BROKER: invalid functional ownership.'}
+    $path=Assert-AdaptiveStagePath (Join-Path $Directory 'functional-ownership.json') -MayNotExist
+    if([IO.File]::Exists($path)){
+        $previous=Read-AdaptiveStageJson $path
+        if($previous.Schema -ne 1 -or $previous.Campaign -cne $Campaign){throw 'BROKER: invalid functional ownership journal.'}
+        if($State -ceq 'OWNED_INTENT' -and $previous.State -cne 'CLEARED'){throw 'BROKER: unresolved functional ownership.'}
+        if($State -ceq 'CLEARED' -and ($previous.State -cne 'OWNED_INTENT' -or $previous.Token -cne $Token -or $previous.Engine -cne $Engine)){throw 'BROKER: functional ownership changed.'}
+    }elseif($State -ceq 'CLEARED'){throw 'BROKER: functional ownership intent missing.'}
+    $record=[ordered]@{Schema=1;Campaign=$Campaign;Token=$Token;Engine=$Engine;State=$State;Utc=[datetime]::UtcNow.ToString('o')}
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes $record) -Replace
+}
 function Invoke-AdaptivePrivateFunctionalChild {
     param([string]$Python,[string]$RepositoryRoot,[string]$TaskBundle,$Plan,$Admission,$Candidate,$Probe,[datetime]$DeadlineUtc,
         [scriptblock]$Request,[scriptblock]$Admit,[scriptblock]$Journal,[scriptblock]$ProfileStart,[scriptblock]$ProfileVerify,
@@ -309,7 +360,13 @@ function Invoke-AdaptivePrivateFunctionalChild {
     if ((Get-FileHash -LiteralPath $admissionPath -Algorithm SHA256).Hash -ine $Admission.AdmissionSha256){throw 'BROKER: changed admission.'}
     $out=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional/$($Admission.AdmissionSha256)") -MayNotExist
     $null=[IO.Directory]::CreateDirectory($out)
-    $receiptPath=Join-Path $out ("invocation-"+[guid]::NewGuid().ToString('N')+".json")
+    $token=[guid]::NewGuid().ToString('N')
+    $receiptPath=Join-Path $out ("invocation-"+$token+".json")
+    $dockerExe=Get-Command docker -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
+    if(!$dockerExe){return @{Status='FUNCTIONAL_DOCKER_REQUIRED';Complete=$false}}
+    $dockerPath=Assert-AdaptiveStagePath $dockerExe.Source
+    $engine=Get-AdaptivePrivateDockerOwnership $dockerPath $token
+    if($engine.Containers.Count){throw 'BROKER: new functional token already has containers.'}
     $info=[Diagnostics.ProcessStartInfo]::new()
     $info.FileName=$exePath;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
     $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true
@@ -329,6 +386,10 @@ function Invoke-AdaptivePrivateFunctionalChild {
         if ([long](& $FreeBytes) -lt (Get-AdaptivePolicy).EmergencyRamBytes){throw 'BROKER: emergency RAM while waiting for evaluator.'}
     }
     try {
+        # Docker's daemon is outside the Windows process job. Persist
+        # ownership before any possible create, and retain it if the
+        # Python process is killed before proving container cleanup.
+        Set-AdaptivePrivateFunctionalOwnership $Plan.Directory $Plan.Replay.Campaign $token $engine.Engine 'OWNED_INTENT'
         $process=[Diagnostics.Process]::Start($info)
         # Child issues /api/ps before any Docker operation; no reply until
         # assigned to its own kill-on-close job.
@@ -350,6 +411,9 @@ function Invoke-AdaptivePrivateFunctionalChild {
         $exitUntil=[datetime]::UtcNow.AddSeconds(5)
         while($job.ActiveCount() -gt 0 -and [datetime]::UtcNow -lt $exitUntil){Start-Sleep -Milliseconds 100}
         if ($job.ActiveCount() -ne 0){throw 'BROKER: evaluator descendants remain.'}
+        $after=Get-AdaptivePrivateDockerOwnership $dockerPath $token
+        if($after.Engine -cne $engine.Engine -or $after.Containers.Count){throw 'BROKER: Docker ownership not cleared; explicit review required.'}
+        Set-AdaptivePrivateFunctionalOwnership $Plan.Directory $Plan.Replay.Campaign $token $engine.Engine 'CLEARED'
         $cleanupUntil=[datetime]::UtcNow.AddSeconds(10)
         if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 5 $cleanupUntil $null) $Candidate) {throw 'BROKER: unexpected runner after child exit.'}
         if ([long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'BROKER: RAM recovery not confirmed after evaluator.'}

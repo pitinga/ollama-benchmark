@@ -45,6 +45,7 @@ MAX_BODY = 4 * 1024 * 1024
 MAX_WORKER_OUTPUT = 64 * 1024
 BASE = "http://127.0.0.1:11434"
 _PRIVATE_BROKER = None
+_PRIVATE_SANDBOX_SESSION = None
 RAM_RESERVE_GIB = 1.0
 RAM_EMERGENCY_GIB = 0.5
 # 768 MiB container limit plus a provisional 256 MiB host/engine allowance.
@@ -210,7 +211,12 @@ def sandbox_args(image, task, name):
     is_gradle = task["suite"] == gradle_fixtures.SUITE
     is_swe = task["suite"] in swe.SUITES
     worker = (HERE / ("swe_worker.py" if is_swe else "gradle_worker.py" if is_gradle else "godot_worker.py" if is_godot else "exercise_worker.py" if is_exercise else "worker.js" if is_js else "worker.py")).read_text(encoding="utf-8")
-    return ["create", "--name", name, "--interactive", "--pull=never",
+    ownership = []
+    if _PRIVATE_SANDBOX_SESSION is not None:
+        if not re.fullmatch(r"[a-f0-9]{32}", _PRIVATE_SANDBOX_SESSION):
+            raise InfrastructureError("Invalid functional sandbox owner token.")
+        ownership = ["--label", "ollama-benchmark.functional-session=" + _PRIVATE_SANDBOX_SESSION]
+    return ["create", "--name", name, *ownership, "--interactive", "--pull=never",
             "--network=none", "--read-only", "--tmpfs", (f"/tmp:rw,noexec,nosuid,nodev,size={swe.TMPFS_MIB}m,mode=1777" if is_swe else "/tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777" if is_gradle else "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"),
             "--workdir=/tmp", "--user=65534:65534", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", (f"--memory={swe.MEMORY_MIB}m" if is_swe else "--memory=1536m" if is_gradle else "--memory=768m"), (f"--memory-swap={swe.MEMORY_MIB}m" if is_swe else "--memory-swap=1536m" if is_gradle else "--memory-swap=768m"),
@@ -930,7 +936,7 @@ def run(args):
 
 
 def main():
-    global _PRIVATE_BROKER
+    global _PRIVATE_BROKER, _PRIVATE_SANDBOX_SESSION
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, help="Exact installed model tag")
     p.add_argument("--tasks", type=Path, default=Path("quality-data/tasks.json"))
@@ -976,6 +982,10 @@ def main():
         if (not args.adaptive_admission or not args.private_result or args.private_deadline_epoch is None
                 or not 0 < args.private_deadline_epoch - time.time() <= 12 * 3600):
             p.error("Private broker requires adaptive admission, result receipt and valid absolute deadline.")
+        match = re.fullmatch(r"invocation-([a-f0-9]{32})\.json", args.private_result.name)
+        if not match:
+            p.error("Private result requires the parent's unique invocation identity.")
+        _PRIVATE_SANDBOX_SESSION = match.group(1)
         _PRIVATE_BROKER = private_replay.Broker(sys.stdin.buffer, original_stdout.buffer)
         # Protocol frames alone use stdout. Human-readable output goes to stderr.
         sys.stdout = sys.stderr
@@ -987,6 +997,7 @@ def main():
     finally:
         sys.stdout = original_stdout
         _PRIVATE_BROKER = None
+        _PRIVATE_SANDBOX_SESSION = None
 
 
 if __name__ == "__main__":
