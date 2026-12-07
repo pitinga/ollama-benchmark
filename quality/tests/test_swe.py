@@ -239,6 +239,40 @@ class SWETests(unittest.TestCase):
             idle.assert_called_once()
             local_idle.assert_not_called()
 
+    def test_reviewed_excerpt_from_exact_committed_blob(self):
+        import hashlib
+        task=normalized()
+        row={k:v for k,v in task.items() if k not in ("context","editable_paths","image_id")}
+        raw=b"first\nreturned = 1\nlast\n"
+        entry={"suite":row["suite"],"id":row["id"],"checkout":"checkout",
+               "context_paths":["answer.py"],"editable_paths":["answer.py"],"image_id":IMAGE,
+               "context_ranges":{"answer.py":[2,2]}}
+        def git(root,*args):
+            if args[0]=="rev-parse":
+                return (BASE+"\n").encode()
+            if args[0]=="ls-tree":
+                return ("100644 blob "+"c"*40+"\tanswer.py\n").encode()
+            if args[:2]==("cat-file","-s"):
+                return str(len(raw)).encode()
+            if args[:2]==("cat-file","blob"):
+                return raw
+            raise AssertionError(args)
+        with patch.object(verify_swe,"git_read",side_effect=git):
+            reviewed=verify_swe.reviewed_task(row,entry)
+            self.assertEqual(reviewed["context"],{"answer.py":"returned = 1\n"})
+            self.assertEqual(reviewed["context_slices"]["answer.py"],
+                             {"start_line":2,"end_line":2,"file_sha256":hashlib.sha256(raw).hexdigest()})
+            self.assertIn("reviewed excerpt, lines 2–2",swe.make_prompt(reviewed))
+            self.assertNotIn("first\n",swe.make_prompt(reviewed))
+            self.assertNotIn(hashlib.sha256(raw).hexdigest(),swe.make_prompt(reviewed))
+            for ranges in ({"answer.py":[0,2]},{"answer.py":[2,4]},{"unknown.py":[1,2]},
+                           {"answer.py":[True,2]}):
+                with self.assertRaises(ValueError):
+                    verify_swe.reviewed_task(row,dict(entry,context_ranges=ranges))
+        reviewed["context_slices"]["answer.py"]["end_line"]=3
+        with self.assertRaises(ValueError):
+            swe.validate(reviewed,require_controls=False)
+
     def test_duplicate_plan_and_unknown_case(self):
         task=normalized()
         ident=(task["suite"],task["id"])
