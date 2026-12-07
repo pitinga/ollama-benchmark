@@ -53,6 +53,7 @@ function New-AdaptiveStagingPlan {
     $admission=Get-AdaptiveHardwareAdmission $copy $Hardware $ContextBufferBytes -AdditionalDiskBytes $AdditionalDiskBytes
     $result.Status=$admission.Status
     $result.AdditionalDiskBytes=$admission.AdditionalDiskBytes
+    $result.RamAdmission=[ordered]@{AvailableBytes=[long]$Hardware.AvailableRamBytes;TotalBytes=[long]$Hardware.TotalRamBytes;ModelBytes=[long]$manifest.SizeBytes;ContextBufferBytes=$ContextBufferBytes;DedicatedCreditBytes=$admission.DedicatedCreditBytes;RequiredBytes=([long]$admission.RequiredRamBytes+$p.ReserveRamBytes);ReserveBytes=$p.ReserveRamBytes;EstimatedOnly=$true}
     if ($admission.Status -cne 'PENDING') {return $result}
     $result.Status='STAGING_ADMITTED'
     $result.ReservedBytes=[long]$manifest.SizeBytes

@@ -58,6 +58,7 @@ $lm=@{Digest=('e'*64);SizeBytes=88MB;HasLocalWeightLayer=$true;ConfigDigest=(Get
 $lc=@{Name='smollm2:135m-instruct-q2_K';Family='smollm2';Tag='135m-instruct-q2_K'}
 $lr=@{Name=$lc.Name;ManifestDigest=$lm.Digest;ConfigDigest=$lm.ConfigDigest;Source="https://ollama.com/library/$($lc.Name)";CompletionReviewed=$true}
 Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21').Status 'REMOTE_METADATA_REQUIRED' 'no inferred legacy capabilities'
+Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21').MetadataIssue 'CONFIG_CAPABILITIES_MISSING' 'explicit legacy metadata diagnostic'
 $reviewed=ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $lr
 Assert-Equal $reviewed.Status 'REMOTE_REVIEW_REQUIRED' 'explicit legacy review metadata only'
 Assert-Equal $reviewed.CapabilityEvidence 'EXPLICIT_IMMUTABLE_LEGACY_REVIEW' 'record legacy provenance'

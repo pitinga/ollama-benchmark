@@ -3,6 +3,9 @@ $ErrorActionPreference='Stop'
 foreach($module in @('Policy','Metadata','Checkpoint','RemoteCatalog','Download','AutoInputs')){. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
+$groups=@(@([ordered]@{Status='AUTO_REVIEWED'},[ordered]@{Status='LICENSE_REVIEW_REQUIRED'},[ordered]@{Status='LICENSE_REVIEW_REQUIRED'})|Group-Object -Property { [string]$_['Status'] })
+Assert-Equal $groups.Count 2 'dictionary status keys remain distinct'
+Assert-Equal ($groups|Where-Object {$_.Name -ceq 'LICENSE_REVIEW_REQUIRED'}).Count 2 'status label and count retained'
 $root=Join-Path ([IO.Path]::GetTempPath()) ('automatic-inputs-'+[guid]::NewGuid())
 $identity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='fixture'}
 $script:discoveries=0;$script:reviews=0

@@ -120,7 +120,11 @@ function ConvertFrom-AdaptiveRemoteConfig {
     if ($row.TextGeneration -eq $true -and $row.ModelFormat -ceq 'gguf' -and $row.Quantization -and $row.ParametersB -gt 0) {
         $row.Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED'
         $row.Status='REMOTE_REVIEW_REQUIRED'
-    }
+    } elseif ($null -eq $row.TextGeneration) {
+        $row.MetadataIssue=if($data.Contains('capabilities')){'CONFIG_CAPABILITIES_INVALID'}else{'CONFIG_CAPABILITIES_MISSING'}
+    } elseif ($row.ModelFormat -cne 'gguf') {$row.MetadataIssue='CONFIG_MODEL_FORMAT_MISSING_OR_INVALID'}
+    elseif (!$row.Quantization) {$row.MetadataIssue='CONFIG_QUANTIZATION_MISSING_OR_INVALID'}
+    elseif ($row.ParametersB -le 0 -or $null -eq $row.ParametersB) {$row.MetadataIssue='CONFIG_PARAMETER_COUNT_MISSING_OR_INVALID'}
     $row
 }
 # Exact previously reviewed legacy completion config, not a blanket exception.

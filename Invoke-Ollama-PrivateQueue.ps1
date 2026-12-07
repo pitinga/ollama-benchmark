@@ -59,7 +59,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $nodes=New-AdaptivePrivateQueue $catalog $reviews
     $initialAdmitted=@($nodes|Where-Object InitialStatus -ceq 'PENDING').Count
     Write-Host ("[{0:HH:mm:ss}] [QUEUE] {1} discovered; {2} admitted; {3} waiting for Q4 evidence" -f (Get-Date),$nodes.Count,$initialAdmitted,@($nodes|Where-Object InitialStatus -ceq 'WAITING_Q4_EVIDENCE').Count)
-    foreach($statusGroup in @($nodes|Group-Object Status|Sort-Object Count -Descending)){Write-Host ("[QUEUE] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
+    foreach($statusGroup in @($nodes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){Write-Host ("[QUEUE] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
     $sources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
         [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
     })
@@ -125,7 +125,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         param($queueRows)
         $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
-            Quality=$row.Quality;StorageStatus=$row.StorageStatus;ReviewStatus=$row.ReviewStatus;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
+            Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
             GlobalCoverageComplete=$false;QualityComplete=$false;FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
             WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
@@ -193,7 +193,14 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             if ($reclaimed.Status -cne 'SPACE_AVAILABLE'){break}
             $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5
         }
-        if ($staged.Status -cne 'STAGED_NOT_INSTALLED') {return @{Status=$staged.Status}}
+        if ($staged.Status -cne 'STAGED_NOT_INSTALLED') {
+            if ($staged.RamAdmission){
+                $queueNode.RamAdmission=$staged.RamAdmission
+                $ram=$staged.RamAdmission
+                Write-Host ("[RAM] {0}: available {1:N3} GiB | estimated required including reserve {2:N3} GiB | reserve {3:N3} GiB | weights {4:N1} MiB | context/buffers {5:N3} GiB" -f $staged.Status,($ram.AvailableBytes/1GB),($ram.RequiredBytes/1GB),($ram.ReserveBytes/1GB),($ram.ModelBytes/1MB),($ram.ContextBufferBytes/1GB))
+            }
+            return @{Status=$staged.Status}
+        }
         $queueNode.StorageStatus='STAGED_NOT_INSTALLED'
         @{Status='READY'}
     }
@@ -234,6 +241,6 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     Write-Host ("[{0:HH:mm:ss}] [SUMMARY] Discovered: {1} | Initially admitted: {2} | Attempted this run: {3} | Recorded profiles (including resumed): {4}" -f (Get-Date),$nodes.Count,$initialAdmitted,$attemptedCount,$profileCount)
     if (!$initialAdmitted -and !$profileCount){Write-Warning '[SUMMARY] NO_CANDIDATE_ADMITTED: no inference was scheduled. Inspect review and metadata statuses.'}
     elseif (!$profileCount){Write-Warning '[SUMMARY] NO_COMPLETED_PROFILE: no complete profile receipt; inspect probe checkpoints and deferral reasons.'}
-    foreach($statusGroup in @($nodes|Group-Object Status|Sort-Object Count -Descending)){Write-Host ("[SUMMARY] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
+    foreach($statusGroup in @($nodes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){Write-Host ("[SUMMARY] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
     Write-Host "Reviewed private queue results: $summaryPath"
 } finally {foreach($lock in $locks){$lock.Dispose()}}

@@ -79,7 +79,7 @@ function Get-AdaptiveAutomaticQueueInputs {
             Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null;RetryDiscovery=$true})) -Replace
         }
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] Approved manifests: {1}" -f (Get-Date),$reviewData.Reviews.Count)
-        foreach($reviewGroup in @($reviewData.Outcomes|Group-Object Status|Sort-Object Count -Descending)){
+        foreach($reviewGroup in @($reviewData.Outcomes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){
             Write-Host ("[REVIEW] {0}: {1}" -f $reviewGroup.Name,$reviewGroup.Count)
         }
     }

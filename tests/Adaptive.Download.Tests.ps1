@@ -19,6 +19,11 @@ $c=@{Name='example:q4_K_M';Family='example';Tag='q4_K_M';Status='REMOTE_REVIEW_R
 $review=@{ManifestDigest=$m.Digest;LocalUseApproved=$true;LicenseDigests=$m.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB}
 $hw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=20GB;DedicatedVerified=$false}
 Assert-Equal (New-AdaptiveStagingPlan $c $manifest $review $hw 1GB).Status 'STAGING_ADMITTED' 'verified review and budget'
+$lowRam=@{}+$hw;$lowRam.AvailableRamBytes=1GB
+$denied=New-AdaptiveStagingPlan $c $manifest $review $lowRam 1GB
+Assert-Equal $denied.Status 'RAM_ADMISSION_DEFERRED' 'low RAM blocks staging'
+Assert-Equal $denied.RamAdmission.AvailableBytes 1GB 'actual RAM sample retained'
+Assert-Equal $denied.RamAdmission.RequiredBytes ([long]$m.SizeBytes+2GB) 'model buffers and reserve included'
 $review.LocalUseApproved=$false
 Assert-Equal (New-AdaptiveStagingPlan $c $manifest $review $hw 1GB).Status 'REMOTE_REVIEW_REQUIRED' 'unreviewed license blocked'
 $review.LocalUseApproved=$true;$c.Quantization='Q5_K_M'
