@@ -67,6 +67,43 @@ REVIEWS = {
         "context_paths": ["gson/src/main/java/com/google/gson/GsonBuilder.java"],
         "context_ranges": {"gson/src/main/java/com/google/gson/GsonBuilder.java": [646, 738]},
     },
+    "apache__rocketmq-1636": {
+        "suite": "swe-polybench-java", "id": "apache__rocketmq-1636",
+        "repo": "apache/rocketmq",
+        "base_commit": "44569e4df6620fff61e43d782815f93a97e748ea",
+        "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.apache__rocketmq-1636@sha256:4fa452b663376889dbec3f94a91aec96de4ed1ff8be3c7b43cb5bf1ccccbcff3",
+        "issue": "https://github.com/apache/rocketmq/issues/1110",
+        # These are the four classes explicitly named by the original issue.
+        "context_paths": [
+            "client/src/main/java/org/apache/rocketmq/client/Validators.java",
+            "store/src/main/java/org/apache/rocketmq/store/DefaultMessageStore.java",
+            "broker/src/main/java/org/apache/rocketmq/broker/processor/SendMessageProcessor.java",
+            "broker/src/main/java/org/apache/rocketmq/broker/processor/AbstractSendMessageProcessor.java",
+        ],
+        "context_ranges": {
+            "store/src/main/java/org/apache/rocketmq/store/DefaultMessageStore.java": [350, 460],
+            "broker/src/main/java/org/apache/rocketmq/broker/processor/SendMessageProcessor.java": [485, 550],
+            "broker/src/main/java/org/apache/rocketmq/broker/processor/AbstractSendMessageProcessor.java": [125, 185],
+        },
+        "argv": ["mvn", "-B", "-o", "-Dmaven.repo.local=/opt/quality-m2",
+                 "-Duser.home=/tmp", "-pl", "client,broker,store", "-am", "test"],
+        "report_globs": ["**/target/surefire-reports/TEST-*.xml"],
+        "select_expected_classes": True,
+    },
+    "apache__rocketmq-7964": {
+        "suite": "swe-polybench-java", "id": "apache__rocketmq-7964",
+        "repo": "apache/rocketmq",
+        "base_commit": "b6efbb11ca599cdf0c0899479d1221d9cc65eeea",
+        "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.apache__rocketmq-7964@sha256:dd5da87923ea219923a495558956ec36c6a11e40f544b9bebca5dfdb158459b2",
+        "issue": "https://github.com/apache/rocketmq/issues/7963",
+        "context_paths": [
+            "broker/src/main/java/org/apache/rocketmq/broker/processor/ConsumerManageProcessor.java",
+        ],
+        "argv": ["mvn", "-B", "-o", "-Dmaven.repo.local=/opt/quality-m2",
+                 "-Duser.home=/tmp", "-pl", "broker", "-am", "test"],
+        "report_globs": ["**/target/surefire-reports/TEST-*.xml"],
+        "select_expected_classes": True,
+    },
 }
 INVENTORY_SHA = "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb"
 
@@ -119,10 +156,27 @@ def image_contract(ref):
         raise ValueError("Reviewed upstream checkout layout changed")
     return image["Id"]
 
+def expected_class_selection(mapping):
+    """All expected test classes, never select according to test outcomes."""
+    classes=set()
+    for key in mapping:
+        classname, _=json.loads(key)
+        if not re.fullmatch(r"(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+[A-Za-z_$][A-Za-z0-9_$]*",classname):
+            raise ValueError("Invalid reviewed Maven class selector")
+        classes.add(classname)
+    selector="-Dtest="+",".join(sorted(classes))
+    if not classes or len(classes)>100 or len(selector)>4096:
+        raise ValueError("Expected test classes exceed bounded Maven selection")
+    return [selector,"-Dsurefire.failIfNoSpecifiedTests=false","-DfailIfNoTests=false"]
+
 def build_recipe(row, work, checkout, review=REVIEW):
-    recipe = {"schema": 1, "argv": review["argv"], "report_format": "junit",
+    mapping=maven_ids(row["baseline"])
+    argv=list(review["argv"])
+    if review.get("select_expected_classes",False):
+        argv=argv[:-1]+expected_class_selection(mapping)+argv[-1:]
+    recipe = {"schema": 1, "argv": argv, "report_format": "junit",
               "report_globs": review["report_globs"],
-              "test_ids": maven_ids(row["baseline"])}
+              "test_ids": mapping}
     context = work / "build-context"
     context.mkdir()
     # Only fixed reviewed build operations; no data-supplied Dockerfile,
@@ -150,7 +204,9 @@ def build_recipe(row, work, checkout, review=REVIEW):
     prepare.write_json(context / "recipe.json", recipe)
     return context, swe_catalog.digest(recipe)
 
-def fetch_reviewed_base(checkout, commit):
+def fetch_reviewed_base(checkout, commit, repo="google/gson"):
+    if repo not in {r["repo"] for r in REVIEWS.values()} or not re.fullmatch(r"[a-f0-9]{40}",commit):
+        raise ValueError("Unreviewed repository or base commit")
     env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
     def git(*args, timeout=30):
@@ -159,7 +215,7 @@ def fetch_reviewed_base(checkout, commit):
     checkout.mkdir()
     git("init", "-q", "--template=")
     git("-c", "core.hooksPath=/dev/null", "fetch", "--quiet", "--no-tags", "--depth=1",
-        "https://github.com/google/gson.git", commit, timeout=120)
+        "https://github.com/"+repo+".git", commit, timeout=120)
     git("update-ref", "refs/heads/benchmark-base", commit)
     git("symbolic-ref", "HEAD", "refs/heads/benchmark-base")
     if (git("rev-parse", "HEAD") != commit or git("rev-list", "--all", "--count") != "1"
@@ -228,12 +284,12 @@ def main():
             checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
             report["upstream_image_id"] = image_contract(pin)
             checkout = work / "checkout"
-            fetch_reviewed_base(checkout, review["base_commit"])
+            fetch_reviewed_base(checkout, review["base_commit"], review["repo"])
             context, report["recipe_sha256"] = build_recipe(row, work, checkout, review)
             record("RECIPE_PREPARED")
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Disk reserve would be exceeded by derived image")
-            tag = "ollama-quality-swe-reviewed:" + review["id"].replace("google__", "")
+            tag = "ollama-quality-swe-reviewed:" + review["id"].replace("__", "-")
             # Unique disposable runner; do not replace an existing tag.
             if preflight.inspect(tag) is not None:
                 raise RuntimeError("Reviewed image tag already exists")
