@@ -90,3 +90,30 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn("-Dtest=org.apache.A,org.apache.B",recipe["argv"])
             self.assertEqual(recipe["argv"][-1],"test")
             self.assertEqual(recipe["report_globs"],["**/target/surefire-reports/TEST-*.xml"])
+
+    def test_dayjs_preparation_exact_leaf_and_suite_ids(self):
+        import swe_dayjs
+        review=reviewed.REVIEWS["iamkun__dayjs_1008"]
+        row={key:review[key] for key in ("suite","id","repo","base_commit","pinned_reference")}
+        row.update(language="javascript",pull_number=1008,
+                   registry_digest=row["pinned_reference"].split("@")[1])
+        self.assertEqual(reviewed.checked_review({"tasks":[row]},review),row)
+        baseline={"test/plugin/duration.test.js":"FAIL",
+                  "test/plugin/duration.test.js:works: detail":"PASS"}
+        self.assertEqual(swe_dayjs.test_ids(baseline),{
+            swe_results.raw_id("test/plugin/duration.test.js"):"test/plugin/duration.test.js",
+            swe_results.raw_id("test/plugin/duration.test.js","works: detail"):"test/plugin/duration.test.js:works: detail"})
+        for invalid in ("../outside.js","test/../escape.js","test/a.js:","test/a.js:line\nbreak"):
+            with self.assertRaises(ValueError):
+                swe_dayjs.test_ids({invalid:"FAIL"})
+        with tempfile.TemporaryDirectory() as temp:
+            work=Path(temp)
+            checkout=work/"checkout"
+            (checkout/".git").mkdir(parents=True)
+            (checkout/".git"/"HEAD").write_text("ref: refs/heads/benchmark-base")
+            context,_=reviewed.build_recipe({"baseline":baseline},work,checkout,review)
+            dockerfile=(context/"Dockerfile").read_text()
+            self.assertIn("COPY --from=upstream /home/dayjs/node_modules /opt/quality-node-modules",dockerfile)
+            self.assertIn("RUN rm -rf /home/dayjs /home/fix.patch /home/test.patch",dockerfile)
+            self.assertNotIn("COPY --from=upstream /home/dayjs/.git",dockerfile)
+            self.assertEqual(json.loads((context/"recipe.json").read_text())["layout"],"dayjs")

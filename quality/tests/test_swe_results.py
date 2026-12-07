@@ -69,5 +69,58 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.validate(recipe)
 
+    def test_dayjs_leaf_suite_mapping_and_repeated_phases(self):
+        data={"testResults":[{"name":str(self.root/"test/sample.test.js"),
+            "status":"failed","assertionResults":[
+                {"title":"works: detail","fullName":"group works: detail","status":"passed"},
+                {"title":"fails","fullName":"group fails","status":"failed"},
+                {"title":"ignored","fullName":"group ignored","status":"pending"}]}]}
+        self.put(json.dumps(data))
+        expected={results.raw_id("test/sample.test.js"):"FAIL",
+                  results.raw_id("test/sample.test.js","works: detail"):"PASS",
+                  results.raw_id("test/sample.test.js","fails"):"FAIL"}
+        self.assertEqual(results.jest(self.report,self.root,leaf=True),expected)
+        other=self.root/"other.json"
+        other.write_text(json.dumps(data),encoding="utf-8")
+        self.assertEqual(results.merge([self.report,other],"jest-leaf",self.root,True),expected)
+        with self.assertRaises(ValueError):
+            results.merge([self.report,other],"jest-leaf",self.root)
+        data["testResults"][0]["assertionResults"][1]["status"]="passed"
+        other.write_text(json.dumps(data),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"Conflicting"):
+            results.merge([self.report,other],"jest-leaf",self.root,True)
+        self.put('{"testResults":[],"testResults":[]}')
+        with self.assertRaisesRegex(ValueError,"Duplicate JSON"):
+            results.jest(self.report,self.root,leaf=True)
+
+    def test_dayjs_phase_contract_and_timeout_budget(self):
+        recipe={"schema":1,"layout":"dayjs","argv":list(runner.DAYJS_ARGV),
+                "report_format":"jest-leaf","report_globs":list(runner.DAYJS_REPORTS),
+                "test_ids":{results.raw_id("test/timezone.test.js"):"test/timezone.test.js"}}
+        runner.validate(recipe)
+        with self.assertRaises(ValueError):
+            runner.validate(dict(recipe,argv=["node","other.js"]))
+        with self.assertRaises(ValueError):
+            runner.validate(dict(recipe,report_globs=["other.json"]))
+        if sys.platform=="win32":
+            return  # symlink creation requires Windows-specific privileges
+        deps=self.root/"deps"
+        (deps/"jest/bin").mkdir(parents=True)
+        (deps/"jest/bin/jest.js").write_text("")
+        calls=[]
+        def fake(argv,**kwargs):
+            calls.append((argv,kwargs))
+            file=next(a.split("=",1)[1] for a in argv if a.startswith("--outputFile="))
+            data={"testResults":[{"name":str(self.root/"test/timezone.test.js"),"status":"passed",
+                    "assertionResults":[{"title":"timezone","status":"passed"}]}]}
+            (self.root/file).write_text(json.dumps(data),encoding="utf-8")
+            return type("Process",(),{"returncode":0})()
+        with patch.object(runner,"DAYJS_DEPENDENCIES",deps),patch.object(runner.subprocess,"run",side_effect=fake):
+            self.assertEqual(runner.execute(recipe,self.root),{"tests":{"test/timezone.test.js":"PASS"}})
+        self.assertEqual([kwargs["env"]["TZ"] for _,kwargs in calls],list(runner.DAYJS_TIMEZONES)+["UTC"])
+        self.assertTrue(all(argv[-1]=="test/timezone.test" for argv,_ in calls[:-1]))
+        self.assertTrue(all(0<kw["timeout"]<=480 for _,kw in calls))
+        self.assertTrue((self.root/"node_modules").is_symlink())
+
 if __name__=="__main__":
     unittest.main()

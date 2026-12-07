@@ -17,6 +17,7 @@ import prepare
 import run
 import swe
 import swe_catalog
+import swe_dayjs
 import swe_image_preflight as preflight
 import swe_plan
 import swe_results
@@ -105,6 +106,7 @@ REVIEWS = {
         "select_expected_classes": True,
     },
 }
+REVIEWS.update(swe_dayjs.REVIEWS)
 INVENTORY_SHA = "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb"
 
 def maven_ids(baseline):
@@ -143,7 +145,7 @@ def checked_command(*args, timeout=120):
     subprocess.run(args, check=True, timeout=timeout,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def image_contract(ref):
+def image_contract(ref,review=REVIEW):
     image = preflight.inspect(ref)
     if image is None:
         raise ValueError("Pinned upstream image not present")
@@ -152,7 +154,7 @@ def image_contract(ref):
             {preflight.canonical_ref(x) for x in image.get("RepoDigests") or []}
             or image.get("Config", {}).get("OnBuild")):
         raise ValueError("Pinned image identity or build contract not confirmed")
-    if image.get("Config", {}).get("WorkingDir") != "/testbed":
+    if image.get("Config", {}).get("WorkingDir") != review.get("workdir","/testbed"):
         raise ValueError("Reviewed upstream checkout layout changed")
     return image["Id"]
 
@@ -170,19 +172,22 @@ def expected_class_selection(mapping):
     return [selector,"-Dsurefire.failIfNoSpecifiedTests=false","-DfailIfNoTests=false"]
 
 def build_recipe(row, work, checkout, review=REVIEW):
-    mapping=maven_ids(row["baseline"])
-    argv=list(review["argv"])
-    if review.get("select_expected_classes",False):
-        argv=argv[:-1]+expected_class_selection(mapping)+argv[-1:]
-    recipe = {"schema": 1, "argv": argv, "report_format": "junit",
-              "report_globs": review["report_globs"],
-              "test_ids": mapping}
+    if review.get("layout")=="dayjs":
+        recipe=swe_dayjs.recipe(row)
+    else:
+        mapping=maven_ids(row["baseline"])
+        argv=list(review["argv"])
+        if review.get("select_expected_classes",False):
+            argv=argv[:-1]+expected_class_selection(mapping)+argv[-1:]
+        recipe={"schema":1,"argv":argv,"report_format":"junit",
+                "report_globs":review["report_globs"],"test_ids":mapping}
     context = work / "build-context"
     context.mkdir()
     # Only fixed reviewed build operations; no data-supplied Dockerfile,
     # commands, gold patch, network or host bind mounts.
     pin = review["pinned_reference"]
     (context / "Dockerfile").write_text(
+        swe_dayjs.dockerfile(pin) if review.get("layout")=="dayjs" else (
         f"FROM {pin} AS upstream\n"
         "FROM upstream\n"
         "USER 0:0\n"
@@ -195,7 +200,7 @@ def build_recipe(row, work, checkout, review=REVIEW):
         "RUN rm -rf /testbed /home/fix.patch /home/test.patch "
         "&& chmod -R a+rX /opt/quality-repo /opt/quality-m2 /opt/quality "
         "&& chmod 755 /opt/quality/run-tests.sh\n"
-        "USER 65534:65534\n", encoding="utf-8")
+        "USER 65534:65534\n"), encoding="utf-8")
     # Never copy the upstream Git object store. Only the separately fetched
     # shallow base checkout is included; no remote PR/gold objects.
     shutil.copytree(checkout / ".git", context / "base-git")
@@ -228,7 +233,11 @@ def fetch_reviewed_base(checkout, commit, repo="google/gson"):
     if commits != [commit] or any(line.endswith(" tag") for line in objects):
         raise ValueError("Unexpected additional Git commits or tags in base image input")
 
-def fetch_catalog(output):
+def fetch_catalog(output,review=REVIEW):
+    if review.get("layout")=="dayjs":
+        catalog=swe_dayjs.fetch_catalog()
+        prepare.write_json(output,catalog)
+        return catalog
     from huggingface_hub import hf_hub_download
     source = Path(hf_hub_download(swe_catalog.POLY_DATASET, "test.csv",
                                   repo_type="dataset",
@@ -269,7 +278,7 @@ def main():
         work = Path(temp)
         try:
             catalog_file = work / "catalog.json"
-            catalog = fetch_catalog(catalog_file)
+            catalog = fetch_catalog(catalog_file,review)
             selected = [r for r in catalog["tasks"] if
                         (r["suite"], r["id"]) == (review["suite"], review["id"])]
             if len(selected) != 1:
@@ -277,12 +286,14 @@ def main():
             row = selected[0]
             if row["repo"] != review["repo"] or row["base_commit"] != review["base_commit"]:
                 raise ValueError("Reviewed dataset identity changed")
+            if review.get("layout")=="dayjs" and row["source"]["description_kind"]!="resolved-issues":
+                raise ValueError("Day.js case requires an original issue, not a PR-description fallback")
             report["catalog_sha256"] = catalog["sha256"]
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + 2 * preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Insufficient disk for isolated derived image")
             pin = review["pinned_reference"]
             checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
-            report["upstream_image_id"] = image_contract(pin)
+            report["upstream_image_id"] = image_contract(pin,review)
             checkout = work / "checkout"
             fetch_reviewed_base(checkout, review["base_commit"], review["repo"])
             context, report["recipe_sha256"] = build_recipe(row, work, checkout, review)
@@ -304,6 +315,8 @@ def main():
                             "--read-only", "--user=65534:65534", "--cap-drop=ALL",
                             "--security-opt=no-new-privileges", "--memory=128m",
                             "--pids-limit=32", "--entrypoint", "/bin/sh", image, "-c",
+                            ("test ! -e /home/dayjs && test ! -e /home/fix-run.sh && "
+                             if review.get("layout")=="dayjs" else "")+
                             "test ! -e /testbed && test ! -e /home/fix.patch && "
                             "test ! -e /home/test.patch && "
                             "test \"$(git -c safe.directory=/opt/quality-repo -C /opt/quality-repo rev-list --all --count)\" = 1")
