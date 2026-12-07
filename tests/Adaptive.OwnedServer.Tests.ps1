@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Advanced','Transport','Checkpoint','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Advanced','Transport','Checkpoint','Download','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('owned-server-test-'+[guid]::NewGuid())
@@ -11,6 +11,31 @@ try {
     Assert-Equal $profile.OLLAMA_HOST '127.0.0.1:11435' 'private loopback endpoint'
     Assert-Equal $profile.OLLAMA_KV_CACHE_TYPE 'q4_0' 'quantized KV only'
     Assert-Equal $profile.OLLAMA_NO_CLOUD '1' 'cloud disabled'
+    Assert-Equal $profile.OLLAMA_IGPU_ENABLE '1' 'integrated GPU explicitly enabled'
+    Assert-Equal $profile.OLLAMA_VULKAN '1' 'Vulkan explicitly enabled'
+    & {
+        $script:releasePolls=0
+        function Get-AdaptivePrivatePortListeners {param($Port);$script:releasePolls++;if($script:releasePolls -le 2){@{OwningProcess=123}}}
+        Assert-Equal (Wait-AdaptivePrivatePortRelease 11435 3) $true 'delayed socket release tolerated'
+        function Get-AdaptivePrivatePortListeners {param($Port);@{OwningProcess=123}}
+        Assert-Equal (Wait-AdaptivePrivatePortRelease 11435 1) $false 'persistent listener remains blocked'
+        function Get-AdaptivePrivatePortListeners {param($Port)}
+        function Get-CimInstance {param($ClassName);@()}
+        $nonce='a'*32
+        $dir=Join-Path $root "owned-server-logs/$nonce"
+        $null=[IO.Directory]::CreateDirectory($dir)
+        $receipt=Join-Path $dir 'session.json'
+        Write-AdaptiveAtomicBytes $receipt (Get-AdaptiveJsonBytes @{Schema=1;State='START_INTENT';ManifestDigest=('b'*64);Port=11435})
+        $before=Get-FileHash $receipt
+        Repair-AdaptiveOfflineServerReceipts $root
+        Assert-Equal (Test-Path $dir) $false 'offline intent removed from active receipts'
+        Assert-Equal (Get-FileHash (Join-Path $root "recovered-server-logs/$nonce/session.json")).Hash $before.Hash 'original receipt preserved byte-for-byte'
+        $null=[IO.Directory]::CreateDirectory($dir)
+        Write-AdaptiveAtomicBytes $receipt (Get-AdaptiveJsonBytes @{Schema=1;State='START_INTENT';ManifestDigest=('b'*64);Port=11435})
+        function Get-CimInstance {param($ClassName);@{Name='ollama.exe';ProcessId=123}}
+        Assert-Throws {Repair-AdaptiveOfflineServerReceipts $root} 'active Ollama blocks recovery'
+        Assert-Equal (Test-Path $receipt) $true 'unresolved receipt preserved'
+    }
     Assert-Equal $env:OLLAMA_HOST $envBefore 'parent environment unchanged'
     $digest='a'*64
     $sample=@{Status='OK';EffectiveProfile=@{Status='VERIFIED'}}

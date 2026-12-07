@@ -20,7 +20,7 @@ Assert-Throws {ConvertFrom-AdaptiveRemoteConfig $c $manifest ([byte[]](1,2,3)) '
 Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://registry.ollama.ai/v2/library/one/blobs/sha256:$cd") $cd) $true 'exact registry blob'
 Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://example.com/v2/library/one/blobs/sha256:$cd") $cd) $false 'foreign host rejected'
 Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/$($cd.Substring(0,2))/$cd/data?signature=fixture") $cd) $true 'specific object store'
-Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/00/$cd/data") $cd) $false 'wrong object path'
+Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/$(if($cd.StartsWith('00')){'ff'}else{'00'})/$cd/data") $cd) $false 'wrong object path'
 $script:requested=[Collections.Generic.List[string]]::new()
 $discovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c,@{Name='one:q4_k_m';Family='one';Tag='q4_k_m'},@{Name='two:latest';Family='two';Tag='latest'},@{Name='three:cloud';Family='three';Tag='cloud'})}
 $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 2 -ManifestFetcher {

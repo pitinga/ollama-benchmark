@@ -10,6 +10,8 @@ function Get-AdaptiveControlledServerEnvironment {
         OLLAMA_HOST="127.0.0.1:$Port"
         OLLAMA_MODELS=[IO.Path]::GetFullPath($ModelsDirectory)
         OLLAMA_NO_CLOUD='1'
+        OLLAMA_VULKAN='1'
+        OLLAMA_IGPU_ENABLE='1'
         OLLAMA_FLASH_ATTENTION='1'
         OLLAMA_KV_CACHE_TYPE=$Cache
         OLLAMA_NUM_PARALLEL='1'
