@@ -1,0 +1,63 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import swe_image_preflight as preflight
+
+class PreflightTests(unittest.TestCase):
+    def test_real_pin_contract(self):
+        row={"suite":"swe-polybench-java","id":"google__gson-2549","repo":"google/gson",
+             "language":"java","pull_number":2549,"base_commit":"a"*40,
+             "registry_digest":"sha256:"+"b"*64}
+        row["pinned_reference"]="ghcr.io/timesler/swe-polybench.eval.x86_64.google__gson-2549@"+row["registry_digest"]
+        self.assertEqual(preflight.valid_pin(row),row["pinned_reference"])
+        with self.assertRaises(ValueError):
+            preflight.valid_pin(dict(row,pinned_reference="evil.example/x@"+row["registry_digest"]))
+        with self.assertRaises(ValueError):
+            preflight.valid_pin(dict(row,pinned_reference=row["pinned_reference"].replace("b"*64,"c"*64)))
+        def no_command(*args,**kwargs):
+            raise AssertionError("No Docker access before disk admission")
+        result=preflight.probe(row,time.monotonic()+600,no_command,lambda: 1)
+        self.assertEqual(result["status"],"DISK_PREPARATION_DEFERRED")
+        self.assertFalse(result["controls_verified"])
+
+    def test_probe_positive_and_exact_release(self):
+        row={"suite":"multi-swe-bench-java","id":"mockito__mockito_3173","repo":"mockito/mockito",
+             "language":"java","pull_number":3173,"base_commit":"a"*40,
+             "registry_digest":"sha256:"+"b"*64}
+        ref="docker.io/mswebench/mockito_m_mockito@"+row["registry_digest"]
+        row["pinned_reference"]=ref
+        calls=[]; state={"present":False}
+        image={"Id":"sha256:"+"c"*64,"Os":"linux","Architecture":"amd64","Size":preflight.GIB,
+               "RepoDigests":[ref],"Config":{"WorkingDir":"/home/mockito","Volumes":None}}
+        def command(*args,**kwargs):
+            calls.append(args)
+            if args[:2]==("image","inspect"):
+                return subprocess.CompletedProcess(args,0 if state["present"] else 1,
+                    json.dumps([image]) if state["present"] else "","")
+            if args[0]=="pull":
+                state["present"]=True
+                return subprocess.CompletedProcess(args,0,"","")
+            if args[0]=="run":
+                self.assertIn("--network=none",args)
+                self.assertIn("--read-only",args)
+                self.assertIn("--user=65534:65534",args)
+                self.assertNotIn("--privileged",args)
+                return subprocess.CompletedProcess(args,0,"a"*40+"\n" if "git" in args else "git\npython3\n","")
+            if args[0]=="ps":
+                return subprocess.CompletedProcess(args,0,"","")
+            if args[:2]==("image","rm"):
+                self.assertEqual(args[2],ref)
+                state["present"]=False
+                return subprocess.CompletedProcess(args,0,"","")
+            raise AssertionError(args)
+        result=preflight.probe(row,time.monotonic()+600,command,lambda: 30*preflight.GIB)
+        self.assertEqual(result["status"],"BASE_COMMIT_CONFIRMED_RECIPE_REQUIRED")
+        self.assertFalse(result["controls_verified"])
+        self.assertFalse(result["runtime_ready"])
+        self.assertFalse(state["present"])
+        self.assertIn(("image","rm",ref),calls)

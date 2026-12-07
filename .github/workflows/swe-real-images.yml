@@ -1,0 +1,43 @@
+name: Inspect real SWE instance environments
+on:
+  push:
+    branches: ['feature/**', main]
+    paths: ['quality/swe_image_preflight.py', '.github/workflows/swe-real-images.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  real-image-preparation:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        suite: [swe-polybench-java, swe-polybench-javascript, swe-polybench-typescript, swe-polybench-python, multi-swe-bench-java, multi-swe-bench-javascript, multi-swe-bench-typescript]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47733714186
+          name: swe-image-inventory
+          path: ${{ runner.temp }}/swe-inputs
+      - name: Verify immutable inventory checkpoint
+        run: |
+          python -c "import json,sys; from pathlib import Path; p=Path(sys.argv[1]); assert json.loads(p.read_text())['sha256']=='d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb'" "${RUNNER_TEMP}/swe-inputs/swe-image-inventory.json"
+      - name: Inspect 15 real upstream instance images with sequential storage admission
+        env:
+          SWE_SUITE: ${{ matrix.suite }}
+        run: python quality/swe_image_preflight.py --inventory "${RUNNER_TEMP}/swe-inputs/swe-image-inventory.json" --suite "$SWE_SUITE" --output "${RUNNER_TEMP}/swe-image-preflight.json" --minutes 100
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swe-image-preflight-${{ matrix.suite }}
+          path: ${{ runner.temp }}/swe-image-preflight.json
+          retention-days: 7
+          if-no-files-found: warn

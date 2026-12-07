@@ -1,0 +1,195 @@
+"""Inspect actual pinned upstream images on a disposable Linux CI runner.
+
+This is image/base/toolchain preparation, not base/gold test validation.
+No repository code, installation script, or model inference is run.
+"""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import time
+import uuid
+
+import swe_catalog
+import swe_images
+import swe_plan
+
+GIB = 1024**3
+RESERVE_DISK = 15 * GIB
+MAX_IMAGE_BYTES = 8 * GIB
+IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}\Z")
+COMMIT = re.compile(r"[a-f0-9]{40}\Z")
+SAFE_DIR = re.compile(r"/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+\Z")
+TOOL_PROBE = """for tool in git python3 python mvn gradle node npm yarn pnpm; do
+if command -v "$tool" >/dev/null 2>&1; then printf '%s\\n' "$tool"; fi
+done"""
+
+def docker(*args, timeout=30):
+    result = subprocess.run(["docker", *args], capture_output=True,
+                            text=True, timeout=timeout, check=False)
+    if len(result.stdout) > 2 * 1024 * 1024 or len(result.stderr) > 2 * 1024 * 1024:
+        raise ValueError("Docker metadata exceeded budget")
+    return result
+
+def inspect(reference, command=docker):
+    result = command("image", "inspect", reference)
+    if result.returncode:
+        return None
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise ValueError("Unexpected image inspection")
+    value = rows[0]
+    if not IMAGE_ID.fullmatch(value.get("Id", "")):
+        raise ValueError("Invalid local image identity")
+    return value
+
+def safe_directory(path):
+    return (isinstance(path, str) and SAFE_DIR.fullmatch(path)
+            and all(part not in (".", "..", ".git") for part in PurePosixPath(path).parts))
+
+def canonical_ref(reference):
+    return reference.removeprefix("docker.io/")
+
+def valid_pin(row):
+    ref = row.get("pinned_reference", "")
+    base, separator, pin = ref.rpartition("@")
+    expected = swe_images.official_image(row).rsplit(":", 1)[0]
+    if not separator or base != expected or not IMAGE_ID.fullmatch(pin):
+        raise ValueError("Foreign or mutable image reference")
+    if pin not in (row.get("registry_digest"), row.get("platform_digest")):
+        raise ValueError("Image pin is not bound to manifest inventory")
+    return ref
+
+def isolated(image, name, workdir, entrypoint, args, command=docker):
+    # Exact image identity; no writable root, host mount, socket or network.
+    # Explicit entrypoint prevents upstream entrypoint/startup scripts.
+    return command("run", "--rm", "--name", name, "--pull=never",
+        "--platform=linux/amd64", "--network=none", "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
+        "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--memory=256m", "--memory-swap=256m", "--cpus=1", "--pids-limit=32",
+        "--log-driver=none", "--workdir", workdir, "--env", "HOME=/tmp",
+        "--entrypoint", entrypoint, image, *args, timeout=30)
+
+def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/").free):
+    result = {k: row[k] for k in ("suite", "id", "repo", "base_commit", "pinned_reference")}
+    result.update(status="IMAGE_PREPARATION_DEFERRED", controls_verified=False,
+                  runtime_ready=False)
+    ref = valid_pin(row)
+    if disk_free() < RESERVE_DISK + MAX_IMAGE_BYTES:
+        result["status"] = "DISK_PREPARATION_DEFERRED"
+        return result
+    if deadline-time.monotonic() < 120:
+        return result
+    existing = inspect(ref, command)
+    # Explicit CI-only caller; preserve already present references. Only
+    # remove the exact pinned reference acquired during this invocation.
+    acquired = existing is None
+    name = "ollama-swe-image-probe-" + uuid.uuid4().hex
+    try:
+        if acquired:
+            pull = command("pull", "--platform=linux/amd64", ref,
+                           timeout=min(900, max(1, deadline-time.monotonic()-60)))
+            if pull.returncode:
+                result["status"] = "IMAGE_PULL_FAILED"
+                return result
+        image = inspect(ref, command)
+        if image is None:
+            result["status"] = "IMAGE_INSPECTION_FAILED"
+            return result
+        result.update(local_image_id=image["Id"], image_bytes=image.get("Size"),
+                      platform=f'{image.get("Os")}/{image.get("Architecture")}')
+        if canonical_ref(ref) not in {canonical_ref(x) for x in image.get("RepoDigests") or []}:
+            result["status"] = "IMAGE_DIGEST_UNCONFIRMED"
+            return result
+        if (image.get("Os")!="linux" or image.get("Architecture")!="amd64"
+                or type(image.get("Size")) is not int or not 0<image["Size"]<=MAX_IMAGE_BYTES
+                or image.get("Config", {}).get("Volumes")):
+            result["status"] = "IMAGE_OUTSIDE_SANDBOX_CONTRACT"
+            return result
+        if disk_free() < RESERVE_DISK:
+            result["status"] = "DISK_RESERVE_REACHED"
+            return result
+        workdir=image.get("Config", {}).get("WorkingDir")
+        candidates=[workdir, "/home/"+row["repo"].split("/")[1]]
+        candidates=list(dict.fromkeys(x for x in candidates if safe_directory(x)))
+        result["workdir"]=workdir
+        for path in candidates:
+            git=isolated(image["Id"],name,path,"git",
+                ["-c","safe.directory="+path,"rev-parse","HEAD"],command)
+            observed=git.stdout.strip()
+            if git.returncode or not COMMIT.fullmatch(observed):
+                continue
+            result["observed_base_commit"]=observed
+            result["repository_path"]=path
+            if observed!=row["base_commit"]:
+                continue
+            tools=isolated(image["Id"],name,path,"/bin/sh",["-c",TOOL_PROBE],command)
+            allowed={"git","python3","python","mvn","gradle","node","npm","yarn","pnpm"}
+            found=tools.stdout.splitlines()
+            if tools.returncode or not set(found)<=allowed:
+                result["status"]="BASE_MATCH_TOOLCHAIN_UNVERIFIED"
+                return result
+            result["tools"]=sorted(set(found))
+            result["status"]="BASE_COMMIT_CONFIRMED_RECIPE_REQUIRED"
+            return result
+        result["status"]="BASE_COMMIT_UNCONFIRMED"
+        return result
+    except subprocess.TimeoutExpired:
+        result["status"]="IMAGE_PREPARATION_TIMEOUT"
+        return result
+    finally:
+        # The probe uses a unique exact name. A failed client may leave a
+        # daemon-side container, so verify and clean only this name.
+        listing=command("ps","-aq","--filter","name=^/"+name+"$")
+        if listing.returncode:
+            raise RuntimeError("Cannot establish probe container cleanup")
+        if listing.stdout.strip():
+            removal=command("rm","-f",name)
+            if removal.returncode:
+                raise RuntimeError("Probe container cleanup failed")
+        verify=command("ps","-aq","--filter","name=^/"+name+"$")
+        if verify.returncode or verify.stdout.strip():
+            raise RuntimeError("Probe container still present")
+        if acquired and inspect(ref,command) is not None:
+            removed=command("image","rm",ref,timeout=60)
+            if removed.returncode:
+                raise RuntimeError("Exact acquired image reference could not be released")
+
+def main():
+    from prepare import write_json
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--inventory",type=Path,required=True)
+    p.add_argument("--suite",required=True,choices=swe_catalog.SUITES)
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--minutes",type=int,default=100)
+    p.add_argument("--limit",type=int,default=15)
+    args=p.parse_args()
+    # This command intentionally cannot delete any image on the user's
+    # workstation. It is a separate preparation-only CI workflow.
+    import os
+    if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
+        p.error("Use only the disposable GitHub-hosted preparation runner")
+    if args.inventory.resolve()==args.output.resolve() or not 1<=args.minutes<=120 or not 1<=args.limit<=15:
+        p.error("Invalid output or bounded image budget")
+    data,sha=swe_plan.read_bound(args.inventory,"UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED")
+    deadline=time.monotonic()+args.minutes*60
+    rows=[r for r in data["tasks"] if r["suite"]==args.suite]
+    if len(rows)!=15 or len({r["id"] for r in rows})!=15:
+        raise ValueError("Incomplete or duplicate image cohort")
+    results=[]
+    for row in rows[:args.limit]:
+        value=probe(row,deadline)
+        results.append(value)
+        report={"schema":1,"status":"IMAGE_PREPARATION_NOT_CONTROLS","inventory_sha256":sha,
+                "suite":args.suite,"tasks":results,"counts":dict(Counter(x["status"] for x in results))}
+        report["sha256"]=swe_catalog.digest(report)
+        write_json(args.output,report)
+        print(value["id"],value["status"],flush=True)
+    print(json.dumps({"suite":args.suite,"counts":report["counts"],"total":len(results)},sort_keys=True))
+
+if __name__=="__main__":
+    main()
