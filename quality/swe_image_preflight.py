@@ -79,13 +79,28 @@ def valid_pin(row):
         raise ValueError("Image pin is not bound to manifest inventory")
     return ref
 
-def isolated(image, name, workdir, entrypoint, args, command=docker):
+def git_failure(result):
+    # Diagnostic category only; never expose image-controlled stderr.
+    if result.returncode == 0:
+        return "ROOT_OR_HEAD_UNCONFIRMED"
+    message = result.stderr.lower()
+    if "permission denied" in message or "dubious ownership" in message:
+        return "GIT_ACCESS_DENIED"
+    if "not a git repository" in message:
+        return "GIT_REPOSITORY_NOT_FOUND"
+    if "cannot change to" in message or "no such file or directory" in message:
+        return "GIT_PATH_OR_EXECUTABLE_UNAVAILABLE"
+    return "GIT_COMMAND_FAILED"
+
+def isolated(image, name, workdir, entrypoint, args, command=docker, uid=65534):
+    if type(uid) is not int or uid not in (65534, 1000):
+        raise ValueError("Only fixed non-root probe identities are allowed")
     # Exact image identity; no writable root, host mount, socket or network.
     # Explicit entrypoint prevents upstream entrypoint/startup scripts.
     return command("run", "--rm", "--name", name, "--pull=never",
         "--platform=linux/amd64", "--network=none", "--read-only",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
-        "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        f"--user={uid}:{uid}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--memory=256m", "--memory-swap=256m", "--cpus=1", "--pids-limit=32",
         "--log-driver=none", "--workdir", workdir, "--env", "HOME=/tmp",
         "--entrypoint", entrypoint, image, *args, timeout=30)
@@ -133,16 +148,24 @@ def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/"
         candidates=repository_candidates(row,workdir)
         result["workdir"]=workdir
         result["repository_probes"]=[]
-        for path in candidates:
+        # Official JS/TS images may contain checkouts owned by uid 1000.
+        # This is a read-only preparation probe, NOT a change to the
+        # evaluator uid or an authorization to run repository code.
+        attempts = [(p, 65534) for p in candidates]
+        if row["suite"] in ("swe-polybench-javascript", "swe-polybench-typescript"):
+            preferred = [p for p in candidates if p in (workdir, "/testbed", "/home/"+row["repo"].split("/")[1])]
+            attempts = [(p, uid) for p in preferred for uid in (65534, 1000)] + [
+                (p, 65534) for p in candidates if p not in preferred]
+        for path, uid in attempts:
             if deadline-time.monotonic()<90:
                 return result
             # Start from /, not a possibly absent workdir. Never accept a
             # parent repository or another commit as the requested checkout.
             git=isolated(image["Id"],name,"/","git",
-                ["-c","safe.directory="+path,"-C",path,"rev-parse","--show-toplevel","HEAD"],command)
+                ["-c","safe.directory="+path,"-C",path,"rev-parse","--show-toplevel","HEAD"],command,uid=uid)
             observed=git_observation(path,git.stdout) if git.returncode==0 else None
-            result["repository_probes"].append({"path":path,"status":
-                "EXACT_ROOT" if observed else "GIT_UNCONFIRMED",
+            result["repository_probes"].append({"path":path,"uid":uid,"status":
+                "EXACT_ROOT" if observed else git_failure(git),
                 "commit":observed})
             if observed is None:
                 continue
@@ -150,7 +173,9 @@ def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/"
             result["repository_path"]=path
             if observed!=row["base_commit"]:
                 continue
-            tools=isolated(image["Id"],name,path,"/bin/sh",["-c",TOOL_PROBE],command)
+            result["checkout_probe_uid"]=uid
+            result["evaluator_uid_readable"]=uid==65534
+            tools=isolated(image["Id"],name,path,"/bin/sh",["-c",TOOL_PROBE],command,uid=uid)
             allowed={"git","python3","python","mvn","gradle","node","npm","yarn","pnpm"}
             found=tools.stdout.splitlines()
             if tools.returncode or not set(found)<=allowed:
