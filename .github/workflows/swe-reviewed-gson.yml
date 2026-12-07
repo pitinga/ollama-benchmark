@@ -1,4 +1,4 @@
-name: Verify reviewed real SWE Gson instances
+name: Verify reviewed real SWE Maven instances
 on:
   push:
     branches: ['feature/**']
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [google__gson-2549, google__gson-2475, google__gson-2479]
+        case: [google__gson-2549, google__gson-2475, google__gson-2479, apache__rocketmq-1636, apache__rocketmq-7964]
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
