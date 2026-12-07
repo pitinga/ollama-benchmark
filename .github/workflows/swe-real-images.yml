@@ -1,19 +1,29 @@
 name: Inspect real SWE instance environments
 on:
   push:
-    branches: ['feature/**', main]
+    branches: [main, 'feature/**']
     paths: ['quality/swe_image_preflight.py', '.github/workflows/swe-real-images.yml']
   workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Run all cohorts or only one affected cohort'
+        required: true
+        default: all
+        type: choice
+        options: [all, swe-polybench-java, swe-polybench-javascript, swe-polybench-typescript, swe-polybench-python, multi-swe-bench-java, multi-swe-bench-javascript, multi-swe-bench-typescript]
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   real-image-preparation:
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        suite: [swe-polybench-java, swe-polybench-javascript, swe-polybench-typescript, swe-polybench-python, multi-swe-bench-java, multi-swe-bench-javascript, multi-swe-bench-typescript]
+        suite: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.suite != 'all' && format('["{0}"]', inputs.suite) || '["swe-polybench-java","swe-polybench-javascript","swe-polybench-typescript","swe-polybench-python","multi-swe-bench-java","multi-swe-bench-javascript","multi-swe-bench-typescript"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

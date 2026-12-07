@@ -1,11 +1,19 @@
 # Project handoff — Ollama Benchmark
 
-**Last updated:** 2026-12-06  
+**Last updated:** 2026-12-07  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current integration branch:** `main` — [PR #1](https://github.com/pitinga/ollama-benchmark/pull/1) merged at [fdb123c](https://github.com/pitinga/ollama-benchmark/commit/fdb123c9743074687b669b2b6a33920d808959e0) on 2026-12-05. The original feature branch is historical; start new work from current `main`.  
 **Latest validated implementation at this handoff:** V3.7, commit [1fd84fa](https://github.com/pitinga/ollama-benchmark/commit/1fd84fa99278778b172e06fb8a970b544dbd6814), [CI run 47532605380](https://github.com/pitinga/ollama-benchmark/actions/runs/47532605380): 173 deterministic assertions on each of PowerShell 7.6.10 and 7.7.0, 346/346 total; syntax and blocking static-analysis checks passed.
 
 > **Start here when continuing this project in another chat, agent, or development session.** This document records decisions, evidence, current implementation, limitations, and the next actions. It is a living handoff, not a release announcement. Update it after meaningful work. Verify the latest main commit, active PRs and CI before acting; the pinned implementation commit above is the snapshot described here. The README-only conflict was resolved while preserving the validated source tree; real-machine migration was subsequently confirmed (131 imported checkpoints). The exhaustive V3.7 campaign is now intended to be retired incomplete.
+
+## Mandatory development cycle and CI policy — 2026-12-07
+
+The owner approved the global policy in `pitinga/pitinga-development` (docs/CI-DEVELOPMENT-CYCLES.md). **Do not write each intermediate edit to the integration PR.** Work on `work/v3.8-adaptive` (no automatic push workflows, no PR), from the current PR head; prefer an atomic multi-file commit or batch intermediate commits there, run available local checks, review the full diff, and publish exactly once by fast-forward to `feature/v3.8-adaptive` (draft PR #3). Never force-push or overwrite another agent's changes. Recheck heads and workflow definitions before every cycle.
+
+PowerShell and functional CI now use path-filtered push on main and feature branches, not ordinary PR synchronize events. Full core validation also runs when a PR targeting main is marked ready for review, and can be invoked manually. Do not mark ready prematurely; no merge until required checks on the final SHA are green. Heavy SWE preparation/control matrices trigger on relevant integration changes only; manual dispatch offers one affected suite/case or all. Concurrency cancels superseded non-main validation runs in the same group; main runs are not cancelled. External or nonstandard branch PRs require explicit final ready-for-review/manual validation. If required branch checks remain pending because paths did not match, run the complete final validation instead of bypassing protection.
+
+This policy-only migration intentionally uses one skip-CI commit to avoid starting five redundant suites while the old queue is saturated. This is a one-time migration exception, not a normal cycle technique. No validation is claimed for the migration; the next substantive cycle must validate its applicable changes, and the final full gates remain mandatory. Old runs without concurrency groups may require manual cancellation; do not claim they were cancelled without evidence. No changes to benchmark source, tests, releases, or branch protection in this policy commit.
 
 ## P0 five reviewed Maven cases checkpoint — 2026-12-07
 

@@ -1,21 +1,28 @@
 name: Verify reviewed real SWE Maven instances
 on:
   push:
-    branches: ['feature/**']
-    paths: ['quality/swe_reviewed_gson.py', 'quality/swe_worker.py', 'quality/swe.py', 'quality/swe_results.py', 'quality/swe_recipe_runner.py', 'quality/verify_swe.py', '.github/workflows/swe-reviewed-gson.yml']
+    branches: [main, 'feature/**']
+    paths: ['quality/swe_reviewed_gson.py', 'quality/swe_worker.py', 'quality/swe.py', 'quality/swe_results.py', 'quality/swe_recipe_runner.py', 'quality/swe-recipe-tests.sh', 'quality/verify_swe.py', 'quality/run.py', 'quality/swe_catalog.py', 'quality/swe_plan.py', '.github/workflows/swe-reviewed-gson.yml']
   workflow_dispatch:
+    inputs:
+      case:
+        description: 'Run all reviewed cases or only one affected case'
+        required: true
+        default: all
+        type: choice
+        options: [all, google__gson-2549, google__gson-2475, google__gson-2479, apache__rocketmq-1636, apache__rocketmq-7964]
 permissions:
   contents: read
   actions: read
 concurrency:
   group: swe-reviewed-gson-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   controls:
     strategy:
       fail-fast: false
       matrix:
-        case: [google__gson-2549, google__gson-2475, google__gson-2479, apache__rocketmq-1636, apache__rocketmq-7964]
+        case: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.case != 'all' && format('["{0}"]', inputs.case) || '["google__gson-2549","google__gson-2475","google__gson-2479","apache__rocketmq-1636","apache__rocketmq-7964"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:

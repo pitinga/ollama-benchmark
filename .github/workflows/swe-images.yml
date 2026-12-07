@@ -1,11 +1,14 @@
 name: Inventory official SWE instance images
 on:
   push:
-    branches: ['feature/**', main]
-    paths: ['quality/swe_images.py', '.github/workflows/swe-images.yml']
+    branches: [main, 'feature/**']
+    paths: ['quality/swe_images.py', 'quality/swe_catalog.py', 'quality/swe_plan.py', '.github/workflows/swe-images.yml']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   registry-inventory:
     runs-on: ubuntu-latest

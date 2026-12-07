@@ -2,10 +2,24 @@ name: Validate PowerShell
 on:
   push:
     branches: [main, 'feature/**']
+    paths:
+      - '**/*.ps1'
+      - '**/*.psm1'
+      - '**/*.psd1'
+      - 'quality/run.py'
+      - 'quality/private_replay.py'
+      - 'quality/prepare.py'
+      - 'quality/adaptive_policy.py'
+      - '.github/workflows/validate.yml'
   pull_request:
+    branches: [main]
+    types: [ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   windows:
     runs-on: windows-latest
