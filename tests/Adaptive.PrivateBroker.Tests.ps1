@@ -128,6 +128,21 @@ try{
     Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} '22 cohorts cannot masquerade as operational 15'
     $receipt.cohort_profile='expanded-v6'
     Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    # Positive exact operational subset; never mark full quality complete.
+    $summary.manifest.selected=@($fullSelected.ToArray()|Where-Object {$_[0] -notmatch '^(swe-polybench|multi-swe-bench)-'})
+    $partialResults=[ordered]@{}
+    foreach($name in $cohorts[0..14]){$partialResults[$name]=$fullResults[$name]}
+    $summary.results=$partialResults
+    Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
+    $receipt.cohort_profile='expanded-v5';$receipt.summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+    $partial=Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0
+    Assert-Equal $partial.OperationalSubsetComplete $true 'exact 15 cohort operational subset'
+    Assert-Equal $partial.Complete $false 'operational subset never full quality'
+    $summary.manifest.selected=$fullSelected.ToArray();$summary.results=$fullResults
+    Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
+    $receipt.cohort_profile='expanded-v6';$receipt.summary_sha256=(Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
     Assert-Equal $full.Suites.Count 22 'full cohort count'
     $summary.results['evalplus'].attempted=0
     Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $summary) -Replace
