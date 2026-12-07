@@ -47,7 +47,7 @@ class PreflightTests(unittest.TestCase):
                 self.assertIn("--read-only",args)
                 self.assertIn("--user=65534:65534",args)
                 self.assertNotIn("--privileged",args)
-                return subprocess.CompletedProcess(args,0,"a"*40+"\n" if "git" in args else "git\npython3\n","")
+                return subprocess.CompletedProcess(args,0,"/home/mockito\n"+"a"*40+"\n" if "git" in args else "git\npython3\n","")
             if args[0]=="ps":
                 return subprocess.CompletedProcess(args,0,"","")
             if args[:2]==("image","rm"):
@@ -61,3 +61,18 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(result["runtime_ready"])
         self.assertFalse(state["present"])
         self.assertIn(("image","rm",ref),calls)
+
+    def test_candidate_paths_and_exact_root(self):
+        paths=preflight.repository_candidates({"repo":"mui/material-ui"},"/workspace")
+        self.assertEqual(paths[0],"/workspace")
+        self.assertIn("/testbed",paths)
+        self.assertIn("/app/material-ui",paths)
+        self.assertIn("/home/material-ui",paths)
+        self.assertEqual(len(paths),len(set(paths)))
+        self.assertNotIn("/unsafe/../repo",preflight.repository_candidates(
+            {"repo":"mui/material-ui"},"/unsafe/../repo"))
+        commit="a"*40
+        self.assertEqual(preflight.git_observation("/testbed","/testbed\n"+commit+"\n"),commit)
+        self.assertIsNone(preflight.git_observation("/testbed/subdir","/testbed\n"+commit+"\n"))
+        self.assertIsNone(preflight.git_observation("/testbed",commit+"\n"))
+        self.assertIsNone(preflight.git_observation("/testbed","/testbed\n"+"bad"+"\n"))
