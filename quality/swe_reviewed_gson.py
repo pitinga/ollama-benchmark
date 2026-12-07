@@ -56,6 +56,17 @@ REVIEWS = {
             "gson/src/main/java/com/google/gson/stream/JsonWriter.java",
         ],
     },
+    "google__gson-2479": {
+        **REVIEW,
+        "id": "google__gson-2479",
+        "base_commit": "4dfae77af3d543bea2782f85a154cc070290f086",
+        "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.google__gson-2479@sha256:211cc41e401d9513dccac7a6dbcfa2cffc77eca28f3c8835cc7ecd3e7725e7",
+        "issue": "https://github.com/google/gson/issues/2436",
+        # The original issue specifically names the two registration methods
+        # and their documentation. The full file exceeds the prompt budget.
+        "context_paths": ["gson/src/main/java/com/google/gson/GsonBuilder.java"],
+        "context_ranges": {"gson/src/main/java/com/google/gson/GsonBuilder.java": [646, 738]},
+    },
 }
 INVENTORY_SHA = "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb"
 
@@ -243,6 +254,8 @@ def main():
             entry = {"suite": row["suite"], "id": row["id"], "checkout": str(checkout),
                      "context_paths": review["context_paths"], "editable_paths": review["context_paths"],
                      "image_id": image}
+            if "context_ranges" in review:
+                entry["context_ranges"]=review["context_ranges"]
             plan = work / "plan.json"
             prepare.write_json(plan, [entry])
             output = work / "verified.json"
