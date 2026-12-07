@@ -95,6 +95,47 @@ class PrivateReplayTests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 run.adaptive_settings(args, "a" * 64)
 
+    def test_external_draft_replay_binds_both_blobs(self):
+        for kind, spec in (("EXTERNAL_STANDARD", "draft-simple"), ("EXTERNAL_EAGLE3", "draft-eagle3")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "admission.json"
+                data = self.admission()
+                q = data["qualification"]
+                replay = json.loads(data["replay_json"])
+                for i, probe in enumerate(q["Probes"]):
+                    n = 0 if i == 0 else 4
+                    probe.update({"DraftNumPredict": n, "DraftKind": kind,
+                                  "TargetBlobDigest": "f" * 64, "DraftBlobDigest": "1" * 64})
+                    evidence = q["Measurements"][i]["EffectiveProfile"]
+                    evidence.update({"DraftTokens": n, "TargetBlobDigest": "f" * 64,
+                                     "DraftState": "USED" if n else "DISABLED",
+                                     "DraftObservations": 2 if n else 0,
+                                     "DraftGenerated": 100 if n else 0, "DraftAccepted": 50 if n else 0})
+                    if n:
+                        evidence.update({"SpecType": spec, "DraftCache": "q4_0",
+                                         "DraftKind": kind, "DraftBlobDigest": "1" * 64})
+                        for sample in q["Measurements"][i]["Samples"]:
+                            sample.update({"DraftObservations": 1, "DraftGenerated": 50, "DraftAccepted": 25})
+                replay["Probe"] = q["QualitySettings"]
+                raw = json.dumps(replay, separators=(",", ":"))
+                data["replay_json"] = raw
+                data["replay_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+                path.write_text(json.dumps(data))
+                args = argparse.Namespace(adaptive_admission=path, model="benchmark-model:latest", private_broker=True)
+                options, provenance = run.adaptive_settings(args, "a" * 64)
+                self.assertEqual(options["draft_num_predict"], 4)
+                self.assertEqual(provenance["draft_kind"], kind)
+                self.assertEqual(provenance["draft_blob_digest"], "1" * 64)
+                q["Measurements"][0]["EffectiveProfile"]["TargetBlobDigest"] = "2" * 64
+                path.write_text(json.dumps(data))
+                with self.assertRaises(run.InfrastructureError):
+                    run.adaptive_settings(args, "a" * 64)
+                q["Measurements"][0]["EffectiveProfile"]["TargetBlobDigest"] = "f" * 64
+                q["Measurements"][1]["EffectiveProfile"]["DraftBlobDigest"] = "2" * 64
+                path.write_text(json.dumps(data))
+                with self.assertRaises(run.InfrastructureError):
+                    run.adaptive_settings(args, "a" * 64)
+
     def test_transport_no_direct_http_fallback(self):
         reader = io.BytesIO(b'{"schema":1,"id":1,"ok":true,"data":{"version":"0.40.21"}}\n'
                             b'{"schema":1,"id":2,"ok":true,"data":{"done":true}}\n')

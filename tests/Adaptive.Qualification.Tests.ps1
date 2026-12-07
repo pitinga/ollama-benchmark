@@ -172,3 +172,34 @@ $d=Invoke-AdaptiveModelQualification $c 12 -EnableVerifiedDraft -Measure {
 }
 Assert-Equal @($d.Probes|Where-Object {$_.DraftNumPredict -gt 0}).Count 0 'unsupported model never tries positive draft'
 Assert-Equal $d.QualitySettings.DraftNumPredict 0 'unsupported model still qualifies without draft'
+
+
+# The external auxiliary may have a shorter native context than the target.
+# Above that ceiling, retain the ordinary target-only adaptive ladder.
+$external=@{Kind='EXTERNAL_STANDARD';TargetDigest=('b'*64);DraftDigest=('c'*64);MaximumContext=4096}
+$c=@{Name='example:external';Digest=('a'*64);MaxContext=16384;Blocks=24
+    DraftCapability=@{Kind='EXTERNAL_STANDARD';LocalDraftVerified=$true;Pair=@{Evidence=$external}}}
+$d=Invoke-AdaptiveModelQualification $c 12 -EnableVerifiedDraft -Measure {
+    param($candidate,$probe)
+    $rate=if($probe.DraftNumPredict -eq 4){14}else{12}
+    $m=New-TestMeasurement $probe $rate
+    $m.MinFreeRamBytes=3GB
+    if($probe.DraftNumPredict -gt 0){foreach($sample in $m.Samples){$sample.DraftObservations=1;$sample.DraftGenerated=50;$sample.DraftAccepted=20}}
+    $m.EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache='q8_0';DraftTokens=$probe.DraftNumPredict
+        TargetBlobDigest=$probe.TargetBlobDigest;DraftState=if($probe.DraftNumPredict -eq 0){'DISABLED'}else{'USED'}
+        SpecType=if($probe.DraftNumPredict -gt 0){'draft-simple'}else{$null}
+        DraftKind=if($probe.DraftNumPredict -gt 0){$probe.DraftKind}else{$null}
+        DraftBlobDigest=if($probe.DraftNumPredict -gt 0){$probe.DraftBlobDigest}else{$null}
+        DraftCache=if($probe.DraftNumPredict -gt 0){'q8_0'}else{$null}
+        DraftObservations=if($probe.DraftNumPredict -gt 0){2}else{0}
+        DraftGenerated=if($probe.DraftNumPredict -gt 0){100}else{0};DraftAccepted=if($probe.DraftNumPredict -gt 0){40}else{0}}
+    $m
+}
+Assert-Equal $d.MaximumQualifiedContext 16384 'target-only ladder continues beyond draft ceiling'
+Assert-Equal $d.ContextResults[0].BestSettings.DraftNumPredict 4 'measured external draft wins at 2K'
+Assert-Equal $d.ContextResults[1].BestSettings.DraftNumPredict 4 'measured external draft wins at 4K'
+Assert-Equal @($d.Probes|Where-Object {$_.Context -gt 4096 -and $_.DraftNumPredict -gt 0}).Count 0 'no positive trials above auxiliary limit'
+Assert-Equal $d.QualitySettings.DraftNumPredict 0 '16K target-only winner replayed'
+Assert-Equal $d.QualitySettings.TargetBlobDigest $external.TargetDigest 'baseline retains exact target identity'
+Assert-Equal @($d.ContextResults[2].SkippedAlternatives|Where-Object Reason -eq 'DRAFT_CONTEXT_LIMIT').Count 1 'explicit context deferral'
+Write-Host 'External adaptive ladder controls passed.'

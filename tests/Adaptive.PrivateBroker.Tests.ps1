@@ -139,3 +139,23 @@ try{
     Assert-Throws {Get-AdaptivePrivateFunctionalResult $out $receiptPath $plan $admission $c 0} 'tampered receipt rejected'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Private functional broker controls passed.'
+
+
+# A valid initialization does not prove that a particular answer used draft.
+$script:loaded=$false;$script:events.Clear();$script:cache='q4_0'
+$dp=New-AdaptiveProbe 'functional-draft' 0 8 16384 256 $false 4
+$draftBody=@{model=$c.Name;prompt='task';options=(Get-AdaptiveRuntimeOptions $dp 1024);raw=$false;stream=$false;keep_alive='5m';think=$false}
+$draftVerify={
+    param($candidate,$probe,$cursor)
+    $n=@($script:events|Where-Object {$_ -ceq 'generate'}).Count
+    @{Status='VERIFIED';EffectiveKvCache='q4_0';FlashAttention=$true;MMapEnabled=$false;DraftTokens=4;SpecType='draft-mtp'
+        DraftCache='q4_0';DraftState=if($n){'USED'}else{'INITIALIZED'};DraftObservations=$n;DraftGenerated=($n*20);DraftAccepted=($n*10)}
+}
+$state=New-AdaptivePrivateBrokerState
+$data=Invoke-AdaptivePrivateBrokerFrame (Frame 1 $draftBody) $state $c $dp 'q4_0' $deadline $request $admit $journal $start $draftVerify $true -FreeBytes $free
+Assert-Equal $data.response 'answer' 'fresh draft counter permits answer'
+$stale={param($candidate,$probe,$cursor) @{Status='VERIFIED';EffectiveKvCache='q4_0';FlashAttention=$true;MMapEnabled=$false;DraftTokens=4
+    SpecType='draft-mtp';DraftCache='q4_0';DraftState='USED';DraftObservations=1;DraftGenerated=20;DraftAccepted=10}}
+Assert-Throws {Invoke-AdaptivePrivateBrokerFrame (Frame 2 $draftBody) $state $c $dp 'q4_0' $deadline $request $admit $journal $start $stale $true -FreeBytes $free} 'stale draft counters cannot score next answer'
+Assert-Equal $state.Generated 1 'unverified generation not delivered'
+Write-Host 'Speculative broker usage controls passed.'

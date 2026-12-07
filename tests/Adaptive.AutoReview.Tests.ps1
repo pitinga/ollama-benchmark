@@ -203,3 +203,39 @@ try{
     Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {throw 'guard'}} 'RAM guard honored'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Automatic remote review controls passed.'
+
+
+# Full manifest/review contract: ordinary reviews must not admit a draft.
+$target=New-ExternalPrefix 'qwen2' 15 'b'
+$draftPrefix=New-ExternalPrefix 'qwen2' 12 'b'
+$targetDigest=Get-AdaptiveSha256 $target;$draftDigest=Get-AdaptiveSha256 $draftPrefix
+$cfg=[Text.Encoding]::UTF8.GetBytes('{"model_format":"gguf","draft":{"model_format":"gguf","architecture":"qwen2"}}')
+$licenseBytes=[Text.Encoding]::UTF8.GetBytes($license)
+$rawManifest=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
+    config=@{digest=('sha256:'+(Get-AdaptiveSha256 $cfg));size=$cfg.Length;mediaType='application/vnd.docker.container.image.v1+json'}
+    layers=@(@{digest="sha256:$targetDigest";size=$target.Length;mediaType='application/vnd.ollama.image.model'},
+        @{digest="sha256:$draftDigest";size=$draftPrefix.Length;mediaType='application/vnd.ollama.image.draft'},
+        @{digest=('sha256:'+(Get-AdaptiveSha256 $licenseBytes));size=$licenseBytes.Length;mediaType='application/vnd.ollama.image.license'})}
+$manifest=ConvertFrom-AdaptiveRegistryManifest $rawManifest
+$remote=@{Name='one:4b';Family='one';Tag='4b';Digest=$manifest.Digest;SizeBytes=$manifest.SizeBytes;Quantization='Q4_K_M'
+    Status='REMOTE_REVIEW_REQUIRED';LicenseDigests=$manifest.LicenseDigests;Installed=$false;Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED'
+    TextGeneration=$true;ModelFormat='gguf';DraftConfig=@{ModelFormat='gguf';Architecture='qwen2'}}
+$catalog.Candidates=@($remote)
+$script:prefixes=@{$targetDigest=$target;$draftDigest=$draftPrefix}
+$review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {param($f,$tag,$until)$manifest} -PrefixFetcher {param($f,$desc,$until,$guard)return ,$script:prefixes[$desc.Digest]} -FreeBytes {8GB}
+Assert-Equal $review.Reviews.Count 1 'external review is separately generated'
+$receipt=$review.Reviews[0]
+Assert-Equal $receipt.Method 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1' 'distinct authorization'
+Assert-Equal $review.Outcomes[0].Status 'EXTERNAL_DRAFT_STAGING_REVIEWED' 'catalog outcome'
+$hw=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB}
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'STAGING_ADMITTED' 'both layers admitted by exact review'
+$ordinary=@{};foreach($key in $receipt.Keys){$ordinary[$key]=$receipt[$key]};$ordinary.Method='BOUNDED_AUTO_REVIEW_V1'
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $ordinary $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'ordinary review cannot admit draft'
+$receipt.ExternalDraftSha256='f'*64
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'changed external receipt rejected'
+$receipt.ExternalDraftSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt.ExternalDraft)
+$hw.AvailableRamBytes=1GB
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'RAM_ADMISSION_DEFERRED' 'live RAM admission still required'
+$hw.AvailableRamBytes=12GB;$remote.Quantization='Q5_K_M'
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'external Q5 not authorized by Q4 review'
+Write-Host 'External staging review controls passed.'
