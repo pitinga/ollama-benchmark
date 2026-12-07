@@ -143,15 +143,29 @@ def jest(path, root, leaf=False):
         if leaf:
             # Multi-SWE-Bench Day.js parser records both suite status and
             # the verbose reporter's leaf title; it ignores skipped tests.
-            suite_state=statuses.get(suite.get("status"))
-            if suite_state not in ("PASS","FAIL"):
+            if not isinstance(suite.get("status"),str):
                 raise ReportContractError("Invalid Jest suite status",42)
+            suite_state=statuses.get(suite["status"])
+            if suite_state not in ("PASS","FAIL","SKIP"):
+                raise ReportContractError("Invalid Jest suite status",42)
+            if suite_state=="SKIP":
+                # The upstream verbose parser ignores skipped suites.
+                # A skipped suite cannot contain a scored assertion.
+                assertion_count+=len(assertions)
+                if assertion_count>MAX_TESTS or any(
+                        not isinstance(test,dict)
+                        or not isinstance(test.get("status"),str)
+                        or statuses.get(test["status"])!="SKIP" for test in assertions):
+                    raise ReportContractError("Skipped Jest suite contains scored assertions",42)
+                continue
             if not assertions:
                 # A load/transform/setup failure is not a scored test.
                 raise ReportContractError("Jest suite did not execute assertions",43)
             add(rows,raw_id(name),suite_state)
         elif not assertions:
             raise ValueError("Jest suite produced no assertions")
+        scored=0
+        failed=0
         for test in assertions:
             assertion_count+=1
             if assertion_count>MAX_TESTS or not isinstance(test,dict):
@@ -163,8 +177,11 @@ def jest(path, root, leaf=False):
                 raise ReportContractError("Unknown Jest assertion status",42)
             if leaf and state=="SKIP":
                 continue
-            if leaf and state=="FAIL" and suite_state!="FAIL":
-                raise ReportContractError("Jest assertion contradicts suite status",42)
+            if leaf:
+                scored+=1
+                failed+=state=="FAIL"
+                if state=="FAIL" and suite_state!="FAIL":
+                    raise ReportContractError("Jest assertion contradicts suite status",42)
             ident=raw_id(name,test.get("title" if leaf else "fullName"))
             if leaf and ident in rows:
                 # The upstream Day.js verbose parser stores sets of
@@ -174,6 +191,8 @@ def jest(path, root, leaf=False):
                     raise ReportContractError("Conflicting repeated Jest leaf outcomes",44)
                 continue
             add(rows,ident,state)
+        if leaf and (not scored or (suite_state=="FAIL")!=(failed>0)):
+            raise ReportContractError("Jest suite status lacks matching scored assertions",43)
     if not rows:
         raise ValueError("No Jest assertions")
     return rows

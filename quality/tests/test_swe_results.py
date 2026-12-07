@@ -126,6 +126,7 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             results.merge([self.report,other],"jest-leaf",self.root)
         data["testResults"][0]["assertionResults"][1]["status"]="passed"
+        data["testResults"][0]["status"]="passed"
         other.write_text(json.dumps(data),encoding="utf-8")
         with self.assertRaisesRegex(ValueError,"Conflicting"):
             results.merge([self.report,other],"jest-leaf",self.root,True)
@@ -155,6 +156,24 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(results.ReportContractError) as caught:
             results.jest(self.put(json.dumps(data)),self.root,leaf=True)
         self.assertEqual(caught.exception.code,41)
+
+    def test_dayjs_skipped_suites_not_counted_and_setup_errors_rejected(self):
+        ok={"name":str(self.root/"test/ok.test.js"),"status":"passed",
+            "assertionResults":[{"title":"works","status":"passed"}]}
+        skipped={"name":str(self.root/"test/skip.test.js"),"status":"skipped",
+                 "assertionResults":[{"title":"skip","status":"pending"}]}
+        data={"testResults":[ok,skipped]}
+        self.assertEqual(results.jest(self.put(json.dumps(data)),self.root,leaf=True),
+                         {results.raw_id("test/ok.test.js"):"PASS",
+                          results.raw_id("test/ok.test.js","works"):"PASS"})
+        skipped["assertionResults"][0]["status"]="passed"
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,42)
+        data["testResults"]=[dict(ok,status="failed")]
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,43)
 
     def test_command_diagnostic_survives_long_later_output(self):
         import os

@@ -37,6 +37,8 @@ jobs:
       - name: Validate all reviewed identities before allocating image runners
         run: python quality/swe_reviewed_gson.py --contract-only --inventory "${RUNNER_TEMP}/swe-inputs/swe-image-inventory.json"
       - run: python -m unittest discover -s quality/tests -p test_swe_reviewed_gson.py -v
+      - run: python -m unittest discover -s quality/tests -p test_swe_results.py -v
+      - run: python -m unittest discover -s quality/tests -p test_swe_worker.py -v
   controls:
     needs: review-contract
     strategy:
