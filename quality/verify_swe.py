@@ -133,15 +133,17 @@ def durable_ownership_write(path, value):
     finally:
         temporary.unlink(missing_ok=True)
 
-def control_engine():
-    engine=run.docker("info","--format","{{.ID}}|{{.OSType}}")
+def control_engine(runtime=run):
+    engine=runtime.docker("info","--format","{{.ID}}|{{.OSType}}")
     if not re.fullmatch(r"[A-Za-z0-9:_-]{6,128}\|linux",engine):
         raise run.InfrastructureError("Cannot confirm exact Linux Docker engine identity")
     return engine
 
 @contextlib.contextmanager
-def control_ownership(adaptive_root):
+def control_ownership(adaptive_root, runtime=run, campaign="swe-preparation"):
     """Called under both benchmark locks; never clear an uncertain daemon intent."""
+    if campaign not in ("swe-preparation","functional-standalone"):
+        raise ValueError("Invalid standalone ownership campaign")
     for directory in adaptive_root.iterdir() if adaptive_root.exists() else ():
         if not directory.is_dir():
             continue
@@ -151,22 +153,21 @@ def control_ownership(adaptive_root):
                 record=json.loads(record_path.read_text(encoding="utf-8-sig"))
                 if record.get("Campaign")!=directory.name or record.get("State")!="CLEARED":
                     raise run.InfrastructureError("Unresolved adaptive ownership: "+str(record_path))
-    campaign="swe-preparation"
     path=adaptive_root/campaign/"functional-ownership.json"
     if path.parent.is_symlink() or path.is_symlink():
         raise run.InfrastructureError("Unsafe SWE ownership journal path")
-    if run._PRIVATE_SANDBOX_SESSION is not None:
+    if runtime._PRIVATE_SANDBOX_SESSION is not None:
         raise run.InfrastructureError("Existing functional sandbox session")
-    engine=control_engine()
+    engine=control_engine(runtime)
     token=uuid.uuid4().hex
     record={"Schema":1,"Campaign":campaign,"State":"OWNED_INTENT","Token":token,"Engine":engine}
     durable_ownership_write(path,record)
-    run._PRIVATE_SANDBOX_SESSION=token
+    runtime._PRIVATE_SANDBOX_SESSION=token
     try:
         yield
     finally:
-        run._PRIVATE_SANDBOX_SESSION=None
-        if (control_engine()!=engine or run.docker("ps","-aq","--filter",
+        runtime._PRIVATE_SANDBOX_SESSION=None
+        if (control_engine(runtime)!=engine or runtime.docker("ps","-aq","--filter",
                 "label=ollama-benchmark.functional-session="+token)):
             raise run.InfrastructureError("SWE Docker ownership unresolved; explicit review required")
         durable_ownership_write(path,dict(record,State="CLEARED"))
