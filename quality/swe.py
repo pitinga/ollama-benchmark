@@ -20,8 +20,14 @@ def safe_path(value):
 
 def key(task):
     value={k:v for k,v in task.items() if k!="controls"}
-    value["worker_sha256"]=hashlib.sha256(Path(__file__).with_name("swe_worker.py").read_bytes()).hexdigest()
-    value["sandbox_policy"]={"memory_mib":MEMORY_MIB,"tmpfs_mib":TMPFS_MIB,"timeout":MIN_TIMEOUT}
+    # A different host-side evaluator or sandbox may change control outcomes.
+    # Images already bind the embedded recipe, dependencies and adapters.
+    files=("swe_worker.py","swe.py","run.py","verify_swe.py","swe_catalog.py",
+           "swe_recipe_runner.py","swe_results.py","swe-recipe-tests.sh")
+    value["evaluator_sha256"]={name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                               for name in files}
+    value["sandbox_policy"]={"memory_mib":MEMORY_MIB,"tmpfs_mib":TMPFS_MIB,"timeout":MIN_TIMEOUT,
+                              "reserve_gib":1.0,"emergency_gib":0.5}
     return swe_catalog.digest(value)
 
 def validate(task, require_controls=True):
@@ -86,12 +92,15 @@ def load_verified(path):
         raise ValueError("Invalid verified SWE bundle.")
     rows=raw["tasks"]
     ids=set()
+    prs=set()
     for task in rows:
         validate(task)
-        identity=(task["repo"],task["pull_number"])
-        if identity in ids:
-            raise ValueError("Duplicate repository PR in SWE cohorts.")
+        identity=(task["suite"],task["id"])
+        pr=(task["repo"],task["pull_number"])
+        if identity in ids or pr in prs:
+            raise ValueError("Duplicate SWE instance or repository PR in cohorts.")
         ids.add(identity)
+        prs.add(pr)
     chosen=[]
     for suite in SUITES:
         group=sorted((t for t in rows if t["suite"]==suite),key=lambda t:swe_catalog.digest([suite,t["id"]]))

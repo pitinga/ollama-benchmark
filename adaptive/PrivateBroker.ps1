@@ -248,7 +248,7 @@ function Get-AdaptivePrivateEvaluatorSourceHash {
     param([string]$RepositoryRoot)
     $files=@('run.py','private_replay.py','prepare.py','worker.py','worker.js','adaptive_policy.py','exercise.py','exercise_worker.py',
         'godot.py','godot_worker.py','godot_upstream.json','godot_mobile.json','gradle_fixtures.py','gradle_worker.py','gradle_fixtures.json',
-        'TestKitHarness.java','swe.py','swe_catalog.py','swe_worker.py','verify_swe.py')
+        'TestKitHarness.java','swe.py','swe_catalog.py','swe_worker.py','verify_swe.py','swe_recipe_runner.py','swe_results.py','swe-recipe-tests.sh')
     $records=@(foreach($name in $files){
         $path=Assert-AdaptiveStagePath (Join-Path $RepositoryRoot "quality/$name")
         [ordered]@{Name=$name;Sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}

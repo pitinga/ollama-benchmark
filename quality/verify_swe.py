@@ -11,13 +11,43 @@ import prepare
 import run
 import swe
 import swe_catalog
+import swe_plan
 
 def read_catalog(path):
-    value=json.loads(path.read_text(encoding="utf-8"))
-    checksum=value.pop("sha256")
-    if value.get("schema")!=1 or value.get("status")!="CANDIDATES_ONLY_NOT_EVALUATOR_READY" or swe_catalog.digest(value)!=checksum:
-        raise ValueError("Invalid pinned candidate catalog")
+    value,_=swe_plan.read_bound(path,"CANDIDATES_ONLY_NOT_EVALUATOR_READY")
+    swe_plan.validate_candidates(value["tasks"])
     return {(t["suite"],t["id"]):t for t in value["tasks"]}
+
+def read_existing_controls(path,catalog):
+    if not path.exists():
+        return {}
+    value,_=swe_plan.read_bound(path)
+    existing={}
+    prs=set()
+    for task in value["tasks"]:
+        swe.validate(task)
+        ident=(task["suite"],task["id"])
+        pr=(task["repo"],task["pull_number"])
+        row=catalog.get(ident)
+        if (row is None or ident in existing or pr in prs
+                or any(task.get(k)!=val for k,val in row.items())):
+            raise ValueError("Existing controls do not match the exact candidate catalog")
+        existing[ident]=task
+        prs.add(pr)
+    return existing
+
+def validate_plan(entries,catalog):
+    if not isinstance(entries,list):
+        raise ValueError("Plan must be a list")
+    seen=set()
+    for entry in entries:
+        if not isinstance(entry,dict) or set(entry)!={"suite","id","checkout","context_paths","editable_paths","image_id"}:
+            raise ValueError("Invalid reviewed plan entry")
+        ident=(entry["suite"],entry["id"])
+        if ident not in catalog or ident in seen:
+            raise ValueError("Unknown or duplicate reviewed plan entry")
+        seen.add(ident)
+    return entries
 
 def git_read(root,*args):
     return subprocess.check_output(["git","--no-pager","-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-C",str(root),*args],timeout=30)
@@ -82,12 +112,11 @@ def main():
     if not 0<args.hours<=12:
         p.error("Hours must be within (0,12]")
     rejections_path=args.rejections or args.output.with_name(args.output.stem+"-rejections.json")
-    if rejections_path.resolve() in (args.output.resolve(),args.catalog.resolve(),args.plan.resolve()):
-        p.error("Rejections must use a separate file")
+    inputs=[args.catalog,args.plan,args.output,rejections_path]
+    if len({path.resolve() for path in inputs})!=len(inputs):
+        p.error("Catalog, plan, output and rejection journal must use separate files")
     catalog=read_catalog(args.catalog)
-    entries=json.loads(args.plan.read_text(encoding="utf-8"))
-    if not isinstance(entries,list):
-        raise ValueError("Plan must be a list")
+    entries=validate_plan(json.loads(args.plan.read_text(encoding="utf-8")),catalog)
     root=Path(__file__).resolve().parent.parent
     deadline=time.monotonic()+args.hours*3600
     with contextlib.ExitStack() as locks:
@@ -97,15 +126,7 @@ def main():
         run.require_idle()
         if run.docker("info","--format","{{.OSType}}")!="linux":
             raise run.InfrastructureError("Linux containers required")
-        existing={}
-        if args.output.exists():
-            previous=json.loads(args.output.read_text(encoding="utf-8"))
-            checksum=previous.pop("sha256")
-            if previous.get("schema")!=1 or swe_catalog.digest(previous)!=checksum:
-                raise ValueError("Invalid existing controls; preserve and inspect")
-            for t in previous["tasks"]:
-                swe.validate(t)
-                existing[(t["suite"],t["id"])]=t
+        existing=read_existing_controls(args.output,catalog)
         rejected={}
         if rejections_path.exists():
             previous=json.loads(rejections_path.read_text(encoding="utf-8"))
@@ -115,12 +136,17 @@ def main():
             for record in previous["records"]:
                 rejected[record["identity"]]=record
         for entry in entries:
+            if deadline-time.monotonic()<2*swe.MIN_TIMEOUT+150:
+                print("Preparation deadline reached; verified controls preserved.")
+                break
             ident=(entry["suite"],entry["id"])
             task=reviewed_task(catalog[ident],entry)
-            if ident in existing and swe.key(existing[ident])==swe.key(task):
-                continue
+            if ident in existing:
+                if swe.key(existing[ident])==swe.key(task):
+                    continue
+                raise ValueError("Existing verified task uses another recipe; preserve it and use a separate output")
             if deadline-time.monotonic()<2*swe.MIN_TIMEOUT+90:
-                print("Preparation deadline reached; verified controls preserved.")
+                print("Preparation deadline reached after context review; verified controls preserved.")
                 break
             identity=swe.key(task)
             if args.continue_on_control_mismatch and identity in rejected:

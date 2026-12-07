@@ -83,6 +83,39 @@ class SWETests(unittest.TestCase):
             verified=verify_swe.verify_task(task)
             swe.validate(verified)
 
+    def test_existing_controls_exact_catalog_and_no_duplicate(self):
+        task=normalized()
+        row={k:v for k,v in task.items() if k not in ("image_id","context","editable_paths")}
+        ident=(task["suite"],task["id"])
+        task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"verified.json"
+            def put(tasks):
+                value={"schema":1,"tasks":tasks}
+                value["sha256"]=cat.digest(value)
+                path.write_text(json.dumps(value),encoding="utf-8")
+            put([task])
+            self.assertEqual(verify_swe.read_existing_controls(path,{ident:row})[ident],task)
+            put([task,task])
+            with self.assertRaises(ValueError):
+                verify_swe.read_existing_controls(path,{ident:row})
+            put([task])
+            with self.assertRaises(ValueError):
+                verify_swe.read_existing_controls(path,{ident:dict(row,prompt="changed")})
+            with self.assertRaises(ValueError):
+                verify_swe.read_existing_controls(path,{})
+
+    def test_duplicate_plan_and_unknown_case(self):
+        task=normalized()
+        ident=(task["suite"],task["id"])
+        entry={"suite":ident[0],"id":ident[1],"checkout":"checkout",
+               "context_paths":["answer.py"],"editable_paths":["answer.py"],"image_id":IMAGE}
+        self.assertEqual(verify_swe.validate_plan([entry],{ident:task}),[entry])
+        with self.assertRaises(ValueError):
+            verify_swe.validate_plan([entry,entry],{ident:task})
+        with self.assertRaises(ValueError):
+            verify_swe.validate_plan([entry],{})
+
     def test_control_infrastructure_is_not_rejection(self):
         task=normalized()
         with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
