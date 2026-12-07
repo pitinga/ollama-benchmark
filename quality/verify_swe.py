@@ -81,6 +81,10 @@ def reviewed_task(row,entry):
 
 class ControlMismatch(run.InfrastructureError):
     """Actual evaluation returned a terminal but incorrect control result."""
+    def __init__(self, message, phase, evidence):
+        super().__init__(message)
+        self.phase=phase
+        self.evidence={k:evidence[k] for k in ("status","baseline_ok","expected_tests","passed_tests","transition_counts","reason") if k in evidence}
 
 def verify_task(task, idle_check=None):
     swe.validate(task,require_controls=False)
@@ -97,14 +101,14 @@ def verify_task(task, idle_check=None):
         except ValueError as exc:
             raise run.InfrastructureError("Base control test evidence invalid") from exc
         if base.get("status")!="FAIL" or base.get("baseline_ok") is not True:
-            raise ControlMismatch("Base test transitions were not reproduced")
+            raise ControlMismatch("Base test transitions were not reproduced","BASE",base)
         run.require_memory(swe.BUDGET_GIB)
         gold=run.evaluate(task,task["reference"],task["image_id"],swe.MIN_TIMEOUT)
         run.require_memory()
         if gold.get("status") not in ("PASS","FAIL"):
             raise run.InfrastructureError("Reference control infrastructure failure")
         if gold.get("status")!="PASS":
-            raise ControlMismatch("Reference did not resolve all expected tests")
+            raise ControlMismatch("Reference did not resolve all expected tests","GOLD",gold)
         try:
             swe.validate_result(task,gold,require_counts=True)
         except ValueError as exc:
@@ -238,11 +242,12 @@ def main():
                 if not args.continue_on_control_mismatch:
                     raise
                 rejected[identity]={"identity":identity,"suite":task["suite"],"id":task["id"],
-                                    "reason":str(exc)}
+                                    "reason":str(exc),"phase":exc.phase,"evidence":exc.evidence}
                 journal={"schema":1,"records":list(rejected.values())}
                 journal["sha256"]=swe_catalog.digest(journal)
                 prepare.write_json(rejections_path,journal)
-                print(task["suite"],task["id"],"CONTROL_MISMATCH",flush=True)
+                print(task["suite"],task["id"],"CONTROL_MISMATCH",exc.phase,
+                      json.dumps(exc.evidence,sort_keys=True),flush=True)
                 continue
             value={"schema":1,"tasks":list(existing.values())}
             value["sha256"]=swe_catalog.digest(value)
