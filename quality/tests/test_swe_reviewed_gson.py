@@ -144,3 +144,31 @@ class ReviewedGsonTests(unittest.TestCase):
         rows[0]["base_commit"]="e"*40
         with self.assertRaisesRegex(ValueError,"base_commit"):
             reviewed.validate_review_table({"tasks":rows})
+
+    def test_pytest_review_selects_all_expected_files_and_exact_source_excerpt(self):
+        import swe_pytest
+        review=swe_pytest.REVIEW
+        baseline={"test/test_utils.py:TestUtil:test_base_url":"FAIL",
+                  "test/test_utils.py:TestUtil:test_urljoin":"PASS",
+                  "test/test_other.py:None:test_example[x-1]":"PASS"}
+        recipe=swe_pytest.recipe({"baseline":baseline})
+        self.assertEqual(recipe["report_format"],"pytest-junit")
+        self.assertEqual(recipe["argv"][-2:],["test/test_other.py","test/test_utils.py"])
+        self.assertEqual(recipe["test_ids"][swe_results.raw_id("test/test_utils.py","TestUtil","test_base_url")],
+                         "test/test_utils.py:TestUtil:test_base_url")
+        for invalid in ("../x.py:None:test_x","test/../x.py:None:test_x","test/x.py:Bad.Class:test_x",
+                        "test/x.py:None:test_x[a,b]","test.test_utils.TestUtil:test_x:"):
+            with self.assertRaises(ValueError):
+                swe_pytest.recipe({"baseline":{invalid:"FAIL"}})
+        self.assertEqual(review["context_ranges"]["yt_dlp/utils.py"],[2476,2497])
+        with tempfile.TemporaryDirectory() as temp:
+            work=Path(temp)
+            checkout=work/"checkout"
+            (checkout/".git").mkdir(parents=True)
+            (checkout/".git"/"HEAD").write_text("ref: refs/heads/benchmark-base")
+            context,_=reviewed.build_recipe({"baseline":baseline},work,checkout,review)
+            dockerfile=(context/"Dockerfile").read_text()
+            self.assertIn("COPY base-git /opt/quality-repo/.git",dockerfile)
+            self.assertNotIn("/opt/quality-m2",dockerfile)
+            self.assertIn("USER 65534:65534",dockerfile)
+            self.assertEqual(json.loads((context/"recipe.json").read_text())["report_format"],"pytest-junit")

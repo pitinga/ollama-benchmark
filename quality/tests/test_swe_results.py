@@ -41,6 +41,20 @@ class ReportTests(unittest.TestCase):
             with self.subTest(raw=raw),self.assertRaises(ValueError):
                 results.junit(self.put(raw))
 
+    def test_pytest_exact_file_class_and_skip(self):
+        self.put('<testsuite><testcase file="test/test_utils.py" classname="test.test_utils.TestUtil" name="test_base_url"/><testcase file="test/test_utils.py" classname="test.test_utils" name="test_other[x-1]"><failure/></testcase><testcase file="test/test_utils.py" classname="test.test_utils" name="test_skip"><skipped/></testcase></testsuite>')
+        self.assertEqual(results.pytest_junit(self.report),{
+            results.raw_id("test/test_utils.py","TestUtil","test_base_url"):"PASS",
+            results.raw_id("test/test_utils.py","None","test_other[x-1]"):"FAIL"})
+        for xml in (
+            '<testsuite><testcase classname="test.test_utils" name="test_x"/></testsuite>',
+            '<testsuite><testcase file="../outside.py" classname="outside" name="test_x"/></testsuite>',
+            '<testsuite><testcase file="test/test_utils.py" classname="wrong.Class" name="test_x"/></testsuite>',
+            '<testsuite><testcase file="test/test_utils.py" classname="test.test_utils" name="test_x"><error/></testcase></testsuite>',
+        ):
+            with self.assertRaises(ValueError):
+                results.pytest_junit(self.put(xml))
+
     def test_jest(self):
         test=self.root/"src"/"sample.test.js"
         data={"testResults":[{"name":str(test),"assertionResults":[

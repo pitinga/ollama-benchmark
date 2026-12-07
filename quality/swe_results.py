@@ -1,6 +1,7 @@
 """Bounded normalization of actual repository test reports. No guessed upstream IDs."""
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import xml.etree.ElementTree as ET
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -34,16 +35,20 @@ def add(rows, name, status):
         raise ValueError("Duplicate test ID or report exceeds test budget")
     rows[name] = status
 
-def junit(path):
-    raw = read_report(path)
-    # Restrict to UTF-8 XML and reject entities/DTD, including embedded NUL.
-    text = raw.decode("utf-8-sig", errors="strict")
+def xml_root(path):
+    raw=read_report(path)
+    # Restrict to UTF-8 XML; no DTD or external entities.
+    text=raw.decode("utf-8-sig",errors="strict")
     if "\x00" in text or "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
         raise ValueError("Unsupported XML declaration")
-    root = ET.fromstring(text)
-    if root.tag not in ("testsuite", "testsuites"):
+    root=ET.fromstring(text)
+    if root.tag not in ("testsuite","testsuites"):
         raise ValueError("Unsupported JUnit report root")
-    rows = {}
+    return root
+
+def junit(path):
+    root=xml_root(path)
+    rows={}
     for test in root.iter("testcase"):
         failure = test.find("failure") is not None
         error = test.find("error") is not None
@@ -54,6 +59,46 @@ def junit(path):
             "FAIL" if failure or error else "SKIP" if skipped else "PASS")
     if not rows:
         raise ValueError("No JUnit testcases")
+    return rows
+
+def pytest_identity(file,classname,name):
+    """Exact file:class:test convention; do not infer a missing file."""
+    if (not isinstance(file,str) or not re.fullmatch(r"[A-Za-z0-9_./]+\.py",file)
+            or PurePosixPath(file).is_absolute()
+            or any(p in ("",".","..",".git") for p in file.split("/"))
+            or not isinstance(classname,str)
+            or not isinstance(name,str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_-]+\])?",name)):
+        raise ValueError("Unsupported exact pytest identity")
+    module=file[:-3].replace("/",".")
+    if classname==module:
+        cls="None"
+    elif classname.startswith(module+".") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",classname[len(module)+1:]):
+        cls=classname[len(module)+1:]
+    else:
+        raise ValueError("Pytest class does not match exact file identity")
+    return raw_id(file,cls,name)
+
+def pytest_junit(path):
+    """Pytest xunit1 includes explicit file identity; setup errors fail closed."""
+    root=xml_root(path)
+    rows={}
+    seen=set()
+    for test in root.iter("testcase"):
+        ident=pytest_identity(test.get("file"),test.get("classname"),test.get("name"))
+        if ident in seen or len(seen)>=MAX_TESTS:
+            raise ValueError("Duplicate pytest result")
+        seen.add(ident)
+        failure=test.find("failure") is not None
+        error=test.find("error") is not None
+        skipped=test.find("skipped") is not None
+        if error or (failure and skipped):
+            raise ValueError("Pytest collection/setup/teardown error or contradictory result")
+        # The verified PolyBench parser counts passed and failed tests only.
+        if not skipped:
+            add(rows,ident,"FAIL" if failure else "PASS")
+    if not rows:
+        raise ValueError("No scored pytest results")
     return rows
 
 def relative_report_name(value, root):
@@ -110,9 +155,14 @@ def merge(reports, kind, root, allow_identical_repeats=False):
         total += report.stat().st_size
         if total > MAX_BYTES:
             raise ValueError("Aggregate report budget exceeded")
-        if kind not in ("junit","jest","jest-leaf"):
+        if kind not in ("junit","pytest-junit","jest","jest-leaf"):
             raise ValueError("Unknown test report format")
-        parsed=junit(report) if kind=="junit" else jest(report,root,leaf=kind=="jest-leaf")
+        if kind=="junit":
+            parsed=junit(report)
+        elif kind=="pytest-junit":
+            parsed=pytest_junit(report)
+        else:
+            parsed=jest(report,root,leaf=kind=="jest-leaf")
         for name,status in parsed.items():
             if allow_identical_repeats and name in rows:
                 if rows[name]!=status:

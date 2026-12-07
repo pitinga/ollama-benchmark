@@ -18,6 +18,7 @@ import run
 import swe
 import swe_catalog
 import swe_dayjs
+import swe_pytest
 import swe_image_preflight as preflight
 import swe_plan
 import swe_results
@@ -107,6 +108,7 @@ REVIEWS = {
     },
 }
 REVIEWS.update(swe_dayjs.REVIEWS)
+REVIEWS.update(swe_pytest.REVIEWS)
 INVENTORY_SHA = "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb"
 
 def maven_ids(baseline):
@@ -190,6 +192,8 @@ def expected_class_selection(mapping):
 def build_recipe(row, work, checkout, review=REVIEW):
     if review.get("layout")=="dayjs":
         recipe=swe_dayjs.recipe(row)
+    elif review.get("layout")=="pytest":
+        recipe=swe_pytest.recipe(row)
     else:
         mapping=maven_ids(row["baseline"])
         argv=list(review["argv"])
@@ -203,7 +207,8 @@ def build_recipe(row, work, checkout, review=REVIEW):
     # commands, gold patch, network or host bind mounts.
     pin = review["pinned_reference"]
     (context / "Dockerfile").write_text(
-        swe_dayjs.dockerfile(pin) if review.get("layout")=="dayjs" else (
+        swe_dayjs.dockerfile(pin) if review.get("layout")=="dayjs" else
+        swe_pytest.dockerfile(pin) if review.get("layout")=="pytest" else (
         f"FROM {pin} AS upstream\n"
         "FROM upstream\n"
         "USER 0:0\n"
@@ -349,6 +354,17 @@ def main():
                             "test ! -e /testbed && test ! -e /home/fix.patch && "
                             "test ! -e /home/test.patch && "
                             "test \"$(git -c safe.directory=/opt/quality-repo -C /opt/quality-repo rev-list --all --count)\" = 1")
+            if review.get("layout")=="pytest":
+                try:
+                    checked_command("docker","run","--rm","--pull=never","--network=none",
+                        "--read-only","--user=65534:65534","--cap-drop=ALL",
+                        "--security-opt=no-new-privileges","--memory=128m","--pids-limit=32",
+                        "--tmpfs","/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777",
+                        "--env","HOME=/tmp","--env","PYTHONDONTWRITEBYTECODE=1",
+                        "--entrypoint","python3",image,"-m","pytest","--version",timeout=30)
+                except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+                    record("PYTEST_RUNTIME_UNAVAILABLE")
+                    raise
             entry = {"suite": row["suite"], "id": row["id"], "checkout": str(checkout),
                      "context_paths": review["context_paths"], "editable_paths": review["context_paths"],
                      "image_id": image}
@@ -396,7 +412,7 @@ def main():
             report["gold"] = "PASS"
             record("VERIFIED")
         except Exception as exc:
-            if report["status"] != "CONTROL_MISMATCH_OR_INFRASTRUCTURE":
+            if report["status"] not in ("CONTROL_MISMATCH_OR_INFRASTRUCTURE","PYTEST_RUNTIME_UNAVAILABLE"):
                 report["error_type"] = type(exc).__name__
                 record("PREPARATION_OR_INFRASTRUCTURE_FAILED")
             raise

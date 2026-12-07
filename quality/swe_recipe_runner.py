@@ -101,7 +101,7 @@ def validate(recipe):
         if (layout!="dayjs" or recipe["report_format"]!="jest-leaf"
                 or argv!=list(DAYJS_ARGV) or recipe["report_globs"]!=list(DAYJS_REPORTS)):
             raise ValueError("Invalid fixed Day.js recipe")
-    elif recipe["report_format"] not in ("junit","jest"):
+    elif recipe["report_format"] not in ("junit","pytest-junit","jest"):
         raise ValueError("Unknown report format")
     globs = recipe["report_globs"]
     if (not isinstance(globs, list) or not 1 <= len(globs) <= 16
