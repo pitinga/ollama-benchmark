@@ -50,6 +50,22 @@ def safe_directory(path):
     return (isinstance(path, str) and SAFE_DIR.fullmatch(path)
             and all(part not in (".", "..", ".git") for part in PurePosixPath(path).parts))
 
+def repository_candidates(row, workdir):
+    # Bounded conventional upstream image layouts; no recursive filesystem walk.
+    repo = row["repo"].split("/")[1]
+    roots = ("/testbed", "/workspace", "/app", "/repo", "/code", "/src",
+             "/project", "/home", "/opt", "/usr/src")
+    paths = [workdir, "/home/" + repo]
+    for root in roots:
+        paths.extend((root, root + "/" + repo))
+    return list(dict.fromkeys(p for p in paths if safe_directory(p)))
+
+def git_observation(path, stdout):
+    rows = stdout.splitlines()
+    if len(rows) != 2 or rows[0] != path or not COMMIT.fullmatch(rows[1]):
+        return None
+    return rows[1]
+
 def canonical_ref(reference):
     return reference.removeprefix("docker.io/")
 
@@ -114,14 +130,21 @@ def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/"
             result["status"] = "DISK_RESERVE_REACHED"
             return result
         workdir=image.get("Config", {}).get("WorkingDir")
-        candidates=[workdir, "/home/"+row["repo"].split("/")[1]]
-        candidates=list(dict.fromkeys(x for x in candidates if safe_directory(x)))
+        candidates=repository_candidates(row,workdir)
         result["workdir"]=workdir
+        result["repository_probes"]=[]
         for path in candidates:
-            git=isolated(image["Id"],name,path,"git",
-                ["-c","safe.directory="+path,"rev-parse","HEAD"],command)
-            observed=git.stdout.strip()
-            if git.returncode or not COMMIT.fullmatch(observed):
+            if deadline-time.monotonic()<90:
+                return result
+            # Start from /, not a possibly absent workdir. Never accept a
+            # parent repository or another commit as the requested checkout.
+            git=isolated(image["Id"],name,"/","git",
+                ["-c","safe.directory="+path,"-C",path,"rev-parse","--show-toplevel","HEAD"],command)
+            observed=git_observation(path,git.stdout) if git.returncode==0 else None
+            result["repository_probes"].append({"path":path,"status":
+                "EXACT_ROOT" if observed else "GIT_UNCONFIRMED",
+                "commit":observed})
+            if observed is None:
                 continue
             result["observed_base_commit"]=observed
             result["repository_path"]=path
