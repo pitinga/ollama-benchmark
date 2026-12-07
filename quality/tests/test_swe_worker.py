@@ -66,6 +66,27 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(sum(sum(row.values()) for row in matrix.values()),4)
         self.assertNotIn("fix",str(result))
 
+    def test_protected_fingerprints_detect_changes_and_aliases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            (root/"tests").mkdir()
+            file=root/"tests"/"test_a.py"
+            file.write_bytes(b"assert True")
+            names={"tests/test_a.py","tests/deleted.py"}
+            before=worker.protected_fingerprints(root,names)
+            self.assertIsNone(before["tests/deleted.py"])
+            file.write_bytes(b"assert False")
+            self.assertNotEqual(worker.protected_fingerprints(root,names),before)
+            file.write_bytes(b"assert True")
+            self.assertEqual(worker.protected_fingerprints(root,names),before)
+            (root/"tests"/"deleted.py").write_bytes(b"")
+            self.assertNotEqual(worker.protected_fingerprints(root,names),before)
+            if sys.platform!="win32":
+                file.unlink()
+                file.symlink_to(root/"tests"/"deleted.py")
+                with self.assertRaisesRegex(worker.HarnessError,"SWE_PROTECTED_PATH_INVALID"):
+                    worker.protected_fingerprints(root,names)
+
     def test_regular_source_rejects_parent_symlink(self):
         if sys.platform=="win32":
             self.skipTest("Linux worker path contract")
