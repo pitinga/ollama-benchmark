@@ -2,7 +2,7 @@ name: Verify reviewed real SWE Gson instance
 on:
   push:
     branches: ['feature/**']
-    paths: ['quality/swe_reviewed_gson.py', '.github/workflows/swe-reviewed-gson.yml']
+    paths: ['quality/swe_reviewed_gson.py', 'quality/swe_worker.py', 'quality/swe_recipe_runner.py', 'quality/verify_swe.py', '.github/workflows/swe-reviewed-gson.yml']
   workflow_dispatch:
 permissions:
   contents: read
