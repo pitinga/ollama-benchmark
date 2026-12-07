@@ -50,6 +50,22 @@ class SnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(worker.HarnessError,"SWE_SOURCE_ARCHIVE_DUPLICATE"):
                     worker.extract_snapshot(tar,Path(temp))
 
+    def test_aggregate_transition_counts_distinguish_missing_and_wrong_status(self):
+        baseline={"ok":"PASS","fix":"FAIL","skipped":"SKIP","new":"MISSING"}
+        observed={"ok":"PASS","fix":"PASS","new":"FAIL"}
+        result=worker.score(baseline,observed)
+        self.assertEqual(result["status"],"FAIL")
+        self.assertFalse(result["baseline_ok"])
+        self.assertEqual(result["expected_tests"],4)
+        self.assertEqual(result["passed_tests"],2)
+        matrix=result["transition_counts"]
+        self.assertEqual(matrix["PASS"]["PASS"],1)
+        self.assertEqual(matrix["FAIL"]["PASS"],1)
+        self.assertEqual(matrix["SKIP"]["MISSING"],1)
+        self.assertEqual(matrix["MISSING"]["FAIL"],1)
+        self.assertEqual(sum(sum(row.values()) for row in matrix.values()),4)
+        self.assertNotIn("fix",str(result))
+
     def test_regular_source_rejects_parent_symlink(self):
         if sys.platform=="win32":
             self.skipTest("Linux worker path contract")
