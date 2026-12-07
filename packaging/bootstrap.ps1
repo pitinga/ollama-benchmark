@@ -1,0 +1,166 @@
+#requires -Version 7.7
+# Generated single-file Ollama Benchmark V3.8 distribution.
+[CmdletBinding()]
+param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,
+    [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12)
+$ErrorActionPreference='Stop'
+if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'Windows and PowerShell 7.7.0 required.'}
+if (@(@($ExtractOnly,$CheckOnly,$PrepareOnly)|Where-Object {$_}).Count -gt 1){throw 'Choose one preparation/check mode.'}
+$expected='__BUNDLE_SHA256__'
+$payload=@'
+__BUNDLE_BASE64__
+'@
+function Get-PackageSha([byte[]]$Bytes){
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+function Assert-PackagePath([string]$Path){
+    $full=[IO.Path]::GetFullPath($Path)
+    $cursor=$full
+    while ($cursor){
+        try{$attributes=[IO.File]::GetAttributes($cursor)}
+        catch [IO.FileNotFoundException]{$attributes=$null}
+        catch [IO.DirectoryNotFoundException]{$attributes=$null}
+        if ($null -ne $attributes -and ($attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'PACKAGE: linked path refused.'}
+        $parent=[IO.Path]::GetDirectoryName($cursor)
+        if (!$parent -or $parent -eq $cursor){break}
+        $cursor=$parent
+    }
+    $full
+}
+function Get-PackageEntryBytes($Entry,[long]$Max){
+    if (!$Entry -or $Entry.Length -gt $Max -or $Entry.Length -lt 0){throw 'PACKAGE: invalid entry length.'}
+    $stream=$Entry.Open()
+    $memory=[IO.MemoryStream]::new()
+    try {
+        $buffer=[byte[]]::new(65536)
+        while (($n=$stream.Read($buffer,0,$buffer.Length)) -gt 0){
+            if ($memory.Length+$n -gt $Max){throw 'PACKAGE: expanded entry exceeds budget.'}
+            $memory.Write($buffer,0,$n)
+        }
+        if ($memory.Length -ne $Entry.Length){throw 'PACKAGE: truncated entry.'}
+        return ,$memory.ToArray()
+    }finally{$stream.Dispose();$memory.Dispose()}
+}
+function Assert-PackageTree([string]$Runtime,$Manifest,[byte[]]$ManifestBytes){
+    $null=Assert-PackagePath $Runtime
+    $expectedFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $null=$expectedFiles.Add('runtime-manifest.json')
+    foreach($item in $Manifest.files){
+        $null=$expectedFiles.Add($item.path)
+        $path=Assert-PackagePath (Join-Path $Runtime $item.path)
+        if (![IO.File]::Exists($path) -or [IO.FileInfo]::new($path).Length -ne $item.size -or
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $item.sha256){throw "PACKAGE: runtime integrity failed: $($item.path)"}
+    }
+    $manifestPath=Assert-PackagePath (Join-Path $Runtime 'runtime-manifest.json')
+    if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ine (Get-PackageSha $ManifestBytes)){throw 'PACKAGE: manifest changed.'}
+    # Walk without following reparse points; unexpected files could shadow imports.
+    $pending=[Collections.Generic.Stack[string]]::new()
+    $pending.Push($Runtime)
+    while($pending.Count){
+        foreach($child in [IO.Directory]::EnumerateFileSystemEntries($pending.Pop())){
+            $null=Assert-PackagePath $child
+            if ([IO.Directory]::Exists($child)){$pending.Push($child)}
+            elseif (!$expectedFiles.Contains([IO.Path]::GetRelativePath($Runtime,$child).Replace('\','/'))){throw 'PACKAGE: unexpected runtime file.'}
+        }
+    }
+}
+if ($payload.Length -gt 96MB){throw 'PACKAGE: embedded payload exceeds budget.'}
+$bytes=[Convert]::FromBase64String($payload)
+if ((Get-PackageSha $bytes) -cne $expected){throw 'PACKAGE: embedded archive checksum mismatch.'}
+$root=Assert-PackagePath (Join-Path $PSScriptRoot 'ollama-benchmark-adaptive')
+$null=[IO.Directory]::CreateDirectory($root)
+$lockPath=Assert-PackagePath (Join-Path $root 'portable.lock')
+$lock=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+try {
+    $memory=[IO.MemoryStream]::new($bytes,$false)
+    $archive=[IO.Compression.ZipArchive]::new($memory,[IO.Compression.ZipArchiveMode]::Read)
+    try {
+        if ($archive.Entries.Count -gt 513){throw 'PACKAGE: too many entries.'}
+        $manifestBytes=Get-PackageEntryBytes ($archive.GetEntry('runtime-manifest.json')) 1MB
+        $manifest=[Text.UTF8Encoding]::new($false,$true).GetString($manifestBytes)|ConvertFrom-Json -AsHashtable -DateKind String
+        if ($manifest.schema -ne 1 -or $manifest.version -cne '3.8' -or $manifest.files.Count+1 -ne $archive.Entries.Count){throw 'PACKAGE: manifest contract.'}
+        $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $null=$names.Add('runtime-manifest.json')
+        $total=0L
+        foreach($item in $manifest.files){
+            if ($item.path -cnotmatch '^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$' -or
+                @($item.path.Split('/')|Where-Object {$_ -in @('.','..') -or $_ -match '[.]$|^(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)'}).Count -or
+                !$names.Add($item.path) -or $item.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+                $item.size -lt 0 -or $item.size -gt 16MB){throw 'PACKAGE: unsafe manifest entry.'}
+            $entry=$archive.GetEntry($item.path)
+            if (!$entry -or $entry.Length -ne $item.size){throw 'PACKAGE: entry differs from manifest.'}
+            $total+=$item.size
+        }
+        if ($total -gt 64MB){throw 'PACKAGE: expanded archive exceeds budget.'}
+        $runtime=Assert-PackagePath (Join-Path $root "runtime/v3.8/$expected")
+        if (![IO.Directory]::Exists($runtime)){
+            if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).AvailableFreeSpace -lt $total+5GB){throw 'PACKAGE: insufficient disk reserve.'}
+            $parent=Assert-PackagePath ([IO.Path]::GetDirectoryName($runtime))
+            $null=[IO.Directory]::CreateDirectory($parent)
+            $stage=Assert-PackagePath (Join-Path $parent ('.extract-'+[guid]::NewGuid().ToString('N')))
+            $null=[IO.Directory]::CreateDirectory($stage)
+            try {
+                foreach($item in $manifest.files){
+                    $data=Get-PackageEntryBytes ($archive.GetEntry($item.path)) 16MB
+                    if ((Get-PackageSha $data) -cne $item.sha256){throw 'PACKAGE: entry checksum mismatch.'}
+                    $path=Assert-PackagePath (Join-Path $stage $item.path)
+                    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+                    $out=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew)
+                    try{$out.Write($data,0,$data.Length);$out.Flush($true)}finally{$out.Dispose()}
+                }
+                [IO.File]::WriteAllBytes((Join-Path $stage 'runtime-manifest.json'),$manifestBytes)
+                Assert-PackageTree $stage $manifest $manifestBytes
+                [IO.Directory]::Move($stage,$runtime)
+            }finally{
+                if ([IO.Directory]::Exists($stage)){Write-Warning "Incomplete extraction preserved: $stage"}
+            }
+        }
+        Assert-PackageTree $runtime $manifest $manifestBytes
+    }finally{$archive.Dispose();$memory.Dispose()}
+    if ($ExtractOnly){Write-Output $runtime;return}
+    $state=Assert-PackagePath (Join-Path $root 'state')
+    $dataRoot=Assert-PackagePath (Join-Path $root 'quality-data')
+    $venv=Assert-PackagePath (Join-Path $root '.quality-venv')
+    $taskBundle=Assert-PackagePath (Join-Path $dataRoot 'tasks.json')
+    $venvPython=Assert-PackagePath (Join-Path $venv 'Scripts/python.exe')
+    $temp=Assert-PackagePath (Join-Path $root 'scratch')
+    $saved=@{}
+    foreach($key in @('PYTHONDONTWRITEBYTECODE','PYTHONNOUSERSITE','PYTHONPATH','HF_HOME','HF_DATASETS_CACHE','PIP_CACHE_DIR','TEMP','TMP')){
+        $saved[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+    }
+    try{
+        $env:PYTHONDONTWRITEBYTECODE='1';$env:PYTHONNOUSERSITE='1';Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+        $env:HF_HOME=Join-Path $dataRoot 'hf-cache';$env:HF_DATASETS_CACHE=Join-Path $dataRoot 'hf-datasets'
+        $env:PIP_CACHE_DIR=Join-Path $root 'pip-cache'
+        $null=[IO.Directory]::CreateDirectory($temp)
+        $env:TEMP=$temp;$env:TMP=$temp
+        if (!$OllamaExecutable -and !$PrepareOnly){
+            $OllamaExecutable=(Get-Command ollama.exe -CommandType Application -ErrorAction Stop).Source
+        }
+        if (!$CheckOnly){
+            if (![IO.File]::Exists($venvPython)){
+                if (!$Python){$Python=(Get-Command python.exe -CommandType Application -ErrorAction Stop).Source}
+                $Python=Assert-PackagePath $Python
+                & $Python -c 'import sys; assert sys.version_info[:2]==(3,11), "Python 3.11 required"'
+                if ($LASTEXITCODE){throw 'PACKAGE: Python 3.11 required.'}
+                if ([IO.Directory]::Exists($venv)){throw 'PACKAGE: incomplete existing virtual environment; inspect before retry.'}
+                & $Python -m venv $venv
+                if ($LASTEXITCODE){throw 'PACKAGE: virtual environment preparation failed.'}
+            }
+            & $venvPython -c 'import sys; assert sys.version_info[:2]==(3,11)'
+            if ($LASTEXITCODE){throw 'PACKAGE: incompatible existing virtual environment.'}
+            & $venvPython -c 'import importlib.metadata as m; assert m.version("evalplus")=="0.3.1" and m.version("datasets")=="3.2.0"'
+            if ($LASTEXITCODE){
+                & $venvPython -m pip install --disable-pip-version-check evalplus==0.3.1 datasets==3.2.0
+                if ($LASTEXITCODE){throw 'PACKAGE: Python dependencies failed.'}
+            }
+            & $venvPython (Join-Path $runtime 'quality/rc_prepare.py') --data $dataRoot
+            if ($LASTEXITCODE){throw 'PACKAGE: functional preparation failed.'}
+        }
+        Assert-PackageTree $runtime $manifest $manifestBytes
+        if ($PrepareOnly){return}
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly
+    }finally{
+        foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')}
+    }
+}finally{$lock.Dispose()}

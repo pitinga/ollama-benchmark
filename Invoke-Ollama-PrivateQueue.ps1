@@ -3,7 +3,7 @@
 param([string]$CatalogPath,[string]$CatalogSha256,[switch]$Discover,[switch]$RefreshInputs,
     [string]$ReviewPath,[string]$ReviewSha256,[switch]$AutoReview,
     [Parameter(Mandatory)][string]$OllamaExecutable,[string]$ProtectedModelsDirectory,
-    [string]$Python="python",[string]$TaskBundle=(Join-Path $PSScriptRoot "quality-data/tasks.json"),
+    [string]$StateParent=$PSScriptRoot,[string]$Python="python",[string]$TaskBundle=(Join-Path $PSScriptRoot "quality-data/tasks.json"),
     [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
@@ -17,7 +17,8 @@ if (!$ProtectedModelsDirectory) {
     if (!$ProtectedModelsDirectory) {$ProtectedModelsDirectory=Join-Path $HOME '.ollama/models'}
 }
 $ProtectedModelsDirectory=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($ProtectedModelsDirectory))
-$root=Assert-AdaptiveSeparateStorePath (Join-Path $PSScriptRoot 'ollama-benchmark-adaptive') $ProtectedModelsDirectory
+$StateParent=Assert-AdaptiveStagePath $StateParent -MayNotExist
+$root=Assert-AdaptiveSeparateStorePath (Join-Path $StateParent 'ollama-benchmark-adaptive') $ProtectedModelsDirectory
 $started=[datetime]::UtcNow;$deadline=$started.AddHours($Hours)
 if ($Discover -and ($CatalogPath -or $CatalogSha256)){throw 'QUEUE: choose discovery or pinned catalog.'}
 if (!$Discover -and (!$CatalogPath -or !$CatalogSha256)){throw 'QUEUE: -Discover or pinned catalog required.'}
@@ -25,7 +26,7 @@ if ($Discover){$AutoReview=$true}
 if ($RefreshInputs -and !$AutoReview){throw 'QUEUE: refresh requires automatic inputs.'}
 if ($AutoReview -and ($ReviewPath -or $ReviewSha256)){throw 'QUEUE: choose automatic or explicit review.'}
 if (!$AutoReview -and (!$ReviewPath -or !$ReviewSha256)){throw 'QUEUE: explicit review or -AutoReview required.'}
-$locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+$locks=Enter-AdaptiveCampaignLocks $StateParent
 try {
     Assert-AdaptiveNoOutstandingOwnership $root
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}

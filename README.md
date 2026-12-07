@@ -112,3 +112,7 @@ Experimental V3.8 external draft integration (Ollama 0.40.21): separately review
 ### V3.8 operational RC (not final release)
 
 Follow [the Windows RC runbook](docs/V3.8-RC-RUNBOOK.md) to prepare the 15-cohort bundle and trusted images, then run `./Start-Ollama-V38RC.ps1 -CheckOnly`. A clean preflight is not hardware homologation. SWE remains deferred, and full quality remains incomplete.
+
+### Single-file portable release candidate
+
+The approved release asset is `Ollama-Benchmark-V3.8.ps1` plus optional SHA256SUMS.txt. Download the validated candidate artifact from the real integration workflow, extract the Actions download ZIP to the desired writable drive, then use `./Ollama-Benchmark-V3.8.ps1`. No repository clone needed. `-PrepareOnly` prepares dependencies without inference; `-CheckOnly` checks prepared inputs; `-ExtractOnly` verifies/extracts code only. All runtime files and benchmark state are in the adjacent ollama-benchmark-adaptive directory; Docker uses its own storage. External Python 3.11, Git, Ollama 0.40.21 and running Linux Docker engine are required. Do not start an unattended run before the RC gates and supervised local check succeed.

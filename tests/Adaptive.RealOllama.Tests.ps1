@@ -16,7 +16,7 @@ $null=Assert-AdaptiveSeparateStorePath $root $protected
 $deadline=[datetime]::UtcNow.AddMinutes(9)
 $port=11435
 $exe=Assert-AdaptiveStagePath $OllamaExecutable
-$locks=Enter-AdaptiveCampaignLocks $repository
+$locks=Enter-AdaptiveCampaignLocks (Join-Path $root 'locks')
 $session=$null
 $passed=$false
 try {

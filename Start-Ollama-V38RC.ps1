@@ -1,6 +1,6 @@
 #requires -Version 7.7
 [CmdletBinding()]
-param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $PSScriptRoot 'quality-data/tasks.json'),
+param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $PSScriptRoot 'quality-data/tasks.json'),[string]$StateParent=$PSScriptRoot,
     [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'RC requires Windows and PowerShell 7.7.0.'}
@@ -18,4 +18,4 @@ if (![IO.File]::Exists($TaskBundle)){throw 'RC requires the expanded-v5 task bun
 if ($LASTEXITCODE -ne 0){throw 'RC readiness failed; do not start the campaign.'}
 if ($CheckOnly){return}
 Write-Host 'V3.8 RC: 15 functional cohorts / 225 tasks + 14 heuristic fixtures; SWE deferred. Full release qualification remains open.'
-& (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') -Discover -OllamaExecutable $OllamaExecutable -Python $Python -TaskBundle $TaskBundle -Hours $Hours
+& (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') -Discover -OllamaExecutable $OllamaExecutable -Python $Python -TaskBundle $TaskBundle -StateParent $StateParent -Hours $Hours
