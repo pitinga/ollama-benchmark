@@ -85,8 +85,14 @@ def git_failure(result):
     if result.returncode == 0:
         return "ROOT_OR_HEAD_UNCONFIRMED"
     message = result.stderr.lower()
-    if "permission denied" in message or "dubious ownership" in message:
+    if "dubious ownership" in message:
         return "GIT_ACCESS_DENIED"
+    if "permission denied" in message:
+        return "GIT_ACCESS_DENIED"
+    if "executable file not found" in message:
+        return "GIT_EXECUTABLE_UNAVAILABLE"
+    if "bad revision" in message or "unknown revision" in message or "ambiguous argument" in message:
+        return "GIT_HEAD_UNRESOLVED"
     if "not a git repository" in message:
         return "GIT_REPOSITORY_NOT_FOUND"
     if "cannot change to" in message or "no such file or directory" in message:
@@ -160,13 +166,36 @@ def copied_git_probe(row, image, denied, deadline, name, command, disk_free):
             return dict(result,status="GIT_COPY_IMAGE_CONTRACT")
         if disk_free()<RESERVE_DISK:
             return dict(result,status="GIT_COPY_RESOURCE_DEFERRED")
-        git=isolated(derived["Id"],name,"/","git",
-             ["-c","safe.directory="+target,"-C",target,"rev-parse","--show-toplevel","HEAD^{commit}"],command)
-        observed=git_observation(target,git.stdout) if git.returncode==0 else None
-        if observed!=row["base_commit"]:
-            return dict(result,status="GIT_COPY_BASE_UNCONFIRMED",observed_base_commit=observed)
-        return dict(result,status="BASE_GIT_COPY_CONFIRMED_RECIPE_REQUIRED",
-                    observed_base_commit=observed,metadata_probe_image_id=derived["Id"])
+        # Inherited PATH or repository configuration may also be private.
+        # Explicit binaries and Git directory avoid dependence on the original
+        # checkout layout; record only bounded diagnostic categories.
+        attempts=[]
+        for executable in ("git","/usr/bin/git","/usr/local/bin/git"):
+            if deadline-time.monotonic()<90:
+                break
+            git=isolated(derived["Id"],name,"/",executable,
+                ["-c","safe.directory="+target,"-c","core.hooksPath=/dev/null",
+                 "--git-dir="+target+"/.git","--work-tree="+target,
+                 "rev-parse","--show-toplevel","HEAD^{commit}"],command)
+            observed=git_observation(target,git.stdout) if git.returncode==0 else None
+            attempts.append({"executable":executable,"status":"EXACT_ROOT" if observed else git_failure(git),
+                             "commit":observed,"returncode":git.returncode})
+            if observed==row["base_commit"]:
+                return dict(result,status="BASE_GIT_COPY_CONFIRMED_RECIPE_REQUIRED",
+                            observed_base_commit=observed,metadata_probe_image_id=derived["Id"],
+                            git_attempts=attempts)
+            if observed is not None:
+                return dict(result,status="GIT_COPY_BASE_MISMATCH",
+                            observed_base_commit=observed,git_attempts=attempts)
+        # Fixed metadata readability checks; do not print file contents,
+        # execute repository programs, or attempt a root fallback.
+        check=isolated(derived["Id"],name,"/","/bin/sh",["-c",
+            "test -d /opt/benchmark-git-probe/.git && "
+            "test -r /opt/benchmark-git-probe/.git/HEAD && "
+            "test -x /opt/benchmark-git-probe/.git && "
+            "test -d /opt/benchmark-git-probe/.git/objects"],command)
+        return dict(result,status="GIT_COPY_BASE_UNCONFIRMED",observed_base_commit=None,
+                    git_attempts=attempts,metadata_readable=check.returncode==0)
     finally:
         release_probe_container(name,command)
         if inspect(tag,command) is not None:
