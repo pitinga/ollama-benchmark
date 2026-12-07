@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -27,3 +28,19 @@ class ReviewedGsonTests(unittest.TestCase):
                      [dict(row,pinned_reference=row["pinned_reference"].replace("sha256:","sha512:"))]):
             with self.assertRaises(ValueError):
                 reviewed.checked_review({"tasks":rows})
+
+    def test_derived_build_only_uses_reviewed_base_git(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work=Path(temp)
+            checkout=work/"checkout"
+            (checkout/".git").mkdir(parents=True)
+            (checkout/".git"/"HEAD").write_text("ref: refs/heads/benchmark-base")
+            context, checksum=reviewed.build_recipe(
+                {"baseline":{"com.google.gson.FooTest.testCase":"FAIL"}},work,checkout)
+            dockerfile=(context/"Dockerfile").read_text()
+            self.assertIn("COPY base-git /opt/quality-repo/.git",dockerfile)
+            self.assertNotIn("COPY --from=upstream /testbed/.git",dockerfile)
+            self.assertIn("RUN rm -rf /testbed /home/fix.patch /home/test.patch",dockerfile)
+            self.assertIn("USER 65534:65534",dockerfile)
+            self.assertEqual((context/"base-git"/"HEAD").read_text(),"ref: refs/heads/benchmark-base")
+            self.assertRegex(checksum,r"^[a-f0-9]{64}$")
