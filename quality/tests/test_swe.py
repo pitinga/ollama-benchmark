@@ -83,6 +83,22 @@ class SWETests(unittest.TestCase):
             verified=verify_swe.verify_task(task)
             swe.validate(verified)
 
+    def test_swe_result_arithmetic_is_fail_closed(self):
+        task=normalized()
+        base={"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1}
+        gold={"status":"PASS","baseline_ok":False,"expected_tests":2,"passed_tests":2}
+        for result in (base,gold):
+            swe.validate_result(task,result,require_counts=True)
+        for result in ({"status":"PASS"},dict(gold,passed_tests=1),
+                       dict(gold,expected_tests=1),dict(gold,baseline_ok=True),
+                       dict(base,passed_tests=0),dict(base,passed_tests=True),
+                       dict(base,expected_tests=3),dict(base,status="PASS")):
+            with self.assertRaises(ValueError):
+                swe.validate_result(task,result,require_counts=True)
+        swe.validate_result(task,{"status":"FAIL","reason":"INVALID_PATCH"})
+        with self.assertRaises(ValueError):
+            swe.validate_result(task,{"status":"FAIL","reason":"INVALID_PATCH"},require_counts=True)
+
     def test_existing_controls_exact_catalog_and_no_duplicate(self):
         task=normalized()
         row={k:v for k,v in task.items() if k not in ("image_id","context","editable_paths")}
