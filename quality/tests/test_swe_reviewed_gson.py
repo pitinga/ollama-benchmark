@@ -44,3 +44,15 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn("USER 65534:65534",dockerfile)
             self.assertEqual((context/"base-git"/"HEAD").read_text(),"ref: refs/heads/benchmark-base")
             self.assertRegex(checksum,r"^[a-f0-9]{64}$")
+
+    def test_second_review_uses_independent_pin_and_context(self):
+        second=reviewed.REVIEWS["google__gson-2475"]
+        self.assertNotEqual(second["base_commit"],reviewed.REVIEW["base_commit"])
+        self.assertNotEqual(second["pinned_reference"],reviewed.REVIEW["pinned_reference"])
+        self.assertTrue(second["context_paths"][0].endswith("/JsonWriter.java"))
+        row={key:second[key] for key in ("suite","id","repo","base_commit","pinned_reference")}
+        row.update(language="java",pull_number=2475,
+                   registry_digest=row["pinned_reference"].split("@")[1])
+        self.assertEqual(reviewed.checked_review({"tasks":[row]},second),row)
+        with self.assertRaises(ValueError):
+            reviewed.checked_review({"tasks":[row]},reviewed.REVIEW)
