@@ -28,12 +28,12 @@ try {
         ModelDiskFreeBytes=$disk;ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
     # A deliberately narrow fixture, not a claim of exhaustive discovery.
     $family='smollm2';$tag='135m-instruct-q2_K'
-    $discovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
+    $realDiscoveryFixture=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
         Candidates=@(@{Family=$family;Tag=$tag;Name="$($family):$tag"})}
     # Exercise the actual automatic-input path, not a test-only bypass.
     $legacyReview=Get-AdaptiveKnownBootstrapReview
     $inputIdentity=[ordered]@{Schema=1;Policy='REAL_CI_AUTOMATIC_INPUTS';TotalRamBytes=$hardware.RamBytes}
-    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$discovery}
+    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$realDiscoveryFixture}
     $catalog=Read-AdaptiveRemoteCatalog $inputRefs.Catalog.Path $inputRefs.Catalog.Sha256 '0.40.21'
     $candidate=$catalog.Candidates[0]
     $metadata=[ordered]@{Schema=1;Stage='REMOTE_METADATA';Commit=$env:GITHUB_SHA;Name=$candidate.Name

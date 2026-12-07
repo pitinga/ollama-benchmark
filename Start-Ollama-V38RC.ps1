@@ -3,6 +3,7 @@
 param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $PSScriptRoot 'quality-data/tasks.json'),[string]$StateParent=$PSScriptRoot,
     [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly,[switch]$WithFunctional)
 $ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
 if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'RC requires Windows and PowerShell 7.7.0.'}
 if (!$OllamaExecutable){
     $command=Get-Command ollama.exe -CommandType Application -All -ErrorAction Stop|Where-Object {[IO.File]::Exists($_.Source)}|Select-Object -First 1

@@ -109,6 +109,8 @@ function Receive-AdaptivePinnedBlob {
     $client=[Net.Http.HttpClient]::new($handler);$client.Timeout=[Threading.Timeout]::InfiniteTimeSpan
     $uri=[uri]"https://registry.ollama.ai/v2/library/$Family/blobs/sha256:$digest"
     $response=$null;$stream=$null;$file=$null;$total=0L
+    $nextDownloadLog=[datetime]::UtcNow.AddSeconds(5)
+    Write-Host ("[{0:HH:mm:ss}] [DOWNLOAD] {1} | {2:N1} MiB | {3}" -f (Get-Date),$Family,($Descriptor.Bytes/1MB),$Descriptor.MediaType)
     $hash=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
     try {
         for($hop=0;$hop -lt 2;$hop++) {
@@ -134,9 +136,14 @@ function Receive-AdaptivePinnedBlob {
             if ($total+$n -gt $Descriptor.Bytes) {throw 'DOWNLOAD: response exceeds pinned descriptor.'}
             & $Guard $n
             $file.Write($buffer,0,$n);$hash.AppendData($buffer,0,$n);$total+=$n
+            if ([datetime]::UtcNow -ge $nextDownloadLog){
+                Write-Host ("[{0:HH:mm:ss}] [DOWNLOAD] {1:N1}/{2:N1} MiB ({3:N0}%)" -f (Get-Date),($total/1MB),($Descriptor.Bytes/1MB),(100.0*$total/$Descriptor.Bytes))
+                $nextDownloadLog=[datetime]::UtcNow.AddSeconds(5)
+            }
         }
         if ($total -ne $Descriptor.Bytes -or [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant() -cne $digest) {throw 'DOWNLOAD: incomplete or corrupt blob.'}
         $file.Flush($true)
+        Write-Host ("[{0:HH:mm:ss}] [DOWNLOAD] Verified SHA-256 | {1:N1} MiB" -f (Get-Date),($total/1MB))
     } finally {
         $cts.Cancel()
         if ($file) {$file.Dispose()}

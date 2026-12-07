@@ -203,6 +203,7 @@ function Invoke-AdaptiveRuntimeProbe {
                 $sample.DraftObservations=$newObs;$sample.DraftGenerated=$newGenerated;$sample.DraftAccepted=$newAccepted
             }
             $samples.Add([pscustomobject]$sample)
+            Write-Host ("[{0:HH:mm:ss}] [SAMPLE] {1}/{2} | {3:N2} tokens/s | {4} tokens | {5} | free RAM {6:N2} GiB" -f (Get-Date),($i+1),$Probe.Repeats,$sample.Rate,$sample.OutputTokens,$sample.Status,($stats.Minimum/1GB))
             & $reserve
         }
         if ($ProfileVerify) {

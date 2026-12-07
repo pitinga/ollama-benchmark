@@ -4,6 +4,7 @@
 param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,[switch]$WithFunctional,
     [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference=$false
 if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'Windows and PowerShell 7.7.0 required.'}
 if (@(@($ExtractOnly,$CheckOnly,$PrepareOnly)|Where-Object {$_}).Count -gt 1){throw 'Choose one preparation/check mode.'}

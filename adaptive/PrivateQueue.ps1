@@ -5,6 +5,10 @@ function New-AdaptivePrivateQueue {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$ReviewDocument)
     if ($ReviewDocument.Schema -ne 1 -or $ReviewDocument.Reviews -isnot [Collections.IList]) {throw 'QUEUE: invalid review document.'}
     $reviews=@{}
+    $reviewOutcomes=@{}
+    foreach($outcome in @($ReviewDocument.Outcomes)){
+        if ($outcome -and $outcome.Name -and $outcome.Status){$reviewOutcomes[[string]$outcome.Name]=[string]$outcome.Status}
+    }
     foreach($review in $ReviewDocument.Reviews) {
         $digest=ConvertTo-AdaptiveDigest $review.ManifestDigest
         if (!$digest -or $reviews.ContainsKey($digest) -or $review.LocalUseApproved -isnot [bool] -or
@@ -42,7 +46,7 @@ function New-AdaptivePrivateQueue {
         }
         $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
             Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
-            Candidate=$item;Review=$review;Attempted=$false;Quality=$null;StorageStatus=$null})
+            Candidate=$item;Review=$review;ReviewStatus=$reviewOutcomes[[string]$item.Name];Attempted=$false;Quality=$null;StorageStatus=$null})
     }
     # Unknown review digests cannot silently authorize a future catalog.
     foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
@@ -137,13 +141,17 @@ function Invoke-AdaptivePrivateQueue {
         $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $history.ToArray()
         if (!$node) {break}
         $node.Attempted=$true;$history.Add($node.Family)
+        Write-Host ("[{0:HH:mm:ss}] [MODEL] {1} | {2} | {3:N1} MiB | preparing verified private store" -f (Get-Date),$node.Name,$node.Quantization,($node.SizeBytes/1MB))
         & $Save $Nodes
         $prepared=& $Prepare $node $DeadlineUtc
+        Write-Host ("[{0:HH:mm:ss}] [MODEL] {1}: {2}" -f (Get-Date),$node.Name,$prepared.Status)
         if ($prepared.Status -cne 'READY') {$node.Status=$prepared.Status;& $Save $Nodes;continue}
         foreach($cache in @('q8_0','q4_0')) {
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
             if (@($node.Profiles|Where-Object {$_.Cache -ceq $cache}).Count) {continue}
+            Write-Host ("[{0:HH:mm:ss}] [PROFILE] {1} | KV cache {2}" -f (Get-Date),$node.Name,$cache)
             $out=& $RunProfile $node $cache $DeadlineUtc
+            Write-Host ("[{0:HH:mm:ss}] [PROFILE] {1} | {2}: {3}" -f (Get-Date),$node.Name,$cache,$out.Status)
             if ($out.Status -cne 'PERFORMANCE_RECORDED') {$node.Status=$out.Status;break}
             if ($out.Profile.Cache -cne $cache) {throw 'QUEUE: profile result mismatch.'}
             $node.Profiles=@($node.Profiles)+@($out.Profile)
@@ -151,6 +159,7 @@ function Invoke-AdaptivePrivateQueue {
         }
         if ($node.Status -ceq 'PENDING') {
             $node.Status=& $Evaluate $node
+            Write-Host ("[{0:HH:mm:ss}] [MODEL] {1}: {2}" -f (Get-Date),$node.Name,$node.Status)
             # Save the decision before eviction; a failed eviction can be
             # recovered from the durable per-digest evidence.
             & $Save $Nodes

@@ -102,8 +102,10 @@ function Invoke-AdaptiveCheckpointedProbe {
             (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Measurement)) -cne $record.MeasurementSha256) {
             throw 'CHECKPOINT: integrity or identity mismatch; preserve evidence.'
         }
+        Write-Host ("[{0:HH:mm:ss}] [PROBE] Reused checkpoint {1} | context {2} | {3}" -f (Get-Date),$Probe.Id,$Probe.Context,$record.Measurement.Status)
         return $record.Measurement
     }
+    Write-Host ("[{0:HH:mm:ss}] [PROBE] {1} | context {2} | starting" -f (Get-Date),$Probe.Id,$Probe.Context)
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $measurement=& $Measure $Candidate $Probe
     $timer.Stop()
@@ -113,6 +115,7 @@ function Invoke-AdaptiveCheckpointedProbe {
     else {foreach ($property in $measurement.PSObject.Properties) {$timed[$property.Name]=$property.Value}}
     $timed.ElapsedSec=[math]::Round($timer.Elapsed.TotalSeconds,6)
     $measurement=$timed
+    Write-Host ("[{0:HH:mm:ss}] [PROBE] {1} | context {2} | {3} | {4:N2}s" -f (Get-Date),$Probe.Id,$Probe.Context,$measurement.Status,$measurement.ElapsedSec)
     # Resource/admission failure is not a reusable terminal performance
     # result. Record only valid successful samples or completed invalid
     # workloads; transient deferrals are re-evaluated next session.

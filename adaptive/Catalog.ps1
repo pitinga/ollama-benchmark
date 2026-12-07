@@ -38,11 +38,13 @@ function Get-OfficialLibraryDiscovery {
         [scriptblock]$FetchLinks = {
             param([string]$Url,[int]$Timeout)
             # Reject redirects to other domains. No credentials or remote model API.
+            $ProgressPreference='SilentlyContinue'
             $response = Invoke-WebRequest -Uri $Url -TimeoutSec $Timeout -MaximumRedirection 0 -ErrorAction Stop
             @($response.Links | ForEach-Object { $_.href })
         }
     )
     $started = [datetime]::UtcNow
+    Write-Host ("[{0:HH:mm:ss}] [DISCOVERY] Reading official Ollama library" -f (Get-Date))
     $source = 'https://ollama.com/library'
     $families = @()
     $rows = [System.Collections.Generic.List[object]]::new()
@@ -56,7 +58,11 @@ function Get-OfficialLibraryDiscovery {
     } catch {
         $issues.Add([ordered]@{Source=$source;Reason='LIBRARY_UNAVAILABLE_OR_UNPARSEABLE'})
     }
+    Write-Host ("[{0:HH:mm:ss}] [DISCOVERY] {1} model families found" -f (Get-Date),$families.Count)
+    $pageIndex=0
     foreach ($family in $families) {
+        $pageIndex++
+        if ($pageIndex -eq 1 -or $pageIndex % 10 -eq 0){Write-Host ("[{0:HH:mm:ss}] [DISCOVERY] Family {1}/{2}: {3}; tags collected: {4}" -f (Get-Date),$pageIndex,$families.Count,$family,$rows.Count)}
         $remaining = ($Deadline - [datetime]::UtcNow).TotalSeconds
         if ($remaining -lt 1) {
             $issues.Add([ordered]@{Source=$source;Reason='DISCOVERY_DEADLINE_REACHED'})
@@ -81,6 +87,7 @@ function Get-OfficialLibraryDiscovery {
             $issues.Add([ordered]@{Source=$url;Reason='TAG_PAGE_UNAVAILABLE_OR_UNPARSEABLE'})
         }
     }
+    Write-Host ("[{0:HH:mm:ss}] [DISCOVERY] Finished: {1}/{2} pages, {3} tags, {4} issues" -f (Get-Date),$visited,$families.Count,$rows.Count,$issues.Count)
     [ordered]@{
         SchemaVersion = 1; Source = $source; Method = 'official-html-links-v1'
         StartedUtc = $started.ToString('o'); FinishedUtc = [datetime]::UtcNow.ToString('o')
