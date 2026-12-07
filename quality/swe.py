@@ -64,6 +64,26 @@ def validate(task, require_controls=True):
         if controls.get("identity")!=key(task) or controls.get("base")!="FAIL" or controls.get("base_transitions_verified") is not True or controls.get("reference")!="PASS":
             raise ValueError("SWE instance requires exact image-bound base and reference controls.")
 
+def validate_result(task, result, require_counts=False):
+    """Require coherent exact test evidence, never a bare PASS."""
+    status=result.get("status")
+    if status not in ("PASS","FAIL"):
+        return
+    fields=("baseline_ok","expected_tests","passed_tests")
+    if not any(k in result for k in fields):
+        if (not require_counts and status=="FAIL" and result.get("reason") in
+                ("INVALID_PATCH","PATCH_OUTSIDE_REVIEWED_SOURCE","PATCH_DID_NOT_APPLY","CANDIDATE_BUILD_FAILED")):
+            return
+        raise ValueError("SWE result lacks test evidence")
+    expected=len(task["baseline"])
+    base, count, passed=(result.get(k) for k in fields)
+    baseline_passes=sum(v=="PASS" for v in task["baseline"].values())
+    if (type(base) is not bool or type(count) is not int or type(passed) is not int
+            or count!=expected or not 0<=passed<=count
+            or (status=="PASS")!=(passed==count)
+            or (base and passed!=baseline_passes)):
+        raise ValueError("SWE test evidence is inconsistent")
+
 def make_prompt(task):
     # File selection is separately reviewed against the base commit, never
     # derived from the gold patch. No test patch, gold, expected test names or
