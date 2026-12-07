@@ -85,3 +85,51 @@ The V3.8-only path uses deterministic blocks of up to five, suspends 0/5 cohorts
 ### Repository-level SWE preparation (incomplete experimental adapter)
 
 `python quality/swe_catalog.py` (requires `huggingface-hub==0.36.0`) retrieves only pinned data assets and verifies their content digests. Catalog rows are candidates, not scores or runnable tasks. Actual image recipes are not supplied yet. Prepare trusted Linux amd64 derived images individually: `/opt/quality-repo` must be a readable Git repository at the exact base commit, `/opt/quality/run-tests.sh` must be a reviewed, offline script receiving project directory and result JSON path, and output `{"tests":{"exact upstream test id":"PASS|FAIL|SKIP"}}` (or explicit `candidate_build_failed:true` for a candidate compile failure). No declared Docker volumes; local inspected image ID required; no host mounts, socket, network or runtime downloads. Tests and expected names are not included in prompts. Review a plan JSON array of `{"suite":"...","id":"...","checkout":"...","context_paths":["src/example"],"editable_paths":["src/example"],"image_id":"sha256:..."}` against the issue and exact base commit without using the gold solution to select files. Existing regular source files only; no test/build/config changes. `python quality/verify_swe.py --plan quality-data/swe-plan.json` validates actual base test transitions and gold patch under the same sandbox, and checkpoints verified tasks. `prepare.py --swe-verified quality-data/swe-verified.json` after expanded-v5 requires all seven cohorts with 15 valid image-bound receipts each; otherwise fails closed. 3.5 GiB evaluator budget above physical reserve, 600 s evaluation. Images are inspected lazily before evaluation; missing ones stop safely. No claim that all 105 real instances have been prepared or that scorer is adversarial-proof. Upstream sources: https://huggingface.co/datasets/AmazonScience/SWE-PolyBench_Verified/tree/b3fca77b637379f0c01ad86d18753a7ac1998b53 and https://huggingface.co/datasets/ByteDance-Seed/Multi-SWE-bench/tree/248f40688640af57eed4c739f2830b5ebe8877e6. Respect dataset and underlying repository licenses; keep data local.
+
+
+### Reusable offline repository test recipes
+
+The new image-local runner supports JUnit XML (Maven, Gradle, pytest) and Jest JSON
+(JavaScript/TypeScript). It consumes a reviewed recipe with a fixed argv, explicit
+report paths, and a one-to-one mapping of raw test identifiers to the exact pinned
+dataset IDs. It refuses stale reports, duplicate IDs, empty reports, unsupported
+statuses, XML entities, escaped paths, and exit codes inconsistent with observed
+failures. It does not install dependencies, execute a shell command from model
+output, or treat a successful exit as a passing test. Missing mapped tests remain
+missing for the baseline and gold controls. The existing network-none sandbox
+and exact image-bound verification are still mandatory.
+
+For example, a prepared Python repository image can include the following
+recipe at /opt/quality/recipe.json (illustrative test IDs, not a verified dataset
+instance):
+
+    {
+      "schema": 1,
+      "argv": ["python", "-m", "pytest", "--junitxml=.quality-report.xml"],
+      "report_format": "junit",
+      "report_globs": [".quality-report.xml"],
+      "test_ids": {"[\"tests.test_example\",\"test_fix\"]": "tests/test_example.py::test_fix"}
+    }
+
+Maven offline argv can use mvn -o test, with report_globs set to the reviewed
+module's target/surefire-reports/TEST-*.xml. Gradle offline can use gradle --offline
+test and build/test-results/test/TEST-*.xml. Jest can invoke the preinstalled
+node_modules Jest executable with --json --outputFile=.quality-report.json
+--runInBand; the raw identifier is a JSON pair of repository-relative test file
+and fullName. Each repository/commit requires its own dependency preparation,
+exact test-ID mapping and reviewed command. Do not use these examples as
+verified recipes without reproducing the actual transitions.
+
+Copy swe_results.py, swe_recipe_runner.py and the reviewed recipe.json into
+/opt/quality of the prepared, immutable Linux image; install
+swe-recipe-tests.sh as /opt/quality/run-tests.sh. The base repo and dependency
+environment must already be present, with no runtime downloads. Use verify_swe.py
+against the pinned catalog and exact image ID. The runner is not a security
+proof against a malicious repository/candidate forging its own test reports;
+the existing isolated execution and reviewed editable-path restrictions remain.
+
+verify_swe.py --continue-on-control-mismatch records failed base/reference
+controls separately and continues to the next reviewed candidate. Infrastructure
+failures still stop, and only actual successful controls enter the verified
+bundle. The --rejections path defaults alongside the output; it is not a score
+file. No actual SWE instance or complete 105-task corpus is claimed here.

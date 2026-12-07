@@ -45,6 +45,9 @@ def reviewed_task(row,entry):
     swe.validate(task,require_controls=False)
     return task
 
+class ControlMismatch(run.InfrastructureError):
+    """Actual evaluation returned a terminal but incorrect control result."""
+
 def verify_task(task):
     swe.validate(task,require_controls=False)
     swe.inspect_image(run.docker,task["image_id"])
@@ -52,13 +55,17 @@ def verify_task(task):
         run.require_idle()
         run.require_memory(swe.BUDGET_GIB)
         base=run.evaluate(task,"",task["image_id"],swe.MIN_TIMEOUT)
+        if base.get("status") not in ("PASS","FAIL"):
+            raise run.InfrastructureError("Base control infrastructure failure")
         if base.get("status")!="FAIL" or base.get("baseline_ok") is not True:
-            raise run.InfrastructureError("Base test transitions were not reproduced")
+            raise ControlMismatch("Base test transitions were not reproduced")
         run.require_memory(swe.BUDGET_GIB)
         gold=run.evaluate(task,task["reference"],task["image_id"],swe.MIN_TIMEOUT)
         run.require_memory()
+        if gold.get("status") not in ("PASS","FAIL"):
+            raise run.InfrastructureError("Reference control infrastructure failure")
         if gold.get("status")!="PASS":
-            raise run.InfrastructureError("Reference did not resolve all expected tests")
+            raise ControlMismatch("Reference did not resolve all expected tests")
     task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS"}
     swe.validate(task)
     return task
@@ -69,9 +76,14 @@ def main():
     p.add_argument("--plan",type=Path,required=True,help="Explicit reviewed local checkout/context/image plan")
     p.add_argument("--output",type=Path,default=Path("quality-data/swe-verified.json"))
     p.add_argument("--hours",type=float,default=12)
+    p.add_argument("--continue-on-control-mismatch",action="store_true")
+    p.add_argument("--rejections",type=Path)
     args=p.parse_args()
     if not 0<args.hours<=12:
         p.error("Hours must be within (0,12]")
+    rejections_path=args.rejections or args.output.with_name(args.output.stem+"-rejections.json")
+    if rejections_path.resolve() in (args.output.resolve(),args.catalog.resolve(),args.plan.resolve()):
+        p.error("Rejections must use a separate file")
     catalog=read_catalog(args.catalog)
     entries=json.loads(args.plan.read_text(encoding="utf-8"))
     if not isinstance(entries,list):
@@ -94,6 +106,14 @@ def main():
             for t in previous["tasks"]:
                 swe.validate(t)
                 existing[(t["suite"],t["id"])]=t
+        rejected={}
+        if rejections_path.exists():
+            previous=json.loads(rejections_path.read_text(encoding="utf-8"))
+            checksum=previous.pop("sha256")
+            if previous.get("schema")!=1 or swe_catalog.digest(previous)!=checksum:
+                raise ValueError("Invalid existing rejection journal")
+            for record in previous["records"]:
+                rejected[record["identity"]]=record
         for entry in entries:
             ident=(entry["suite"],entry["id"])
             task=reviewed_task(catalog[ident],entry)
@@ -102,7 +122,22 @@ def main():
             if deadline-time.monotonic()<2*swe.MIN_TIMEOUT+90:
                 print("Preparation deadline reached; verified controls preserved.")
                 break
-            existing[ident]=verify_task(task)
+            identity=swe.key(task)
+            if args.continue_on_control_mismatch and identity in rejected:
+                print(task["suite"],task["id"],"CONTROL_MISMATCH_REUSED",flush=True)
+                continue
+            try:
+                existing[ident]=verify_task(task)
+            except ControlMismatch as exc:
+                if not args.continue_on_control_mismatch:
+                    raise
+                rejected[identity]={"identity":identity,"suite":task["suite"],"id":task["id"],
+                                    "reason":str(exc)}
+                journal={"schema":1,"records":list(rejected.values())}
+                journal["sha256"]=swe_catalog.digest(journal)
+                prepare.write_json(rejections_path,journal)
+                print(task["suite"],task["id"],"CONTROL_MISMATCH",flush=True)
+                continue
             value={"schema":1,"tasks":list(existing.values())}
             value["sha256"]=swe_catalog.digest(value)
             prepare.write_json(args.output,value)

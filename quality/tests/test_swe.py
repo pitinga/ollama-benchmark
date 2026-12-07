@@ -83,6 +83,14 @@ class SWETests(unittest.TestCase):
             verified=verify_swe.verify_task(task)
             swe.validate(verified)
 
+    def test_control_infrastructure_is_not_rejection(self):
+        task=normalized()
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
+                patch.object(run,"evaluate",return_value={"status":"EVAL_TIMEOUT"}):
+            with self.assertRaises(run.InfrastructureError) as caught:
+                verify_swe.verify_task(task)
+            self.assertNotIsInstance(caught.exception,verify_swe.ControlMismatch)
+
     @unittest.skipUnless(os.environ.get("RUN_SWE_TESTS")=="1","SWE Docker opt-in")
     def test_repository_sandbox_base_gold_negative_and_protected(self):
         image=run.image_id("ollama-quality-swe-fixture:1")
