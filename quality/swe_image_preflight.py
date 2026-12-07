@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -105,6 +106,73 @@ def isolated(image, name, workdir, entrypoint, args, command=docker, uid=65534):
         "--log-driver=none", "--workdir", workdir, "--env", "HOME=/tmp",
         "--entrypoint", entrypoint, image, *args, timeout=30)
 
+def release_probe_container(name, command):
+    listing=command("ps","-aq","--filter","name=^/"+name+"$")
+    if listing.returncode:
+        raise RuntimeError("Cannot establish probe container cleanup")
+    if listing.stdout.strip():
+        removal=command("rm","-f",name)
+        if removal.returncode:
+            raise RuntimeError("Probe container cleanup failed")
+    verify=command("ps","-aq","--filter","name=^/"+name+"$")
+    if verify.returncode or verify.stdout.strip():
+        raise RuntimeError("Probe container still present")
+
+def copied_git_probe(row, image, denied, deadline, name, command, disk_free):
+    """Prepare an isolated metadata-only view of an inaccessible Git directory.
+
+    No RUN instruction or root container process. The copy is preparation
+    evidence only: it is never admitted as an evaluator or used for scoring.
+    """
+    paths=sorted(set(denied))
+    if len(paths)!=1 or not safe_directory(paths[0]):
+        return {"status":"GIT_COPY_PATH_UNCONFIRMED"}
+    path=paths[0]
+    ref=valid_pin(row)
+    if image.get("Config",{}).get("OnBuild"):
+        return {"status":"GIT_COPY_ONBUILD_UNSUPPORTED"}
+    if deadline-time.monotonic()<180 or disk_free()<RESERVE_DISK+MAX_IMAGE_BYTES:
+        return {"status":"GIT_COPY_RESOURCE_DEFERRED"}
+    target="/opt/benchmark-git-probe"
+    tag="ollama-swe-image-probe:"+uuid.uuid4().hex
+    if inspect(tag,command) is not None:
+        raise RuntimeError("Refusing preexisting metadata probe image")
+    result={"status":"GIT_COPY_PREPARATION_FAILED","source_path":path}
+    try:
+        with tempfile.TemporaryDirectory(prefix="swe-git-copy-") as directory:
+            # All interpolated fields are validated immutable registry pins
+            # or bounded repository paths. No project files in build context.
+            (Path(directory)/"Dockerfile").write_text(
+                f"FROM {ref} AS upstream\n"
+                "FROM upstream\n"
+                f"WORKDIR {target}\n"
+                f"COPY --from=upstream --chown=65534:65534 --chmod=0700 {path}/.git/ {target}/.git/\n"
+                "USER 65534:65534\n",encoding="utf-8")
+            build=command("build","--network=none","--pull=false",
+                          "--platform=linux/amd64","--no-cache","-t",tag,directory,
+                          timeout=min(600,max(1,deadline-time.monotonic()-90)))
+            if build.returncode:
+                return result
+        derived=inspect(tag,command)
+        if (derived is None or derived.get("Os")!="linux" or derived.get("Architecture")!="amd64"
+                or derived.get("Config",{}).get("Volumes")
+                or type(derived.get("Size")) is not int or not 0<derived["Size"]<=2*MAX_IMAGE_BYTES):
+            return dict(result,status="GIT_COPY_IMAGE_CONTRACT")
+        if disk_free()<RESERVE_DISK:
+            return dict(result,status="GIT_COPY_RESOURCE_DEFERRED")
+        git=isolated(derived["Id"],name,"/","git",
+             ["-c","safe.directory="+target,"-C",target,"rev-parse","--show-toplevel","HEAD^{commit}"],command)
+        observed=git_observation(target,git.stdout) if git.returncode==0 else None
+        if observed!=row["base_commit"]:
+            return dict(result,status="GIT_COPY_BASE_UNCONFIRMED",observed_base_commit=observed)
+        return dict(result,status="BASE_GIT_COPY_CONFIRMED_RECIPE_REQUIRED",
+                    observed_base_commit=observed,metadata_probe_image_id=derived["Id"])
+    finally:
+        release_probe_container(name,command)
+        if inspect(tag,command) is not None:
+            if command("image","rm",tag,timeout=60).returncode or inspect(tag,command) is not None:
+                raise RuntimeError("Exact metadata probe image could not be released")
+
 def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/").free):
     result = {k: row[k] for k in ("suite", "id", "repo", "base_commit", "pinned_reference")}
     result.update(status="IMAGE_PREPARATION_DEFERRED", controls_verified=False,
@@ -184,6 +252,14 @@ def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/"
             result["tools"]=sorted(set(found))
             result["status"]="BASE_COMMIT_CONFIRMED_RECIPE_REQUIRED"
             return result
+        denied=[p["path"] for p in result["repository_probes"] if p["status"]=="GIT_ACCESS_DENIED"]
+        if denied:
+            copy=copied_git_probe(row,image,denied,deadline,name,command,disk_free)
+            result["metadata_copy_probe"]=copy
+            if copy["status"]=="BASE_GIT_COPY_CONFIRMED_RECIPE_REQUIRED":
+                result.update(status=copy["status"],observed_base_commit=copy["observed_base_commit"],
+                              repository_path=copy["source_path"],evaluator_uid_readable=False)
+                return result
         result["status"]="BASE_COMMIT_UNCONFIRMED"
         return result
     except subprocess.TimeoutExpired:
@@ -192,16 +268,7 @@ def probe(row, deadline, command=docker, disk_free=lambda: shutil.disk_usage("/"
     finally:
         # The probe uses a unique exact name. A failed client may leave a
         # daemon-side container, so verify and clean only this name.
-        listing=command("ps","-aq","--filter","name=^/"+name+"$")
-        if listing.returncode:
-            raise RuntimeError("Cannot establish probe container cleanup")
-        if listing.stdout.strip():
-            removal=command("rm","-f",name)
-            if removal.returncode:
-                raise RuntimeError("Probe container cleanup failed")
-        verify=command("ps","-aq","--filter","name=^/"+name+"$")
-        if verify.returncode or verify.stdout.strip():
-            raise RuntimeError("Probe container still present")
+        release_probe_container(name,command)
         if acquired and inspect(ref,command) is not None:
             removed=command("image","rm",ref,timeout=60)
             if removed.returncode:
