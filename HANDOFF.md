@@ -7,6 +7,12 @@
 
 > **Start here when continuing this project in another chat, agent, or development session.** This document records decisions, evidence, current implementation, limitations, and the next actions. It is a living handoff, not a release announcement. Update it after meaningful work. Verify the latest main commit, active PRs and CI before acting; the pinned implementation commit above is the snapshot described here. The README-only conflict was resolved while preserving the validated source tree; real-machine migration was subsequently confirmed (131 imported checkpoints). The exhaustive V3.7 campaign is now intended to be retired incomplete.
 
+## SWE preparation and audit checkpoint — 2026-12-06
+
+Code through `b9cb870`, Draft PR #3. Real catalog: 563 normalized candidates; seven cohorts of 15 selected. [Registry inventory 47733714186](https://github.com/pitinga/ollama-benchmark/actions/runs/47733714186) succeeded: **105/105** manifest digests resolved (single-image manifests; platform unverified at this stage). [Real-image preflight 47734467475](https://github.com/pitinga/ollama-benchmark/actions/runs/47734467475) is a separate seven-cohort workflow that actually pulls and checks pinned images, platform, size, exact Git base and tool availability. Neither step proves base/gold test controls. **0/105 new real cases validated** in this checkpoint; reviewed context, offline dependency recipes, exact test-ID mapping and 210 successful base/gold control executions remain required.
+
+Audit increment: fixed exact catalog/plan/receipt binding and duplicate rejection, protected existing results from output aliasing and recipe replacement, expanded evaluator source identity, and added durable functional Docker ownership journal/labels to block new campaigns after unresolved forced termination. No automatic removal of unrelated containers. Complete source audit, physical Windows/Ollama/Docker recovery and final Copilot review remain gates. See [audit record](docs/V3.8-AUDIT-2026-12-06.md). No merge or release.
+
 ## Current implementation checkpoint — 2026-12-06
 
 Active development: [Draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), branch `feature/v3.8-adaptive`. Code through `c92efb9`. Historical notes below are chronological; this is the current readiness state.
