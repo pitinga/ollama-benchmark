@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
+import time
+import uuid
 import unittest
 from unittest.mock import patch
 
@@ -192,6 +195,71 @@ class SWETests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError) as caught:
                 verify_swe.verify_task(task)
             self.assertNotIsInstance(caught.exception,verify_swe.ControlMismatch)
+
+    @unittest.skipUnless(os.environ.get("RUN_SWE_TESTS")=="1" and sys.platform.startswith("linux"),
+                         "Real Linux Docker interruption control")
+    def test_real_daemon_survivor_blocks_new_control_session(self):
+        image=run.image_id("ollama-quality-swe-fixture:1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            journal=root/"swe-preparation"/"functional-ownership.json"
+            name="ollama-quality-recovery-"+uuid.uuid4().hex
+            child_code="""
+import sys,time
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import run,verify_swe
+root=Path(sys.argv[2])
+with verify_swe.control_ownership(root):
+    token=run._PRIVATE_SANDBOX_SESSION
+    container=run.docker("create","--name",sys.argv[4],
+        "--label","ollama-benchmark.functional-session="+token,
+        "--network=none","--read-only","--pull=never","--user=65534:65534",
+        "--cap-drop=ALL","--security-opt=no-new-privileges","--memory=64m",
+        "--pids-limit=16","--log-driver=none","--entrypoint","/bin/sh",
+        sys.argv[3],"-c","sleep 120")
+    run.docker("start",container)
+    (root/"ready").write_text(container,encoding="ascii")
+    time.sleep(120)
+"""
+            child=subprocess.Popen([sys.executable,"-c",child_code,
+                str(Path(verify_swe.__file__).parent),str(root),image,name],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                until=time.monotonic()+30
+                while not (root/"ready").exists() and time.monotonic()<until and child.poll() is None:
+                    time.sleep(0.1)
+                self.assertTrue((root/"ready").is_file(),"Child did not start its Docker workload")
+                container=(root/"ready").read_text().strip()
+                child.kill()
+                child.wait(timeout=10)
+                record=json.loads(journal.read_text(encoding="utf-8"))
+                self.assertEqual(record["State"],"OWNED_INTENT")
+                self.assertEqual(verify_swe.control_engine(),record["Engine"])
+                self.assertEqual(run.docker("inspect","--format","{{.State.Running}}",container),"true")
+                with self.assertRaises(run.InfrastructureError):
+                    with verify_swe.control_ownership(root):
+                        self.fail("Unresolved daemon session must block")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+                # Never remove by a broad name or label. Check the exact
+                # generated name, recorded owner label and same daemon.
+                if journal.is_file():
+                    record=json.loads(journal.read_text(encoding="utf-8"))
+                    self.assertEqual(verify_swe.control_engine(),record["Engine"])
+                    found=run.docker("ps","-aq","--no-trunc","--filter","name=^/"+name+"$")
+                    if found:
+                        self.assertRegex(found,r"^[a-f0-9]{64}$")
+                        self.assertEqual(run.docker("inspect","--format",
+                            '{{ index .Config.Labels "ollama-benchmark.functional-session" }}',found),record["Token"])
+                        run.docker("rm","-f",found)
+                        self.assertFalse(run.docker("ps","-aq","--filter","name=^/"+name+"$"))
+            self.assertEqual(json.loads(journal.read_text())["State"],"OWNED_INTENT")
+            with self.assertRaises(run.InfrastructureError):
+                with verify_swe.control_ownership(root):
+                    self.fail("Cleanup alone must not silently clear the intent")
 
     @unittest.skipUnless(os.environ.get("RUN_SWE_TESTS")=="1","SWE Docker opt-in")
     def test_repository_sandbox_base_gold_negative_and_protected(self):
