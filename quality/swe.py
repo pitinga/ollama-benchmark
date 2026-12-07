@@ -63,6 +63,12 @@ def validate(task, require_controls=True):
         controls=task.get("controls",{})
         if controls.get("identity")!=key(task) or controls.get("base")!="FAIL" or controls.get("base_transitions_verified") is not True or controls.get("reference")!="PASS":
             raise ValueError("SWE instance requires exact image-bound base and reference controls.")
+        counts=("expected_tests","base_passed_tests","reference_passed_tests")
+        if (any(type(controls.get(k)) is not int for k in counts)
+                or controls["expected_tests"]!=len(baseline)
+                or controls["base_passed_tests"]!=sum(v=="PASS" for v in baseline.values())
+                or controls["reference_passed_tests"]!=len(baseline)):
+            raise ValueError("SWE control receipt lacks consistent exact test counts.")
 
 def validate_result(task, result, require_counts=False):
     """Require coherent exact test evidence, never a bare PASS."""
