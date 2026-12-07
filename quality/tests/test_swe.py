@@ -94,6 +94,19 @@ class SWETests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 verify_swe.verify_task(normalized())
 
+    def test_gold_rejection_preserves_confirmed_base_without_untrusted_reason(self):
+        task=normalized()
+        base={"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1}
+        gold={"status":"FAIL","reason":"PATCH_OUTSIDE_REVIEWED_SOURCE"}
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
+                patch.object(run,"evaluate",side_effect=[base,gold]):
+            with self.assertRaises(verify_swe.ControlMismatch) as caught:
+                verify_swe.verify_task(task)
+        self.assertEqual(caught.exception.phase,"GOLD")
+        self.assertEqual(caught.exception.base_evidence,base)
+        self.assertEqual(caught.exception.evidence,gold)
+        self.assertEqual(verify_swe.control_evidence({"status":"FAIL","reason":"untrusted"}),{"status":"FAIL"})
+
     def test_swe_result_arithmetic_is_fail_closed(self):
         task=normalized()
         base={"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1}
