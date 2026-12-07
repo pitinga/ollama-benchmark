@@ -14,7 +14,7 @@ import sys
 import run
 import verify_swe
 
-CAMPAIGN = re.compile(r"(?:[a-f0-9]{64}|swe-preparation)\Z")
+CAMPAIGN = re.compile(r"(?:[a-f0-9]{64}|swe-preparation|functional-standalone)\Z")
 TOKEN = re.compile(r"[a-f0-9]{32}\Z")
 ENGINE = re.compile(r"[A-Za-z0-9:_-]{6,128}\|linux\Z")
 CONTAINER = re.compile(r"[a-f0-9]{64}\Z")
