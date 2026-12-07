@@ -156,6 +156,21 @@ class SWETests(unittest.TestCase):
                         pass
                 command.assert_not_called()
 
+    def test_direct_adaptive_ownership_uses_exact_runtime(self):
+        import types
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            journal=root/"functional-standalone"/"functional-ownership.json"
+            replies=iter(["engine-123|linux","engine-123|linux",""])
+            runtime=types.SimpleNamespace(docker=lambda *args:next(replies),
+                                          _PRIVATE_SANDBOX_SESSION=None)
+            with verify_swe.control_ownership(root,runtime=runtime,campaign="functional-standalone"):
+                record=json.loads(journal.read_text())
+                self.assertEqual(record["Token"],runtime._PRIVATE_SANDBOX_SESSION)
+                self.assertIsNone(run._PRIVATE_SANDBOX_SESSION)
+            self.assertIsNone(runtime._PRIVATE_SANDBOX_SESSION)
+            self.assertEqual(json.loads(journal.read_text())["State"],"CLEARED")
+
     def test_standalone_controls_engine_change_preserves_intent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
