@@ -21,12 +21,71 @@ function Assert-PackagePath([string]$Path){
         try{$attributes=[IO.File]::GetAttributes($cursor)}
         catch [IO.FileNotFoundException]{$attributes=$null}
         catch [IO.DirectoryNotFoundException]{$attributes=$null}
-        if ($null -ne $attributes -and ($attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'PACKAGE: linked path refused.'}
+        if ($null -ne $attributes -and ($attributes -band [IO.FileAttributes]::ReparsePoint)){throw "PACKAGE: linked path refused: $cursor"}
         $parent=[IO.Path]::GetDirectoryName($cursor)
         if (!$parent -or $parent -eq $cursor){break}
         $cursor=$parent
     }
     $full
+}
+function Assert-PackageExecutable([string]$Path,[string]$Name){
+    if (!$Path -or ![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFileName($Path) -ine $Name){
+        throw "PACKAGE: provide one absolute $Name path, not an alias or a list."
+    }
+    $resolved=Assert-PackagePath $Path
+    if (![IO.File]::Exists($resolved)){throw "PACKAGE: executable not found: $resolved"}
+    $resolved
+}
+function Get-PackageApplicationPaths([string]$Name){
+    foreach($command in @(Get-Command $Name -CommandType Application -All -ErrorAction SilentlyContinue)){
+        if ($command.Source -is [string] -and $command.Source){$command.Source}
+    }
+}
+function Get-PackageRegisteredPythonPaths {
+    # Listing registered runtimes never asks the launcher to install one.
+    # Do not execute WindowsApps reparse-point aliases.
+    foreach($launcher in @(Get-PackageApplicationPaths 'py.exe')){
+        try{$launcherPath=Assert-PackageExecutable $launcher 'py.exe'}catch{continue}
+        try{
+            $lines=@(& $launcherPath -0p 2>$null)
+            if ($LASTEXITCODE -ne 0){continue}
+            foreach($line in $lines){
+                if ($line -is [string] -and $line -match '^\s*-(?:V:)?3\.11(?:-[^\s]+)?\s+\*?\s*(?<exe>[A-Za-z]:\\.*\\python\.exe)\s*$'){
+                    $Matches.exe.Trim()
+                }
+            }
+        }catch{continue}
+    }
+}
+function Test-PackagePython311([string]$Executable){
+    try{
+        $pythonVersion=@(& $Executable -I -c 'import sys; print(".".join(map(str, sys.version_info[:2])))' 2>$null)
+        $LASTEXITCODE -eq 0 -and $pythonVersion.Count -eq 1 -and $pythonVersion[0] -ceq '3.11'
+    }catch{$false}
+}
+function Resolve-PackagePython311 {
+    param([string]$Requested,
+        [string[]]$RegisteredPaths=@(Get-PackageRegisteredPythonPaths),
+        [string[]]$PathCandidates=@(Get-PackageApplicationPaths 'python.exe'),
+        [scriptblock]$VersionProbe={param($exePath) Test-PackagePython311 $exePath})
+    if ($Requested){
+        $candidate=Assert-PackageExecutable $Requested 'python.exe'
+        if (!(& $VersionProbe $candidate)){throw "PACKAGE: Python 3.11.x required; incompatible interpreter: $candidate"}
+        return $candidate
+    }
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($entry in @($RegisteredPaths)+@($PathCandidates)){
+        try{$candidate=Assert-PackageExecutable $entry 'python.exe'}catch{continue}
+        if ($seen.Add($candidate) -and (& $VersionProbe $candidate)){return $candidate}
+    }
+    throw 'PACKAGE: Python 3.11.x must be pre-installed. Run winget install --id Python.Python.3.11 --exact, reopen PowerShell, then retry. Other Python versions can remain installed. Alternatively supply -Python with the absolute Python 3.11 python.exe path.'
+}
+function Resolve-PackageOllama([string]$Requested){
+    if ($Requested){return (Assert-PackageExecutable $Requested 'ollama.exe')}
+    foreach($entry in @(Get-PackageApplicationPaths 'ollama.exe')){
+        try{return (Assert-PackageExecutable $entry 'ollama.exe')}catch{continue}
+    }
+    throw 'PACKAGE: Ollama 0.40.21 must be pre-installed. Supply -OllamaExecutable with the absolute executable path if necessary.'
 }
 function Get-PackageEntryBytes($Entry,[long]$Max){
     if (!$Entry -or $Entry.Length -gt $Max -or $Entry.Length -lt 0){throw 'PACKAGE: invalid entry length.'}
@@ -135,21 +194,17 @@ try {
         $env:PIP_CACHE_DIR=Join-Path $root 'pip-cache'
         $null=[IO.Directory]::CreateDirectory($temp)
         $env:TEMP=$temp;$env:TMP=$temp
-        if (!$OllamaExecutable -and !$PrepareOnly){
-            $OllamaExecutable=(Get-Command ollama.exe -CommandType Application -ErrorAction Stop).Source
-        }
+        if (!$PrepareOnly){$OllamaExecutable=Resolve-PackageOllama $OllamaExecutable}
+        if ($CheckOnly -and ![IO.File]::Exists($venvPython)){throw 'PACKAGE: Python 3.11.x must be pre-installed; run -PrepareOnly first to create the dedicated environment.'}
         if (!$CheckOnly){
             if (![IO.File]::Exists($venvPython)){
-                if (!$Python){$Python=(Get-Command python.exe -CommandType Application -ErrorAction Stop).Source}
-                $Python=Assert-PackagePath $Python
-                & $Python -c 'import sys; assert sys.version_info[:2]==(3,11), "Python 3.11 required"'
-                if ($LASTEXITCODE){throw 'PACKAGE: Python 3.11 required.'}
+                $Python=Resolve-PackagePython311 -Requested $Python
+                Write-Host "Preparing Python 3.11 environment with $Python"
                 if ([IO.Directory]::Exists($venv)){throw 'PACKAGE: incomplete existing virtual environment; inspect before retry.'}
                 & $Python -m venv $venv
                 if ($LASTEXITCODE){throw 'PACKAGE: virtual environment preparation failed.'}
             }
-            & $venvPython -c 'import sys; assert sys.version_info[:2]==(3,11)'
-            if ($LASTEXITCODE){throw 'PACKAGE: incompatible existing virtual environment.'}
+            if (!(Test-PackagePython311 $venvPython)){throw 'PACKAGE: incompatible existing virtual environment; Python 3.11.x required.'}
             & $venvPython -c 'import importlib.metadata as m; assert m.version("evalplus")=="0.3.1" and m.version("datasets")=="3.2.0"'
             if ($LASTEXITCODE){
                 & $venvPython -m pip install --disable-pip-version-check evalplus==0.3.1 datasets==3.2.0

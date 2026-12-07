@@ -72,6 +72,8 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          & $pwsh -NoProfile -NonInteractive -File tests/Package.Prerequisites.Tests.ps1
+          if ($LASTEXITCODE -ne 0) {throw 'Portable prerequisite regression failed'}
           $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
           $null=New-Item -ItemType Directory -Path $dir
           $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'

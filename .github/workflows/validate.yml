@@ -240,3 +240,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version automatic review tests failed' }
           & $exe -NoProfile -File tests/Adaptive.AutoInputs.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version automatic input tests failed' }
+          & $exe -NoProfile -File tests/Package.Prerequisites.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version package prerequisite tests failed' }
