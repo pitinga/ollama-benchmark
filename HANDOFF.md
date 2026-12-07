@@ -9,18 +9,18 @@
 
 ## Current implementation checkpoint — 2026-12-06
 
-Active development: [Draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), branch `feature/v3.8-adaptive`. Code through `73dc2bd` (87 commits in PR before this documentation update). Historical notes below are chronological, not the current readiness state.
+Active development: [Draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), branch `feature/v3.8-adaptive`. Code through `c92efb9`. Historical notes below are chronological; this is the current readiness state.
 
 | Area | Current evidence | Remaining gate |
 |---|---|---|
 | Conditional Q5_K_M | Previous complete CI passed | Actual notebook inference and real registry counterpart availability |
-| Embedded MTP | Previous complete CI passed | Measured speed, effective cache and acceptance on notebook |
-| Additional hybrid geometry | Granite Hybrid, Jamba, Nemotron-H and Nemotron-H-MoE implementation; [CI 47719912875](https://github.com/pitinga/ollama-benchmark/actions/runs/47719912875) passed | Real geometry/runtime allocation; no new MTP authorization inferred |
-| External draft / EAGLE3 | Bounded dual-prefix preflight and memory diagnostics; [CI 47720121670](https://github.com/pitinga/ollama-benchmark/actions/runs/47720121670) passed | Installed dual-blob verification, actual draft-path/effective runner evidence, per-rung admission and exact replay. CanStage and CanExecute remain false. |
-| SWE 105 cases | Reusable JUnit/Jest report adapters, control rejection journal, Windows/Linux units and actual pytest synthetic Docker contract passed in [47720440623](https://github.com/pitinga/ollama-benchmark/actions/runs/47720440623) | All actual repository-specific images, dependency recipes, reviewed contexts and base/reference controls; no claim of 105 verified tasks |
-| Latest integration | [47720440424](https://github.com/pitinga/ollama-benchmark/actions/runs/47720440424) and remaining functional jobs still running at checkpoint | Complete CI, audit, final Copilot review, physical validation and release |
+| Embedded MTP | Previous complete CI passed; functional broker now requires fresh per-answer activity | Actual measured speed, effective cache and acceptance on notebook |
+| Additional hybrid geometry | Granite Hybrid, Jamba, Nemotron-H and Nemotron-H-MoE; [CI 47719912875](https://github.com/pitinga/ollama-benchmark/actions/runs/47719912875) passed | Real geometry/runtime allocation |
+| External draft / EAGLE3 | Dual-blob, per-rung memory and runner evidence CIs [47722494614](https://github.com/pitinga/ollama-benchmark/actions/runs/47722494614) and [47722886291](https://github.com/pitinga/ollama-benchmark/actions/runs/47722886291) passed. Experimental automatic reviewed staging, private ladder and quality replay wired; [integration CI 47723134583](https://github.com/pitinga/ollama-benchmark/actions/runs/47723134583) passed. Latest expanded controls [47723392168](https://github.com/pitinga/ollama-benchmark/actions/runs/47723392168) pending at checkpoint. | Actual registry pairs, exact real runner logs, hardware allocation, performance and quality replay. Q5 external, sharded and external MTP not admitted. Raw preflight does not authorize download; separate review and full local verification required. |
+| SWE 105 cases | Actual pinned catalog 563 normalized candidates (69/98/100/113 PolyBench and 49/84/50 Multi-SWE); JUnit/Jest adapters, synthetic Docker controls, verified-control journal; deterministic preparation queue selects only missing slots without gold. [New real selection CI 47723604914](https://github.com/pitinga/ollama-benchmark/actions/runs/47723604914) pending. | Repository-specific images/dependencies, reviewed contexts and exact base/reference controls for all 105; zero new real verified controls claimed. |
+| Integration | Prior full PowerShell and all six functional jobs 47720440424 / 47720440623 passed. Latest external expanded Python unit jobs on Windows/Linux 47723392164 passed. | Latest full CI, final audit/Copilot, physical validation and release. |
 
-Keep the original 1 GiB reserve, 0.5 GiB emergency threshold, 2K-to-64K ladder and 5/10 tokens/s gates. No exhaustive mode or Go migration. No merge/release. Do not conflate successful synthetic tests with physical performance.
+Preserve 1 GiB RAM reserve, 0.5 GiB emergency threshold, 2K-to-64K ladder, 5/10 tokens/s gates, dynamic storage and historical results. No exhaustive mode, Go migration, merge or release. Synthetic CI success is not hardware homologation.
 
 ## V3.8 development checkpoint — 2026-12-06
 
