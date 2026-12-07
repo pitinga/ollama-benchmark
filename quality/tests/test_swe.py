@@ -78,13 +78,21 @@ class SWETests(unittest.TestCase):
     def test_preflight_requires_baseline_transition_not_just_fail(self):
         task=normalized()
         with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
-                patch.object(run,"evaluate",side_effect=[{"status":"FAIL","baseline_ok":False}]):
+                patch.object(run,"evaluate",side_effect=[{"status":"FAIL","baseline_ok":False,"expected_tests":2,"passed_tests":1}]):
             with self.assertRaises(run.InfrastructureError):
                 verify_swe.verify_task(task)
         with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
-                patch.object(run,"evaluate",side_effect=[{"status":"FAIL","baseline_ok":True},{"status":"PASS"}]):
+                patch.object(run,"evaluate",side_effect=[{"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1},{"status":"PASS","baseline_ok":False,"expected_tests":2,"passed_tests":2}]):
             verified=verify_swe.verify_task(task)
             swe.validate(verified)
+            self.assertEqual(verified["controls"]["expected_tests"],2)
+            self.assertEqual(verified["controls"]["base_passed_tests"],1)
+            self.assertEqual(verified["controls"]["reference_passed_tests"],2)
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
+                patch.object(run,"evaluate",side_effect=[
+                    {"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1},{"status":"PASS"}]):
+            with self.assertRaises(run.InfrastructureError):
+                verify_swe.verify_task(normalized())
 
     def test_swe_result_arithmetic_is_fail_closed(self):
         task=normalized()
@@ -172,7 +180,7 @@ class SWETests(unittest.TestCase):
         idle=unittest.mock.Mock()
         with patch.object(swe,"inspect_image"),patch.object(run,"require_idle") as local_idle, \
                 patch.object(run,"require_memory"),patch.object(run,"evaluate",side_effect=[
-                    {"status":"FAIL","baseline_ok":True},{"status":"PASS"}]):
+                    {"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1},{"status":"PASS","baseline_ok":False,"expected_tests":2,"passed_tests":2}]):
             verify_swe.verify_task(task,idle_check=idle)
             idle.assert_called_once()
             local_idle.assert_not_called()
