@@ -172,3 +172,11 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertNotIn("/opt/quality-m2",dockerfile)
             self.assertIn("USER 65534:65534",dockerfile)
             self.assertEqual(json.loads((context/"recipe.json").read_text())["report_format"],"pytest-junit")
+
+    def test_rocketmq_explicit_non_skipping_test_flags(self):
+        for ident in ("apache__rocketmq-1636","apache__rocketmq-7964"):
+            argv=reviewed.REVIEWS[ident]["argv"]
+            self.assertIn("-Dmaven.test.skip=false",argv)
+            self.assertIn("-DskipTests=false",argv)
+            self.assertIn("-Dsurefire.skipAfterFailureCount=0",argv)
+            self.assertNotIn("-Dmaven.test.failure.ignore=true",argv)

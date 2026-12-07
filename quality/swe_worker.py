@@ -160,11 +160,30 @@ def protected_fingerprints(root, paths):
         evidence[name]=(before.st_size,stat.S_IMODE(before.st_mode),digest.hexdigest())
     return evidence
 
-def apply(root, patch):
+def test_patch_diagnostic(raw):
+    """Classify a trusted dataset test-patch failure without emitting its contents."""
+    message=raw[:64*1024].lower()
+    if b"already exists" in message:
+        return "SWE_TEST_PATCH_TARGET_EXISTS"
+    if b"no such file or directory" in message or b"does not exist" in message:
+        return "SWE_TEST_PATCH_TARGET_MISSING"
+    if b"corrupt patch" in message or b"unrecognized input" in message:
+        return "SWE_TEST_PATCH_FORMAT"
+    if b"patch does not apply" in message or b"patch failed" in message:
+        return "SWE_TEST_PATCH_CONTEXT_MISMATCH"
+    if b"permission denied" in message:
+        return "SWE_TEST_PATCH_PERMISSION"
+    return "SWE_TEST_PATCH_FAILED"
+
+def apply(root,patch, trusted_test=False):
     for opts in (["--check"],[]):
         result=subprocess.run(["git","apply","--whitespace=nowarn",*opts,"-"],cwd=root,input=patch.encode(),
-                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE if trusted_test else subprocess.DEVNULL,
+                              timeout=20,check=False)
         if result.returncode:
+            if trusted_test:
+                raise HarnessError(test_patch_diagnostic(result.stderr or b""))
             return False
     return True
 
@@ -195,7 +214,7 @@ def evaluate(payload):
                 raise HarnessError("SWE_CONTEXT_MISMATCH")
         test_patch=task["test_patch"]
         protected=paths_in_patch(root,test_patch)
-        if not apply(root,test_patch):
+        if not apply(root,test_patch,trusted_test=True):
             raise HarnessError("SWE_TEST_PATCH_FAILED")
         protected_before=protected_fingerprints(root,protected)
         if patch.strip():
@@ -227,7 +246,13 @@ def evaluate(payload):
                         31:"SWE_TOOL_CONFIGURATION",32:"SWE_COMPILATION_FAILED",
                         33:"SWE_NO_TESTS_DISCOVERED",34:"SWE_RUNTIME_INCOMPATIBLE",
                         35:"SWE_TIMEZONE_PREREQUISITE_FAILED",36:"SWE_COMMAND_EXIT_UNEXPECTED",
-                        37:"SWE_COMMAND_OUTPUT_UNCLOSED"}.get(
+                        37:"SWE_COMMAND_OUTPUT_UNCLOSED",
+                        38:"SWE_REPORT_DUPLICATE_JSON",39:"SWE_JEST_ASSERTION_SCHEMA",
+                        40:"SWE_JEST_REPORT_PATH",41:"SWE_JEST_DUPLICATE_SUITE",
+                        42:"SWE_JEST_STATUS_CONFLICT",43:"SWE_JEST_SUITE_NOT_EXECUTED",
+                        44:"SWE_JEST_CONFLICTING_OUTCOMES",45:"SWE_REPORT_AGGREGATE_BUDGET",
+                        46:"SWE_MAVEN_SYMBOL_UNRESOLVED",47:"SWE_JAVA_COMPILER_INCOMPATIBLE",
+                        48:"SWE_NATIVE_BUILD_EXECUTION_BLOCKED",49:"SWE_TEST_EXECUTION_SKIPPED"}.get(
                             proc.returncode,"SWE_RECIPE_RUNNER_FAILED")
             raise HarnessError(diagnostic)
         if not output.is_file() or output.is_symlink() or output.stat().st_size>16*1024**2:

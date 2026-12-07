@@ -112,3 +112,22 @@ class SnapshotTests(unittest.TestCase):
             (root/"alias").symlink_to(root/"real",target_is_directory=True)
             self.assertTrue(worker.regular_source(root,"real/a.py"))
             self.assertFalse(worker.regular_source(root,"alias/a.py"))
+
+    def test_trusted_test_patch_diagnostic_does_not_relax_patch(self):
+        from unittest.mock import patch
+        import subprocess
+        failures=[(b"error: private.java: already exists in working directory","SWE_TEST_PATCH_TARGET_EXISTS"),
+                  (b"error: private.java: No such file or directory","SWE_TEST_PATCH_TARGET_MISSING"),
+                  (b"error: corrupt patch at line 4","SWE_TEST_PATCH_FORMAT"),
+                  (b"error: patch failed: private.java:10","SWE_TEST_PATCH_CONTEXT_MISMATCH"),
+                  (b"permission denied","SWE_TEST_PATCH_PERMISSION")]
+        with tempfile.TemporaryDirectory() as temp:
+            for stderr,code in failures:
+                reply=subprocess.CompletedProcess([],1,stderr=stderr)
+                with patch.object(worker.subprocess,"run",return_value=reply) as run:
+                    with self.assertRaisesRegex(worker.HarnessError,code):
+                        worker.apply(Path(temp),"patch",trusted_test=True)
+                    self.assertEqual(run.call_count,1)
+                    self.assertIn("--check",run.call_args.args[0])
+                with patch.object(worker.subprocess,"run",return_value=reply):
+                    self.assertFalse(worker.apply(Path(temp),"patch"))

@@ -28,6 +28,10 @@ class RecipeFailure(ValueError):
 # Diagnostic categories only: never return raw candidate command output.
 MAX_DIAGNOSTIC_BYTES=64*1024
 DIAGNOSTIC_PATTERNS=(
+    (46,rb"cannot find symbol|package [a-z0-9_.$]+ does not exist"),
+    (47,rb"invalid target release|release version [0-9]+ not supported|source option [0-9]+ is no longer supported|target option [0-9]+ is no longer supported|inaccessibleobjectexception|illegalaccesserror"),
+    (48,rb"protoc.{0,120}(?:permission denied|cannot execute|error=13)|cannot run program.{0,200}(?:protoc|exec).{0,100}permission denied"),
+    (49,rb"tests are skipped|skipping execution of surefire|not executing tests"),
     (34,rb"unsupported class file major version|unsupportedclassversionerror|unsupported engine|requires node(?:\.js)? version|unsupported node"),
     (30,rb"permission denied|eacces|erofs|read.only file system"),
     (29,rb"cannot find module|module_not_found|could not resolve dependencies|could not find artifact|non.resolvable parent pom|cannot access .{0,200} in offline mode|plugin.{0,200}could not be resolved|modulenotfounderror|no module named"),
@@ -47,6 +51,7 @@ def command_result(argv,cwd,env,timeout):
                           stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     tail=bytearray()
     failures=[]
+    categories=set()
     def drain():
         try:
             while True:
@@ -54,6 +59,12 @@ def command_result(argv,cwd,env,timeout):
                 if not chunk:
                     return
                 tail.extend(chunk)
+                # Scan while draining, not only the final Maven summary.
+                # Keep bounded categories, never unbounded log content.
+                lower=bytes(tail[-(len(chunk)+256):]).lower()
+                for code,pattern in DIAGNOSTIC_PATTERNS:
+                    if re.search(pattern,lower):
+                        categories.add(code)
                 if len(tail)>MAX_DIAGNOSTIC_BYTES:
                     del tail[:-MAX_DIAGNOSTIC_BYTES]
         except OSError:
@@ -71,12 +82,15 @@ def command_result(argv,cwd,env,timeout):
             proc.stdout.close()
     if reader.is_alive() or failures:
         raise RecipeFailure("Reviewed command output did not close",37)
-    return SimpleNamespace(returncode=proc.returncode,
-                           diagnostic=diagnostic_code(bytes(tail)) if proc.returncode else 0)
+    last=diagnostic_code(bytes(tail))
+    categories.add(last)
+    diagnostic=next((code for code,_ in DIAGNOSTIC_PATTERNS
+                     if code in categories and (proc.returncode or code==49)),0)
+    return SimpleNamespace(returncode=proc.returncode,diagnostic=diagnostic)
 
 def failure_code(result,default):
     code=getattr(result,"diagnostic",0)
-    return code if result.returncode and code in (29,30,31,32,33,34) else default
+    return code if code in (29,30,31,32,33,34,46,47,48,49) and (result.returncode or code==49) else default
 
 def no_duplicates(pairs):
     result = {}
@@ -185,8 +199,10 @@ def execute(recipe, root):
     try:
         rows=swe_results.merge(reports,recipe["report_format"],root,
                                allow_identical_repeats=recipe.get("layout")=="dayjs")
-    except (ValueError, OSError, TypeError, KeyError, SyntaxError) as exc:
-        raise RecipeFailure("Malformed test reports", 25) from exc
+    except swe_results.ReportContractError as exc:
+        raise RecipeFailure("Invalid reviewed report contract",exc.code) from exc
+    except (ValueError,OSError,TypeError,KeyError,SyntaxError) as exc:
+        raise RecipeFailure("Malformed test reports",25) from exc
     try:
         normalized = swe_results.normalize(rows, recipe["test_ids"], exit_code)
     except ValueError as exc:

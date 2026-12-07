@@ -133,6 +133,39 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"Duplicate JSON"):
             results.jest(self.report,self.root,leaf=True)
 
+    def test_dayjs_same_leaf_title_matches_upstream_set_semantics(self):
+        data={"testResults":[{"name":str(self.root/"test/repeat.test.js"),
+            "status":"passed","assertionResults":[
+                {"title":"works","fullName":"group one works","status":"passed"},
+                {"title":"works","fullName":"group two works","status":"passed"}]}]}
+        expected={results.raw_id("test/repeat.test.js"):"PASS",
+                  results.raw_id("test/repeat.test.js","works"):"PASS"}
+        self.assertEqual(results.jest(self.put(json.dumps(data)),self.root,leaf=True),expected)
+        data["testResults"][0]["status"]="failed"
+        data["testResults"][0]["assertionResults"][1]["status"]="failed"
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,44)
+        data["testResults"][0]["assertionResults"]=[]
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,43)
+        data["testResults"][0]["assertionResults"]=[{"title":"works","status":"failed"}]
+        data["testResults"].append(dict(data["testResults"][0]))
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,41)
+
+    def test_command_diagnostic_survives_long_later_output(self):
+        import os
+        process=runner.command_result([sys.executable,"-c",
+            "print('cannot find symbol'); print('x'*200000); raise SystemExit(1)"],
+            self.root,os.environ.copy(),10)
+        self.assertEqual(process.diagnostic,46)
+        self.assertEqual(runner.diagnostic_code(b"invalid target release: 8"),47)
+        self.assertEqual(runner.diagnostic_code(b"protoc permission denied"),48)
+        self.assertEqual(runner.diagnostic_code(b"Tests are skipped"),49)
+
     def test_dayjs_phase_contract_and_timeout_budget(self):
         recipe={"schema":1,"layout":"dayjs","argv":list(runner.DAYJS_ARGV),
                 "report_format":"jest-leaf","report_globs":list(runner.DAYJS_REPORTS),

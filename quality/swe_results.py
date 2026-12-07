@@ -7,6 +7,12 @@ import xml.etree.ElementTree as ET
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TESTS = 25000
 
+class ReportContractError(ValueError):
+    """Fixed failure code; no raw report content or test names."""
+    def __init__(self,message,code):
+        super().__init__(message)
+        self.code=code
+
 def read_report(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > MAX_BYTES:
@@ -21,7 +27,7 @@ def no_duplicates(pairs):
     value={}
     for key,item in pairs:
         if key in value:
-            raise ValueError("Duplicate JSON key in test evidence")
+            raise ReportContractError("Duplicate JSON key in test evidence",38)
         value[key]=item
     return value
 
@@ -119,31 +125,55 @@ def jest(path, root, leaf=False):
     rows = {}
     statuses = {"passed": "PASS", "failed": "FAIL", "pending": "SKIP",
                 "skipped": "SKIP", "disabled": "SKIP", "todo": "SKIP"}
+    seen_suites=set()
+    assertion_count=0
     for suite in data["testResults"]:
-        name = relative_report_name(suite.get("name"), root)
-        assertions = suite.get("assertionResults")
+        if not isinstance(suite,dict):
+            raise ReportContractError("Invalid Jest suite object",39)
+        try:
+            name=relative_report_name(suite.get("name"),root)
+        except (ValueError,OSError) as exc:
+            raise ReportContractError("Jest report path outside checkout",40) from exc
+        if name in seen_suites or len(seen_suites)>=MAX_TESTS:
+            raise ReportContractError("Duplicate Jest suite",41)
+        seen_suites.add(name)
+        assertions=suite.get("assertionResults")
         if not isinstance(assertions, list):
-            raise ValueError("Invalid Jest assertions")
+            raise ReportContractError("Invalid Jest assertions",39)
         if leaf:
             # Multi-SWE-Bench Day.js parser records both suite status and
             # the verbose reporter's leaf title; it ignores skipped tests.
             suite_state=statuses.get(suite.get("status"))
             if suite_state not in ("PASS","FAIL"):
-                raise ValueError("Invalid Jest suite status")
-            if (not assertions and suite_state!="FAIL"):
-                raise ValueError("Successful Jest suite without assertions")
+                raise ReportContractError("Invalid Jest suite status",42)
+            if not assertions:
+                # A load/transform/setup failure is not a scored test.
+                raise ReportContractError("Jest suite did not execute assertions",43)
             add(rows,raw_id(name),suite_state)
         elif not assertions:
             raise ValueError("Jest suite produced no assertions")
         for test in assertions:
-            state = statuses.get(test.get("status"))
+            assertion_count+=1
+            if assertion_count>MAX_TESTS or not isinstance(test,dict):
+                raise ReportContractError("Invalid Jest assertion object or count",39)
+            if not isinstance(test.get("status"),str):
+                raise ReportContractError("Invalid Jest assertion status",42)
+            state=statuses.get(test.get("status"))
             if state is None:
-                raise ValueError("Unknown Jest assertion status")
+                raise ReportContractError("Unknown Jest assertion status",42)
             if leaf and state=="SKIP":
                 continue
             if leaf and state=="FAIL" and suite_state!="FAIL":
-                raise ValueError("Jest assertion contradicts suite status")
-            add(rows, raw_id(name, test.get("title" if leaf else "fullName")), state)
+                raise ReportContractError("Jest assertion contradicts suite status",42)
+            ident=raw_id(name,test.get("title" if leaf else "fullName"))
+            if leaf and ident in rows:
+                # The upstream Day.js verbose parser stores sets of
+                # file:leaf-title IDs; nested describes may repeat a title.
+                # Only collapse identical outcomes. Ambiguity never passes.
+                if rows[ident]!=state:
+                    raise ReportContractError("Conflicting repeated Jest leaf outcomes",44)
+                continue
+            add(rows,ident,state)
     if not rows:
         raise ValueError("No Jest assertions")
     return rows
@@ -154,7 +184,7 @@ def merge(reports, kind, root, allow_identical_repeats=False):
     for report in reports:
         total += report.stat().st_size
         if total > MAX_BYTES:
-            raise ValueError("Aggregate report budget exceeded")
+            raise ReportContractError("Aggregate report budget exceeded",45)
         if kind not in ("junit","pytest-junit","jest","jest-leaf"):
             raise ValueError("Unknown test report format")
         if kind=="junit":
@@ -166,7 +196,7 @@ def merge(reports, kind, root, allow_identical_repeats=False):
         for name,status in parsed.items():
             if allow_identical_repeats and name in rows:
                 if rows[name]!=status:
-                    raise ValueError("Conflicting test states across reviewed phases")
+                    raise ReportContractError("Conflicting test states across reviewed phases",44)
                 continue
             add(rows,name,status)
     return rows
