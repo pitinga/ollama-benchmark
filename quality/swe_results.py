@@ -188,8 +188,14 @@ def jest(path, root, leaf=False):
             title=test.get("title" if leaf else "fullName")
             # Upstream's verbose regex cannot identify an empty leaf title.
             # Count it for suite/exit consistency, but never manufacture an ID.
-            if leaf and isinstance(title,str) and not title.strip():
-                continue
+            if leaf and isinstance(title,str):
+                # The original verbose parser works line-by-line. Extremely
+                # long parameterized titles cannot match any pinned ID
+                # (catalog limit 2000 chars); they remain represented by the
+                # suite outcome and actual exit status, not invented leaf IDs.
+                # Do not reject the entire suite over an unscorable extra.
+                if not title.strip() or len(title)>4096:
+                    continue
             try:
                 ident=raw_id(name,title)
             except ValueError as exc:

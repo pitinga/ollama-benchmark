@@ -59,7 +59,7 @@ function Get-AdaptiveRegistryMetadataBlob {
 }
 function ConvertFrom-AdaptiveRemoteConfig {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)]$Manifest,[Parameter(Mandatory)][byte[]]$Config,
-        [Parameter(Mandatory)][string]$OllamaVersion)
+        [Parameter(Mandatory)][string]$OllamaVersion,$LegacyCompletionReview)
     if ($Config.Length -ne $Manifest.ConfigBytes -or (Get-AdaptiveSha256 $Config) -cne $Manifest.ConfigDigest) {throw 'METADATA: configuration digest mismatch.'}
     $data=[Text.UTF8Encoding]::new($false,$true).GetString($Config)|ConvertFrom-Json -AsHashtable
     if ($data -isnot [Collections.IDictionary]) {throw 'METADATA: invalid configuration.'}
@@ -79,7 +79,26 @@ function ConvertFrom-AdaptiveRemoteConfig {
     $row.Requires=$data.requires
     $row.ConfigCapabilities=@($data.capabilities|Where-Object {$_ -is [string]})
     $row.TextGeneration=$null
-    if ($data.capabilities -is [array] -or $data.capabilities -is [Collections.IList]) {$row.TextGeneration=('completion' -cin $data.capabilities)}
+    $row.CapabilityEvidence='MISSING_OR_INVALID_CONFIG'
+    if ($data.capabilities -is [array] -or $data.capabilities -is [Collections.IList]) {
+        $row.TextGeneration=('completion' -cin $data.capabilities)
+        $row.CapabilityEvidence='EXPLICIT_CONFIG'
+    } elseif (!$data.Contains('capabilities') -and $LegacyCompletionReview) {
+        # An independently reviewed, immutable legacy model may have no
+        # capabilities field. Never infer completion from architecture or
+        # a tag. The review is explicit, exact-name/config/manifest bound,
+        # and still requires license/geometry/full-blob checks and /api/show
+        # confirmation before any model is loaded.
+        if ($LegacyCompletionReview.Name -ceq $row.Name -and
+            $LegacyCompletionReview.ManifestDigest -ceq $Manifest.Digest -and
+            $LegacyCompletionReview.ConfigDigest -ceq $Manifest.ConfigDigest -and
+            $LegacyCompletionReview.Source -ceq "https://ollama.com/library/$($row.Name)" -and
+            $LegacyCompletionReview.CompletionReviewed -eq $true) {
+            $row.TextGeneration=$true
+            $row.CapabilityEvidence='EXPLICIT_IMMUTABLE_LEGACY_REVIEW'
+            $row.LegacyCompletionReview=$LegacyCompletionReview
+        }
+    }
     $row.Locality='UNVERIFIED'
     $row.LicenseStatus='REVIEW_REQUIRED'
     $row.Status='REMOTE_METADATA_REQUIRED'
@@ -108,7 +127,7 @@ function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,5000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
-        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until})
+        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -140,17 +159,22 @@ function Get-AdaptiveRemoteCatalog {
             if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
             if ($attempts -ge $MaximumManifests -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)) {$rows.Add($row);continue}
             $attempts++;$row.MetadataAttempted=$true
+            $metadataPhase='MANIFEST'
             try {
                 $manifest=& $ManifestFetcher $row.Family $row.Tag $Deadline
                 if (!(ConvertTo-AdaptiveDigest $manifest.Digest) -or $manifest.SizeBytes -le 0) {throw 'METADATA: invalid manifest evidence.'}
                 $row.Digest=$manifest.Digest;$row.SizeBytes=$manifest.SizeBytes
                 $row.ConfigDigest=$manifest.ConfigDigest;$row.LicenseDigests=@($manifest.LicenseDigests)
                 if (!$manifest.HasLocalWeightLayer) {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
+                $metadataPhase='CONFIG_DESCRIPTOR'
                 $config=@($manifest.Descriptors|Where-Object {$_.Digest -ceq $manifest.ConfigDigest -and $_.MediaType -ceq 'application/vnd.docker.container.image.v1+json'})
                 if ($config.Count -ne 1) {throw 'METADATA: missing exact config descriptor.'}
+                $metadataPhase='CONFIG_FETCH'
                 $bytes=& $BlobFetcher $row.Family $config[0] $Deadline
-                $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion
+                $metadataPhase='CONFIG_VALIDATE'
+                $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview
                 if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
+                    $metadataPhase='LICENSE_FETCH'
                     $licenses=[Collections.Generic.List[object]]::new()
                     foreach($licenseDescriptor in @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First 4)) {
                         if (!$licenseCache.Contains($licenseDescriptor.Digest)) {
@@ -167,7 +191,7 @@ function Get-AdaptiveRemoteCatalog {
                     $row.LicenseEvidence=$licenses.ToArray()
                 }
             } catch {
-                $row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataIssue='REGISTRY_METADATA_UNAVAILABLE_OR_INVALID'
+                $row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataIssue='REGISTRY_'+$metadataPhase+'_UNAVAILABLE_OR_INVALID'
             }
             $rows.Add($row)
         }

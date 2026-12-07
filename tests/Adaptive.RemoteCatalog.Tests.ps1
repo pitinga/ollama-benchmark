@@ -51,4 +51,29 @@ try {
     Assert-Throws {Read-AdaptiveRemoteCatalog $path ('d'*64) '0.40.21'} 'wrong digest'
     Assert-Throws {Read-AdaptiveRemoteCatalog $path $sha '0.39.0'} 'wrong server version'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+# Legacy review is explicit and bound to the exact immutable config and
+# manifest. Missing or malformed capabilities are never inferred by default.
+$legacy=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='llama';model_type='135M';file_type='Q2_K'}
+$lm=@{Digest=('e'*64);SizeBytes=88MB;HasLocalWeightLayer=$true;ConfigDigest=(Get-AdaptiveSha256 $legacy);ConfigBytes=$legacy.Length;LicenseDigests=@($ld)}
+$lc=@{Name='smollm2:135m-instruct-q2_K';Family='smollm2';Tag='135m-instruct-q2_K'}
+$lr=@{Name=$lc.Name;ManifestDigest=$lm.Digest;ConfigDigest=$lm.ConfigDigest;Source="https://ollama.com/library/$($lc.Name)";CompletionReviewed=$true}
+Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21').Status 'REMOTE_METADATA_REQUIRED' 'no inferred legacy capabilities'
+$reviewed=ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $lr
+Assert-Equal $reviewed.Status 'REMOTE_REVIEW_REQUIRED' 'explicit legacy review metadata only'
+Assert-Equal $reviewed.CapabilityEvidence 'EXPLICIT_IMMUTABLE_LEGACY_REVIEW' 'record legacy provenance'
+$wrong=@{}+$lr;$wrong.ManifestDigest='f'*64
+Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $wrong).Status 'REMOTE_METADATA_REQUIRED' 'wrong manifest refused'
+foreach($caps in @(@{capabilities=@('embedding')},@{capabilities='completion'},@{remote_host='https://example.com'})){
+    $payload=@{model_format='gguf';model_family='llama';model_type='135M';file_type='Q2_K'}+$caps
+    $bytes=Get-AdaptiveJsonBytes $payload
+    $newManifest=@{}+$lm;$newManifest.ConfigDigest=Get-AdaptiveSha256 $bytes;$newManifest.ConfigBytes=$bytes.Length
+    $newReview=@{}+$lr;$newReview.ConfigDigest=$newManifest.ConfigDigest
+    $row=ConvertFrom-AdaptiveRemoteConfig $lc $newManifest $bytes '0.40.21' $newReview
+    Assert-Equal ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') $false 'explicit review cannot override declared incompatible capability'
+}
+$single=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c)}
+$bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {throw 'private url'} 
+Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_MANIFEST_UNAVAILABLE_OR_INVALID' 'manifest category without raw exception'
+$bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$manifest} -BlobFetcher {throw 'private url'}
+Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_CONFIG_FETCH_UNAVAILABLE_OR_INVALID' 'config category without raw exception'
 Write-Host 'Remote metadata and merge tests passed.'

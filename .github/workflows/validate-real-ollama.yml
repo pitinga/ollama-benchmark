@@ -52,10 +52,12 @@ jobs:
           $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
           & $pwsh -NoProfile -NonInteractive -File tests/Adaptive.RealOllama.Tests.ps1 -OllamaExecutable $ollama
           if ($LASTEXITCODE -ne 0) {throw "Real Ollama integration failed: $LASTEXITCODE"}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: real-ollama-ci-receipt
-          path: ${{ runner.temp }}/real-ollama-ci-receipt.json
+          path: |
+            ${{ runner.temp }}/real-ollama-ci-receipt.json
+            ${{ runner.temp }}/real-ollama-ci-diagnostics.json
           if-no-files-found: warn
           retention-days: 7

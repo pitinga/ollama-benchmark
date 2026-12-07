@@ -30,11 +30,25 @@ try {
     $family='smollm2';$tag='135m-instruct-q2_K'
     $discovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
         Candidates=@(@{Family=$family;Tag=$tag;Name="$($family):$tag"})}
-    $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' $deadline -MaximumManifests 1
+    # Public Ollama page independently identifies this exact manifest as
+    # a local 135M instruct completion model. The full manifest SHA-256
+    # was recomputed from the registry JSON and matches its displayed prefix.
+    # Permit legacy missing capabilities only for this exact immutable model.
+    $legacyReview=[ordered]@{Name="$($family):$tag";ManifestDigest='888e2e49aff1c1ff0c073a0c46afa26f54f4fad02f31bb5ad911b0124830852b'
+        ConfigDigest='e9b0cf58216b9dc298a403b296b0b7bdcf3606a3d2aaa1a64bc00fbc62e6348d'
+        Source="https://ollama.com/library/$($family):$tag";CompletionReviewed=$true}
+    $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' $deadline -MaximumManifests 1 -LegacyCompletionReview $legacyReview
     $candidate=$catalog.Candidates[0]
-    if ($catalog.Candidates.Count -ne 1 -or $candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or
+    $metadata=[ordered]@{Schema=1;Stage='REMOTE_METADATA';Commit=$env:GITHUB_SHA;Name=$candidate.Name
+        Status=$candidate.Status;MetadataIssue=$candidate.MetadataIssue;Digest=$candidate.Digest
+        ConfigDigest=$candidate.ConfigDigest;SizeBytes=$candidate.SizeBytes;Quantization=$candidate.Quantization
+        ParametersB=$candidate.ParametersB;Format=$candidate.ModelFormat;CapabilityEvidence=$candidate.CapabilityEvidence}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-ci-diagnostics.json') (Get-AdaptiveJsonBytes $metadata)
+    $metadata|ConvertTo-Json -Compress
+    if ($catalog.Candidates.Count -ne 1 -or $candidate.Digest -cne $legacyReview.ManifestDigest -or
+        $candidate.ConfigDigest -cne $legacyReview.ConfigDigest -or $candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or
         $candidate.Quantization -cne 'Q2_K' -or $candidate.SizeBytes -le 0 -or $candidate.SizeBytes -gt 256MB) {
-        throw 'REAL_CI: unexpected model identity, quantization or download size.'
+        throw "REAL_CI: remote metadata rejected ($($candidate.Status); $($candidate.MetadataIssue); $($candidate.CapabilityEvidence))."
     }
     $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
     $reviews=New-AdaptiveAutomaticReviews $catalog $catalogHash $deadline $hardware.RamBytes -MaximumCandidates 1 -MaximumPrefixBytes 32MB

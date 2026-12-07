@@ -200,6 +200,24 @@ class ReportTests(unittest.TestCase):
             results.jest(self.put("{broken"),self.root,leaf=True)
         self.assertEqual(caught.exception.code,50)
 
+    def test_dayjs_oversized_extra_title_cannot_hide_failure(self):
+        suite={"name":str(self.root/"test/large.test.js"),"status":"failed",
+            "assertionResults":[{"title":"x"*5000,"status":"failed"},
+                                {"title":"expected","status":"passed"}]}
+        rows=results.jest(self.put(json.dumps({"testResults":[suite]})),self.root,leaf=True)
+        mapping={results.raw_id("test/large.test.js"):"suite",
+                 results.raw_id("test/large.test.js","expected"):"expected"}
+        self.assertEqual(results.normalize(rows,mapping,1),{"suite":"FAIL","expected":"PASS"})
+        with self.assertRaises(ValueError):
+            results.normalize(rows,mapping,0)
+        suite["status"]="passed"
+        with self.assertRaises(results.ReportContractError):
+            results.jest(self.put(json.dumps({"testResults":[suite]})),self.root,leaf=True)
+        suite["status"]="failed"
+        suite["assertionResults"][0]["title"]=None
+        with self.assertRaises(results.ReportContractError):
+            results.jest(self.put(json.dumps({"testResults":[suite]})),self.root,leaf=True)
+
     def test_dayjs_legacy_timezone_profile_is_exact(self):
         recipe={"schema":1,"layout":"dayjs","timezone_profile":"legacy-three",
                 "argv":list(runner.DAYJS_ARGV),"report_format":"jest-leaf",
