@@ -311,6 +311,11 @@ def evaluate(task, solution, image, timeout=120):
             return {"status": failure}
         if result.get("status") not in TERMINAL - {"INVALID_OUTPUT"}:
             raise InfrastructureError("Evaluator did not report a valid candidate result: " + str(result.get("reason", "")))
+        if task["suite"] in swe.SUITES:
+            try:
+                swe.validate_result(task, result)
+            except ValueError as exc:
+                raise InfrastructureError(str(exc)) from exc
         if task["suite"] in EVALPLUS_SUITES and result["status"] in ("PASS", "FAIL"):
             if (type(result.get("base_pass")) is not bool or type(result.get("plus_pass")) is not bool
                     or (result["status"] == "PASS") != (result["base_pass"] and result["plus_pass"])):
