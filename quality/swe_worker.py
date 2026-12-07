@@ -14,6 +14,10 @@ RUNNER=Path("/opt/quality/run-tests.sh")
 MAX_SOURCE=512*1024**2
 MAX_PATCH=256*1024
 
+class HarnessError(RuntimeError):
+    """Fixed diagnostic code; never include candidate-controlled text."""
+
+
 def safe(value):
     return (isinstance(value,str) and len(value)<=240
             and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*",value)
@@ -24,7 +28,7 @@ def git_base(*args):
 
 def snapshot(root, commit):
     if git_base("rev-parse","HEAD").decode().strip()!=commit:
-        raise RuntimeError("Image base commit mismatch")
+        raise HarnessError("SWE_BASE_IDENTITY")
     proc=subprocess.Popen(["git","-c","safe.directory=/opt/quality-repo","-C",str(BASE),"archive","--format=tar",commit],
                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     try:
@@ -36,7 +40,7 @@ def snapshot(root, commit):
                 count+=1
                 total+=member.size
                 if not safe(name) or count>100000 or total>MAX_SOURCE or not (member.isdir() or member.isfile()):
-                    raise RuntimeError("Unsupported source archive layout/budget")
+                    raise HarnessError("SWE_SOURCE_ARCHIVE_CONTRACT")
                 path=root/name
                 if member.isdir():
                     path.mkdir(parents=True,exist_ok=True)
@@ -46,7 +50,7 @@ def snapshot(root, commit):
                         shutil.copyfileobj(src,dst)
                     path.chmod(0o755 if member.mode&0o111 else 0o644)
         if proc.wait(timeout=20)!=0:
-            raise RuntimeError("Git archive failed")
+            raise HarnessError("SWE_SOURCE_ARCHIVE_FAILED")
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -84,7 +88,7 @@ def apply(root, patch):
 def score(baseline, observed):
     expected=set(baseline)
     if not isinstance(observed,dict) or not all(isinstance(k,str) and v in ("PASS","FAIL","SKIP") for k,v in observed.items()):
-        raise RuntimeError("Invalid normalized test result")
+        raise HarnessError("SWE_TEST_RESULT_INVALID")
     baseline_ok=all(observed.get(n,"MISSING")==status for n,status in baseline.items())
     passed=all(observed.get(n)=="PASS" for n in expected)
     return {"status":"PASS" if passed else "FAIL","baseline_ok":baseline_ok,
@@ -93,18 +97,18 @@ def score(baseline, observed):
 def evaluate(payload):
     task,patch=payload["task"],payload["solution"]
     if not RUNNER.is_file() or not BASE.is_dir():
-        raise RuntimeError("Prepared image lacks trusted repository runner")
+        raise HarnessError("SWE_IMAGE_CONTRACT")
     with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         root=Path(temp)/"source"
         root.mkdir()
         snapshot(root,task["base_commit"])
         for path,content in task["context"].items():
             if not safe(path) or not (root/path).is_file() or (root/path).read_bytes()!=content.encode():
-                raise RuntimeError("Reviewed prompt context differs from image base")
+                raise HarnessError("SWE_CONTEXT_MISMATCH")
         test_patch=task["test_patch"]
         protected=paths_in_patch(root,test_patch)
         if not apply(root,test_patch):
-            raise RuntimeError("Trusted test patch did not apply")
+            raise HarnessError("SWE_TEST_PATCH_FAILED")
         if patch.strip():
             try:
                 paths=paths_in_patch(root,patch)
@@ -121,17 +125,26 @@ def evaluate(payload):
         # it must normalize actual test results, never infer a pass from exit 0.
         proc=subprocess.run(["/bin/bash",str(RUNNER),str(root),str(output)],cwd=root,
                             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=540,check=False)
-        if proc.returncode or not output.is_file() or output.stat().st_size>16*1024**2:
-            raise RuntimeError("Trusted runner failed or did not produce bounded evidence")
+        if proc.returncode:
+            diagnostic={21:"SWE_RECIPE_INVALID",22:"SWE_TEST_COMMAND_TIMEOUT",
+                        23:"SWE_TEST_COMMAND_UNAVAILABLE",24:"SWE_REPORT_MISSING",
+                        25:"SWE_REPORT_INVALID",26:"SWE_REPORT_EXIT_INCONSISTENT",
+                        27:"SWE_REPORT_STALE",28:"SWE_REPORT_OUTPUT_FAILED"}.get(
+                            proc.returncode,"SWE_RECIPE_RUNNER_FAILED")
+            raise HarnessError(diagnostic)
+        if not output.is_file() or output.is_symlink() or output.stat().st_size>16*1024**2:
+            raise HarnessError("SWE_REPORT_OUTPUT_INVALID")
         data=json.loads(output.read_text())
         if data.get("candidate_build_failed") is True:
             if not patch.strip():
-                raise RuntimeError("Baseline failed to build")
+                raise HarnessError("SWE_BASE_BUILD_FAILED")
             return {"status":"FAIL","reason":"CANDIDATE_BUILD_FAILED"}
         return score(task["baseline"],data["tests"])
 
 try:
     result=evaluate(json.load(sys.stdin))
+except HarnessError as exc:
+    result={"status":"HARNESS_ERROR","reason":str(exc)}
 except subprocess.TimeoutExpired:
     result={"status":"EVAL_TIMEOUT"}
 except Exception as exc:
