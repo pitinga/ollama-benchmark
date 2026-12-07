@@ -56,3 +56,37 @@ class ReviewedGsonTests(unittest.TestCase):
         self.assertEqual(reviewed.checked_review({"tasks":[row]},second),row)
         with self.assertRaises(ValueError):
             reviewed.checked_review({"tasks":[row]},reviewed.REVIEW)
+
+    def test_all_expected_class_selection_is_bounded(self):
+        baseline={"org.apache.FooTest.testA":"FAIL",
+                  "org.apache.FooTest.testB":"PASS",
+                  "org.apache.BarTest.testA":"PASS"}
+        mapping=reviewed.maven_ids(baseline)
+        self.assertEqual(reviewed.expected_class_selection(mapping),[
+            "-Dtest=org.apache.BarTest,org.apache.FooTest",
+            "-Dsurefire.failIfNoSpecifiedTests=false","-DfailIfNoTests=false"])
+        with self.assertRaises(ValueError):
+            reviewed.expected_class_selection({swe_results.raw_id("org.apache.*","test"): "x"})
+        with self.assertRaises(ValueError):
+            reviewed.expected_class_selection({})
+        with self.assertRaises(ValueError):
+            reviewed.expected_class_selection(reviewed.maven_ids(
+                {"org.apache.Test"+str(n)+".method":"PASS" for n in range(101)}))
+
+    def test_rocketmq_review_is_separate_and_selects_every_expected_class(self):
+        review=reviewed.REVIEWS["apache__rocketmq-1636"]
+        self.assertEqual(review["repo"],"apache/rocketmq")
+        self.assertEqual(len(review["context_paths"]),4)
+        self.assertEqual(len(review["context_ranges"]),3)
+        with tempfile.TemporaryDirectory() as temp:
+            work=Path(temp)
+            checkout=work/"checkout"
+            (checkout/".git").mkdir(parents=True)
+            (checkout/".git"/"HEAD").write_text("ref: refs/heads/benchmark-base")
+            context,_=reviewed.build_recipe(
+                {"baseline":{"org.apache.A.testA":"FAIL","org.apache.B.testB":"PASS"}},
+                work,checkout,review)
+            recipe=json.loads((context/"recipe.json").read_text())
+            self.assertIn("-Dtest=org.apache.A,org.apache.B",recipe["argv"])
+            self.assertEqual(recipe["argv"][-1],"test")
+            self.assertEqual(recipe["report_globs"],["**/target/surefire-reports/TEST-*.xml"])
