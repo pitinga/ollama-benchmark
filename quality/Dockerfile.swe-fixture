@@ -1,0 +1,8 @@
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/quality-repo /opt/quality && cd /opt/quality-repo && git init -q && git config user.name Fixture && git config user.email fixture@example.invalid && printf 'returned = 1\n' > answer.py && git add answer.py && git commit -qm base
+RUN python -m pip install --no-cache-dir pytest==8.3.5
+RUN cd /opt/quality-repo && printf 'from answer import returned\n\ndef test_fix():\n    assert returned == 2\n\ndef test_regression():\n    assert isinstance(returned, int)\n' > test_control.py && git add test_control.py && git commit -qm controls
+COPY swe_results.py swe_recipe_runner.py /opt/quality/
+COPY swe-recipe-tests.sh /opt/quality/run-tests.sh
+COPY swe-fixture-recipe.json /opt/quality/recipe.json

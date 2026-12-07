@@ -1,0 +1,107 @@
+[
+  {
+    "id": "joystick-deadzone",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement direction(v: Vector2, deadzone: float) -> Vector2: zero inside/on deadzone, otherwise normalized v.",
+    "reference": "extends RefCounted\n\nfunc direction(v: Vector2, deadzone: float) -> Vector2:\n\treturn Vector2.ZERO if v.length() <= deadzone else v.normalized()\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.direction(Vector2(0.1,0),0.2)==Vector2.ZERO):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.direction(Vector2(3,4),0.2).is_equal_approx(Vector2(0.6,0.8))):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "tap-detection",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement is_tap(duration: float, distance: float) -> bool: true only when duration 0..0.2 seconds and distance 0..12 pixels.",
+    "reference": "extends RefCounted\n\nfunc is_tap(duration: float,distance: float) -> bool:\n\treturn duration>=0 and duration<=0.2 and distance>=0 and distance<=12\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.is_tap(0.2,12)):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.is_tap(0.21,0)):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.is_tap(0.1,13)):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.is_tap(-1,0)):\n\t\tprint(\"BENCH FAIL: check 4\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "swipe-direction",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement swipe(delta: Vector2) -> String: NONE if length below 30; otherwise dominant axis RIGHT LEFT DOWN UP; horizontal wins ties.",
+    "reference": "extends RefCounted\n\nfunc swipe(delta: Vector2) -> String:\n\tif delta.length()<30:\n\t\treturn \"NONE\"\n\tif absf(delta.x)>=absf(delta.y):\n\t\treturn \"RIGHT\" if delta.x>0 else \"LEFT\"\n\treturn \"DOWN\" if delta.y>0 else \"UP\"\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.swipe(Vector2(5,6))=='NONE'):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.swipe(Vector2(-80,40))=='LEFT'):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.swipe(Vector2(30,-30))=='RIGHT'):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.swipe(Vector2(0,-31))=='UP'):\n\t\tprint(\"BENCH FAIL: check 4\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "safe-area",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement clamp_point(point: Vector2,safe_rect: Rect2) -> Vector2: clamp both axes to inclusive rectangle bounds.",
+    "reference": "extends RefCounted\n\nfunc clamp_point(point: Vector2,safe_rect: Rect2) -> Vector2:\n\treturn point.clamp(safe_rect.position,safe_rect.end)\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.clamp_point(Vector2(-5,100),Rect2(10,20,30,40))==Vector2(10,60)):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.clamp_point(Vector2(20,30),Rect2(10,20,30,40))==Vector2(20,30)):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "cooldown",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement cooldown_left(left: float,delta: float) -> float: reduce remaining by nonnegative delta, floor 0.",
+    "reference": "extends RefCounted\n\nfunc cooldown_left(left: float,delta: float) -> float:\n\treturn maxf(0.0,left-maxf(0.0,delta))\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.cooldown_left(0.5,0.25)==0.25):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.cooldown_left(0.2,1)==0):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.cooldown_left(0.5,-1)==0.5):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "frame-rate-motion",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement step(position: Vector2,direction: Vector2,speed: float,delta: float) -> Vector2: normalized direction, nonnegative speed/delta.",
+    "reference": "extends RefCounted\n\nfunc step(position: Vector2,direction: Vector2,speed: float,delta: float) -> Vector2:\n\treturn position+direction.normalized()*maxf(speed,0.0)*maxf(delta,0.0)\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.step(Vector2.ZERO,Vector2(3,4),100,0.5).is_equal_approx(Vector2(30,40))):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.step(Vector2.ONE,Vector2.ZERO,100,1)==Vector2.ONE):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.step(Vector2.ONE,Vector2.RIGHT,100,-1)==Vector2.ONE):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "stamina",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement update_stamina(value: float,sprinting: bool,delta: float) -> float: consume 20/s while sprinting, recover 10/s otherwise, clamp 0..100, ignore negative delta.",
+    "reference": "extends RefCounted\n\nfunc update_stamina(value: float,sprinting: bool,delta: float) -> float:\n\treturn clampf(value+(-20.0 if sprinting else 10.0)*maxf(delta,0.0),0.0,100.0)\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.update_stamina(100,true,2)==60):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.update_stamina(3,true,1)==0):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.update_stamina(95,false,2)==100):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.update_stamina(50,true,-1)==50):\n\t\tprint(\"BENCH FAIL: check 4\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "screen-fit",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement fit(content: Vector2,viewport: Vector2) -> float: uniform contain scale, return 0 if any dimension <=0.",
+    "reference": "extends RefCounted\n\nfunc fit(content: Vector2,viewport: Vector2) -> float:\n\tif content.x<=0 or content.y<=0 or viewport.x<=0 or viewport.y<=0:\n\t\treturn 0.0\n\treturn minf(viewport.x/content.x,viewport.y/content.y)\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (is_equal_approx(s.fit(Vector2(100,200),Vector2(200,300)),1.5)):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.fit(Vector2.ZERO,Vector2.ONE)==0):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.fit(Vector2(100,100),Vector2(50,80))==0.5):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "difficulty-wave",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement enemy_count(wave: int) -> int: 3 at wave 1,+2 per wave,max 25; invalid wave <=0 returns 0.",
+    "reference": "extends RefCounted\n\nfunc enemy_count(wave: int) -> int:\n\tif wave<=0:\n\t\treturn 0\n\treturn mini(25,3+(wave-1)*2)\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.enemy_count(0)==0):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.enemy_count(1)==3):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.enemy_count(4)==9):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.enemy_count(99)==25):\n\t\tprint(\"BENCH FAIL: check 4\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "checkpoint-validation",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement valid_checkpoint(data: Dictionary) -> bool: integer version 1, nonempty String level, nonnegative integer score; reject wrong types.",
+    "reference": "extends RefCounted\n\nfunc valid_checkpoint(data: Dictionary) -> bool:\n\treturn typeof(data.get('version'))==TYPE_INT and data.version==1 and typeof(data.get('level'))==TYPE_STRING and not data.level.is_empty() and typeof(data.get('score'))==TYPE_INT and data.score>=0\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.valid_checkpoint({'version':1,'level':'a','score':0})):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.valid_checkpoint({'version':1,'level':'','score':0})):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.valid_checkpoint({'version':1,'level':'a','score':'1'})):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "camera-smoothing",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement smooth_position(current: Vector2,target: Vector2,speed: float,delta: float) -> Vector2 with factor 1-exp(-speed*delta), clamp negative speed/delta to zero.",
+    "reference": "extends RefCounted\n\nfunc smooth_position(current: Vector2,target: Vector2,speed: float,delta: float) -> Vector2:\n\treturn current.lerp(target,1.0-exp(-maxf(speed,0.0)*maxf(delta,0.0)))\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.smooth_position(Vector2.ZERO,Vector2(10,0),0,1)==Vector2.ZERO):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.smooth_position(Vector2.ZERO,Vector2(10,0),2,0.5).is_equal_approx(Vector2(10*(1-exp(-1)),0))):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "object-pool-index",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement acquire(active: Array) -> int: set first false slot true and return index; return -1 when all active.",
+    "reference": "extends RefCounted\n\nfunc acquire(active: Array) -> int:\n\tfor i in active.size():\n\t\tif not active[i]:\n\t\t\tactive[i]=true\n\t\t\treturn i\n\treturn -1\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.acquire([true,true])==-1):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.acquire([true,false,false])==1):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.acquire([])==-1):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "damage-invulnerability",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement damage_allowed(now: float,last_hit: float,cooldown: float) -> bool: elapsed >= nonnegative cooldown, reject time before last hit.",
+    "reference": "extends RefCounted\n\nfunc damage_allowed(now: float,last_hit: float,cooldown: float) -> bool:\n\treturn now-last_hit>=maxf(0.0,cooldown)\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.damage_allowed(2,1,1)):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.damage_allowed(1.5,1,1)):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.damage_allowed(0,1,0)):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "input-buffer",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement buffered(now: float,timestamp: float) -> bool: true when elapsed between zero and 0.15 seconds inclusive.",
+    "reference": "extends RefCounted\n\nfunc buffered(now: float,timestamp: float) -> bool:\n\tvar elapsed:=now-timestamp\n\treturn elapsed>=0.0 and elapsed<=0.15\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.buffered(0.1,0)):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.buffered(0.2,0)):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.buffered(0,1)):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  },
+  {
+    "id": "touch-ownership",
+    "file": "candidate.gd",
+    "prompt": "Write one Godot 4.7 GDScript file extending RefCounted. Implement press(id: int) -> bool and release(id: int) -> bool: acquire when no owner; release only by current owner; return whether successful. owner() -> int is -1 when free.",
+    "reference": "extends RefCounted\n\nvar current: int=-1\nfunc press(id: int) -> bool:\n\tif current!=-1:\n\t\treturn false\n\tcurrent=id\n\treturn true\nfunc release(id: int) -> bool:\n\tif current!=id or current==-1:\n\t\treturn false\n\tcurrent=-1\n\treturn true\nfunc owner() -> int:\n\treturn current\n",
+    "check": "extends Node\n\nfunc _ready() -> void:\n\tvar candidate = load(\"res://candidate.gd\")\n\tif candidate == null:\n\t\tprint(\"BENCH FAIL: script load\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tvar s = candidate.new()\n\tif not (s.owner()==-1):\n\t\tprint(\"BENCH FAIL: check 1\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.press(2)):\n\t\tprint(\"BENCH FAIL: check 2\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.press(3)):\n\t\tprint(\"BENCH FAIL: check 3\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (not s.release(3)):\n\t\tprint(\"BENCH FAIL: check 4\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.owner()==2):\n\t\tprint(\"BENCH FAIL: check 5\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.release(2)):\n\t\tprint(\"BENCH FAIL: check 6\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tif not (s.owner()==-1):\n\t\tprint(\"BENCH FAIL: check 7\")\n\t\tget_tree().quit(1)\n\t\treturn\n\tprint(\"BENCH PASS\")\n\tget_tree().quit(0)\n"
+  }
+]

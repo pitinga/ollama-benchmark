@@ -1,0 +1,452 @@
+#requires -Version 7.2
+# Explicit reviewed-candidate queue. No automatic trust in discovered tags,
+# no scoring of blocked candidates, no inference on the user's model store.
+function New-AdaptivePrivateQueue {
+    param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$ReviewDocument)
+    if ($ReviewDocument.Schema -ne 1 -or $ReviewDocument.Reviews -isnot [Collections.IList]) {throw 'QUEUE: invalid review document.'}
+    $reviews=@{}
+    foreach($review in $ReviewDocument.Reviews) {
+        $digest=ConvertTo-AdaptiveDigest $review.ManifestDigest
+        if (!$digest -or $reviews.ContainsKey($digest) -or $review.LocalUseApproved -isnot [bool] -or
+            $review.GeometryVerified -isnot [bool] -or $review.Context -ne 2048 -or
+            $review.ContextBufferBytes -isnot [ValueType] -or $review.ContextBufferBytes -is [bool] -or
+            $review.ContextBufferBytes -le 0 -or $review.ContextBufferBytes -gt 10TB -or
+            [math]::Floor([double]$review.ContextBufferBytes) -ne $review.ContextBufferBytes) {throw 'QUEUE: invalid or duplicate review.'}
+        $reviews[$digest]=$review
+    }
+    $rows=[Collections.Generic.List[object]]::new()
+    $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $digests=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $sorted=@($Catalog.Candidates|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){1}else{0}}},{$_.Name})
+    foreach($item in $sorted) {
+        if ($item.Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $item.Tag -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or
+            $item.Name -cne "$($item.Family):$($item.Tag)" -or !$names.Add($item.Name)) {throw 'QUEUE: invalid catalog name.'}
+        $digest=ConvertTo-AdaptiveDigest $item.Digest
+        $review=if($digest){$reviews[$digest]}else{$null}
+        $status=[string]$item.Status
+        if ($status -cnotin @('EXCLUDED_REMOTE','EXCLUDED_WEIGHT_QUANTIZATION','UNSUPPORTED_PROFILE','EXCLUDED_VERSION_REQUIREMENT')) {
+            $status='REMOTE_METADATA_REQUIRED'
+            if ($digest -and $item.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $item.Installed -eq $false -and
+                $item.Locality -ceq 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -and $item.TextGeneration -eq $true -and
+                $item.ModelFormat -ceq 'gguf' -and $item.SizeBytes -gt 0 -and $item.Quantization -in (Get-AdaptivePolicy).AllowedWeightQuantizations) {
+                $status='REMOTE_REVIEW_REQUIRED'
+                $licenses=@($item.LicenseDigests|Sort-Object -Unique)
+                $reviewLicenses=@($review.LicenseDigests|Sort-Object -Unique)
+                if ($review -and $review.LocalUseApproved -eq $true -and $review.GeometryVerified -eq $true -and $licenses.Count -gt 0 -and
+                    ($licenses -join ',') -ceq ($reviewLicenses -join ',') -and
+                    @($licenses|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -eq 0) {
+                    $status=if($item.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}
+                    if ($status -cin @('PENDING','WAITING_Q4_EVIDENCE') -and !$digests.Add($digest)) {$status='DUPLICATE_DIGEST'}
+                }
+            }
+        }
+        $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
+            Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
+            Candidate=$item;Review=$review;Attempted=$false;Quality=$null;StorageStatus=$null})
+    }
+    # Unknown review digests cannot silently authorize a future catalog.
+    foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
+    return ,$rows.ToArray()
+}
+function Get-AdaptivePrivateQueueProfileEvidence {
+    param([string]$Root,$Profile,[string]$Digest,[string]$QueueIdentity)
+    if ($Profile.Cache -cnotin @('q8_0','q4_0') -or $Profile.Campaign -cnotmatch '^[a-f0-9]{64}$' -or
+        $Profile.SummarySha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'QUEUE: invalid profile reference.'}
+    $directory=Join-Path $Root $Profile.Campaign
+    $path=Assert-AdaptiveStagePath (Join-Path $directory 'performance-summary.json')
+    $identityPath=Assert-AdaptiveStagePath (Join-Path $directory 'identity.json')
+    if ((Get-FileHash -LiteralPath $identityPath -Algorithm SHA256).Hash -ine $Profile.Campaign -or
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Profile.SummarySha256) {throw 'QUEUE: profile evidence changed.'}
+    $identity=Read-AdaptiveStageJson $identityPath
+    $data=Read-AdaptiveStageJson $path
+    if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $identity.QueueIdentity -cne $QueueIdentity -or
+        $identity.Protocol -cne '3.8' -or $identity.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT' -or
+        $identity.ManifestDigest -cne $Digest -or $identity.RuntimeProfile.RequestedKvCache -cne $Profile.Cache -or
+        $data.Campaign -cne $Profile.Campaign -or $data.Coverage -cne 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -or
+        @($data.Candidates).Count -ne 1 -or (ConvertTo-AdaptiveDigest $data.Candidates[0].Digest) -cne $Digest) {throw 'QUEUE: profile not bound to candidate.'}
+    foreach($measurement in @($data.Qualifications|ForEach-Object {$_.Measurements}|Where-Object {$_.Status -ceq 'OK'})) {
+        if ($measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
+            $measurement.EffectiveProfile.EffectiveKvCache -cne $Profile.Cache -or
+            $measurement.EffectiveProfile.FlashAttention -ne $true) {throw 'QUEUE: measured cache/FA evidence mismatch.'}
+    }
+    $data
+}
+function Get-AdaptivePrivateQueueOutcome {
+    param([string]$Root,$Node,[string]$QueueIdentity)
+    $profiles=@($Node.Profiles)
+    if (@($profiles|Group-Object Cache|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate cache evidence.'}
+    $evidence=@(foreach($profile in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity})
+    if ($profiles.Count -ne 2) {return 'PROFILE_PENDING'}
+    # Never label a model rejected on a single cache profile.
+    $rejections=@(foreach($data in $evidence){Get-AdaptivePrivatePilotRejection $data $Node.Digest})
+    if ($rejections.Count -eq 2) {return 'CONFIRMED_REJECTED'}
+    if (@($evidence|Where-Object {$_.Completed -ne $true -or $_.TraversalFinished -ne $true}).Count) {return 'PERFORMANCE_DEFERRED'}
+    if (@($evidence|ForEach-Object {$_.Qualifications}|Where-Object {$_.QualityEligible -eq $true}).Count) {return 'QUALITY_PENDING'}
+    # Full performance alone is not full quality/comparison completion.
+    'PERFORMANCE_RECORDED'
+}
+function Write-AdaptivePrivateQueueRejection {
+    param([string]$Root,$Node,[string]$QueueIdentity)
+    if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'CONFIRMED_REJECTED') {throw 'QUEUE: incomplete rejection evidence.'}
+    $directory=Assert-AdaptiveStagePath (Join-Path $Root 'download-staging/retention-decisions') -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $evidenceDir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/rejections") -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($evidenceDir)
+    $relative="private-queues/$QueueIdentity/rejections/$($Node.Digest).json"
+    $evidencePath=Join-Path $Root $relative
+    $evidenceBytes=Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ManifestDigest=$Node.Digest;Profiles=$Node.Profiles;State='CONFIRMED_REJECTED'})
+    $hash=Get-AdaptiveSha256 $evidenceBytes
+    if (![IO.File]::Exists($evidencePath)){Write-AdaptiveAtomicBytes $evidencePath $evidenceBytes}
+    if ((Get-FileHash -LiteralPath $evidencePath -Algorithm SHA256).Hash -ine $hash) {throw 'QUEUE: rejection evidence collision.'}
+    $path=Join-Path $directory "$($Node.Digest).json"
+    if ([IO.File]::Exists($path)) {
+        $old=Get-AdaptiveStageRetentionDecision (Join-Path $Root 'download-staging') $Node.Digest
+        if (!$old -or $old.Decision.State -cne 'REJECTED' -or $old.Decision.CheckpointSha256 -cne $hash) {throw 'QUEUE: existing retention decision requires review.'}
+        return
+    }
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ManifestDigest=$Node.Digest;Storage='PRIVATE_STAGING_ONLY'
+        State='REJECTED';Protected=$false;PendingWork=$false;Resumable=$false;Noncompetitive=$true;LastUsedUtc=[datetime]::UtcNow.ToString('o')
+        CheckpointPath=$relative;CheckpointSha256=$hash}))
+}
+function Invoke-AdaptivePrivateQueue {
+    param([Parameter(Mandatory)]$Nodes,[Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
+        [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
+        [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional)
+    # One attempt per candidate per invocation; resource deferrals remain
+    # retryable on a later run. No global family pruning on tag metadata.
+    $history=[Collections.Generic.List[string]]::new()
+    & $Save $Nodes
+    # Resume quality of previously qualified candidates without re-running
+    # their complete performance traversal.
+    if ($RunQuality) {
+        foreach($qualityNode in @($Nodes|Where-Object {$_.Status -ceq 'QUALITY_PENDING'})) {
+            if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
+            $qualityNode.Quality=& $RunQuality $qualityNode $DeadlineUtc
+            if ($qualityNode.Quality.FunctionalComplete -eq $true){$qualityNode.Status='QUALITY_COMPLETED'}
+            & $Save $Nodes
+        }
+    }
+    while($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
+        $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
+        $ordinary=@($eligible|Where-Object {$_.Quantization -ine 'Q5_K_M'})
+        if (!$ordinary.Count -and $ResolveConditional){
+            $null=& $ResolveConditional $Nodes
+            $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
+        }
+        $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $history.ToArray()
+        if (!$node) {break}
+        $node.Attempted=$true;$history.Add($node.Family)
+        & $Save $Nodes
+        $prepared=& $Prepare $node $DeadlineUtc
+        if ($prepared.Status -cne 'READY') {$node.Status=$prepared.Status;& $Save $Nodes;continue}
+        foreach($cache in @('q8_0','q4_0')) {
+            if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
+            if (@($node.Profiles|Where-Object {$_.Cache -ceq $cache}).Count) {continue}
+            $out=& $RunProfile $node $cache $DeadlineUtc
+            if ($out.Status -cne 'PERFORMANCE_RECORDED') {$node.Status=$out.Status;break}
+            if ($out.Profile.Cache -cne $cache) {throw 'QUEUE: profile result mismatch.'}
+            $node.Profiles=@($node.Profiles)+@($out.Profile)
+            & $Save $Nodes
+        }
+        if ($node.Status -ceq 'PENDING') {
+            $node.Status=& $Evaluate $node
+            # Save the decision before eviction; a failed eviction can be
+            # recovered from the durable per-digest evidence.
+            & $Save $Nodes
+            if ($node.Status -ceq 'CONFIRMED_REJECTED') {& $Reject $node $DeadlineUtc}
+            elseif ($node.Status -ceq 'QUALITY_PENDING' -and $RunQuality -and $DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
+                $node.Quality=& $RunQuality $node $DeadlineUtc
+                if ($node.Quality.FunctionalComplete -eq $true){$node.Status='QUALITY_COMPLETED'}
+            }
+        }
+        & $Save $Nodes
+    }
+    & $Save $Nodes
+}
+
+
+function Get-AdaptivePrivateQueueComparison {
+    param([string]$Root,$Node,[string]$QueueIdentity)
+    # Compare the best measured configuration of each cache independently.
+    # This is not a paired single-lever experiment or a functional score.
+    $policy=Get-AdaptivePolicy
+    $records=[Collections.Generic.List[object]]::new()
+    $profiles=@($Node.Profiles)
+    if (@($profiles|Group-Object {$_.Cache}|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate comparison cache.'}
+    foreach($profile in $profiles) {
+        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity
+        if (@($data.Qualifications).Count -gt 1) {throw 'QUEUE: invalid comparison qualification count.'}
+        if (@($data.Qualifications).Count -eq 0) {continue}
+        $qualification=$data.Qualifications[0]
+        if ($qualification.Name -cne 'benchmark-model:latest' -or (ConvertTo-AdaptiveDigest $qualification.Digest) -cne $Node.Digest) {throw 'QUEUE: comparison qualification identity mismatch.'}
+        foreach($rung in @($qualification.ContextResults)) {
+            if ($rung.Context -notin $policy.ContextSteps -or $rung.BestSettings.Context -ne $rung.Context) {throw 'QUEUE: invalid comparison rung.'}
+            $matching=@($qualification.Measurements|Where-Object {$_.Id -ceq $rung.BestSettings.Id -and $_.Context -eq $rung.Context})
+            if ($matching.Count -ne 1) {throw 'QUEUE: comparison measurement identity mismatch.'}
+            $m=$matching[0]
+            # Recompute from saved repeated samples, never from a headline.
+            $decision=Get-AdaptiveContextDecision $rung.BestSettings $m
+            if ($decision.ContextQualified -ne $rung.Decision.ContextQualified -or $decision.RateEvidenceValid -ne $rung.Decision.RateEvidenceValid -or
+                ($decision.RateEvidenceValid -and [math]::Abs($decision.MinimumRate-$rung.Decision.MinimumRate) -gt 0.000001)) {throw 'QUEUE: comparison decision differs from saved samples.'}
+            $records.Add([ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256
+                Context=$rung.Context;Probe=$rung.BestSettings;Decision=$decision;Measurement=$m
+                ProfileCompleted=($data.Completed -eq $true -and $data.TraversalFinished -eq $true)
+                QualitySettingsMatch=($qualification.QualityEligible -eq $true -and $qualification.QualityContext -eq $rung.Context -and
+                    (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $qualification.QualitySettings)) -ceq (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $rung.BestSettings)))})
+        }
+    }
+    $rungs=@(foreach($ctx in $policy.ContextSteps) {
+        $rows=@($records.ToArray()|Where-Object {$_.Context -eq $ctx})
+        if (!$rows.Count) {continue}
+        if (@($rows|Group-Object {$_.Cache}|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate comparison rung.'}
+        $qualified=@($rows|Where-Object {$_.Decision.ContextQualified})
+        $best=$null
+        if ($qualified.Count) {
+            $best=$qualified|Sort-Object @{Expression={$_.Decision.MinimumRate};Descending=$true},@{Expression={if($_.Cache -ceq 'q8_0'){0}else{1}}}|Select-Object -First 1
+            $near=@($qualified|Where-Object {$_.Decision.MinimumRate -ge $best.Decision.MinimumRate*(1-$policy.MarginalGainFraction)})
+            if (@($near|Where-Object {$null -eq $_.Measurement.MinFreeRamBytes -or $_.Measurement.MinFreeRamBytes -lt $policy.ReserveRamBytes}).Count -eq 0) {
+                $best=$near|Sort-Object @{Expression={$_.Measurement.MinFreeRamBytes};Descending=$true},
+                    @{Expression={$_.Decision.MinimumRate};Descending=$true},@{Expression={if($_.Cache -ceq 'q8_0'){0}else{1}}}|Select-Object -First 1
+            }
+        }
+        $both=($rows.Count -eq 2 -and @($rows|Where-Object {!$_.Decision.ContextEvidenceValid}).Count -eq 0)
+        $summaryRows=@(foreach($row in $rows){
+            [ordered]@{Cache=$row.Cache;Campaign=$row.Campaign;SummarySha256=$row.SummarySha256
+                Qualified=$row.Decision.ContextQualified;MinimumRate=if($row.Decision.RateEvidenceValid){$row.Decision.MinimumRate}else{$null}
+                MinFreeRamBytes=if($row.Decision.RateEvidenceValid){$row.Measurement.MinFreeRamBytes}else{$null}
+                MedianTtftSec=if($row.Decision.RateEvidenceValid){$row.Measurement.MedianTtftSec}else{$null}
+                MedianPromptRate=if($row.Decision.RateEvidenceValid){$row.Measurement.MedianPromptRate}else{$null}
+                Probe=$row.Probe;ProfileCompleted=$row.ProfileCompleted}
+        })
+        [ordered]@{Context=$ctx;Profiles=$summaryRows;BothContextEvidenceValid=$both
+            PreferredMeasuredCache=if($best){$best.Cache}else{$null}
+            PreferenceScope=if(!$best){'NO_QUALIFIED_PROFILE'}elseif($both){'BEST_MEASURED_BOTH_CACHES'}else{'PROVISIONAL_MISSING_OR_INVALID_OTHER_CACHE'}
+            QualityReplayCandidate=if($ctx -eq $policy.FunctionalMinContext -and $best -and $best.QualitySettingsMatch -and $best.Decision.QualityEligible) {
+                [ordered]@{Cache=$best.Cache;Campaign=$best.Campaign;SummarySha256=$best.SummarySha256;Probe=$best.Probe
+                    Status='RECORDED_NOT_REPLAYED';Provisional=(!$both -or !$best.ProfileCompleted)}
+            }else{$null}}
+    })
+    [ordered]@{Method='BEST_MEASURED_PROFILE_BY_CONTEXT_V1';Rungs=$rungs;QualityReplayCandidate=(@($rungs|Where-Object Context -eq $policy.FunctionalMinContext)|Select-Object -First 1).QualityReplayCandidate;QualityComplete=$false}
+}
+
+
+function Write-AdaptivePrivateQueueRetention {
+    param([string]$Root,$Node,[string]$QueueIdentity,[scriptblock]$VerifyCompletedQuality)
+    $outcome=Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity
+    # Only complete, hash-verified dual-profile performance is eligible.
+    # Quality-pending candidates are last resort: quality checkpoints remain
+    # outside the model store and exact replay can resume after redownload.
+    if ($outcome -cnotin @('PERFORMANCE_RECORDED','QUALITY_PENDING')) {return}
+    $completedQuality=$null
+    if ($outcome -ceq 'QUALITY_PENDING' -and $Node.Status -ceq 'QUALITY_COMPLETED') {
+        if (!$VerifyCompletedQuality){return}
+        $completedQuality=& $VerifyCompletedQuality $Node
+        if (!$completedQuality -or $completedQuality.FunctionalComplete -ne $true){throw 'QUEUE: complete quality evidence missing.'}
+    }
+    $state=if($outcome -ceq 'PERFORMANCE_RECORDED' -or $completedQuality){'COMPLETED'}else{'RETRYABLE'}
+    $directory=Assert-AdaptiveStagePath (Join-Path $Root 'download-staging/retention-decisions') -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($directory)
+    $evidenceDir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/retention") -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($evidenceDir)
+    $record=[ordered]@{Schema=1;Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Profiles=$Node.Profiles;State=$outcome}
+    if ($completedQuality){
+        $record.State='QUALITY_COMPLETED'
+        $record.Quality=@{ReplaySha256=$completedQuality.ReplaySha256;HeuristicSummarySha256=$completedQuality.SummarySha256
+            FunctionalSummarySha256=$completedQuality.Functional.SummarySha256;CompletionMarkerSha256=$completedQuality.Functional.CompletionMarkerSha256}
+    }
+    $bytes=Get-AdaptiveJsonBytes $record
+    $hash=Get-AdaptiveSha256 $bytes
+    $relative="private-queues/$QueueIdentity/retention/$hash.json"
+    $evidence=Join-Path $Root $relative
+    if (![IO.File]::Exists($evidence)){Write-AdaptiveAtomicBytes $evidence $bytes}
+    if ((Get-FileHash -LiteralPath $evidence -Algorithm SHA256).Hash -ine $hash){throw 'QUEUE: retention evidence changed.'}
+    $path=Join-Path $directory "$($Node.Digest).json"
+    if ([IO.File]::Exists($path)) {
+        $old=Get-AdaptiveStageRetentionDecision (Join-Path $Root 'download-staging') $Node.Digest
+        # Never overwrite manual protection or another campaign's decision.
+        if (!$old -or $old.Decision.State -cne $state -or $old.Decision.CheckpointSha256 -cne $hash){return}
+        return $old
+    }
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ManifestDigest=$Node.Digest;Storage='PRIVATE_STAGING_ONLY'
+        State=$state;Protected=$false;PendingWork=($state -ceq 'RETRYABLE');Resumable=($state -ceq 'RETRYABLE')
+        Noncompetitive=$false;LastUsedUtc=[datetime]::UtcNow.ToString('o');CheckpointPath=$relative;CheckpointSha256=$hash}))
+    Get-AdaptiveStageRetentionDecision (Join-Path $Root 'download-staging') $Node.Digest
+}
+function Invoke-AdaptivePrivateQueueReclamation {
+    param([string]$Root,$Nodes,[string]$QueueIdentity,[string]$ExcludeDigest,[long]$AdditionalBytes,
+        [datetime]$DeadlineUtc,[scriptblock]$Evict,[scriptblock]$VerifyCompletedQuality,
+        [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
+    if ($AdditionalBytes -lt 0){throw 'QUEUE: invalid disk requirement.'}
+    $p=Get-AdaptivePolicy;$floor=[math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)
+    $candidates=[Collections.Generic.List[object]]::new()
+    foreach($node in @($Nodes|Where-Object {$_.Digest -and $_.Digest -cne $ExcludeDigest -and $_.Status -cin @('PERFORMANCE_RECORDED','QUALITY_PENDING','QUALITY_COMPLETED')})){
+        if ($node.Digest -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid reclamation digest.'}
+        $source=Join-Path $Root "download-staging/$($node.Digest)"
+        $promotionPath=Assert-AdaptiveStagePath (Join-Path $source 'promotion.json') -MayNotExist
+        if (![IO.File]::Exists($promotionPath) -or (Read-AdaptiveStageJson $promotionPath).State -cne 'DONE'){continue}
+        $evictionPath=Assert-AdaptiveStagePath (Join-Path $source 'private-eviction.json') -MayNotExist
+        $interrupted=$false
+        if ([IO.File]::Exists($evictionPath)) {
+            $eviction=Read-AdaptiveStageJson $evictionPath
+            if ($eviction.State -ceq 'DONE'){continue}
+            if ($eviction.State -cne 'INTENT'){throw 'QUEUE: invalid eviction state.'}
+            $interrupted=$true
+        }
+        $candidates.Add([ordered]@{Node=$node;Priority=if($interrupted){0}elseif($node.Status -cin @('PERFORMANCE_RECORDED','QUALITY_COMPLETED')){1}else{2};Interrupted=$interrupted})
+    }
+    $events=[Collections.Generic.List[object]]::new()
+    foreach($candidate in @($candidates.ToArray()|Sort-Object {$_.Priority},{$_.Node.Name})){
+        if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(10)){break}
+        $free=[long](& $DiskFreeBytes $Root)
+        if (!$candidate.Interrupted -and $free -ge $floor -and $AdditionalBytes -le $free-$floor){break}
+        $decision=Write-AdaptivePrivateQueueRetention $Root $candidate.Node $QueueIdentity $VerifyCompletedQuality
+        if (!$decision){if($candidate.Interrupted){throw 'QUEUE: interrupted eviction lacks verified retention decision.'};continue}
+        $result=& $Evict $candidate.Node $AdditionalBytes $DeadlineUtc
+        if ($result.Status -ceq 'PRIVATE_STORE_EVICTED') {
+            $candidate.Node.StorageStatus='EVICTED_PRIVATE_STORE'
+            $events.Add($result)
+        }
+    }
+    $free=[long](& $DiskFreeBytes $Root)
+    [ordered]@{Status=if($free -ge $floor -and $AdditionalBytes -le $free-$floor){'SPACE_AVAILABLE'}else{'DISK_ADMISSION_DEFERRED'}
+        FreeBytes=$free;Events=$events.ToArray()}
+}
+
+
+function Get-AdaptivePrivateWeightComparisons {
+    param($Nodes)
+    # Group-Object Key on an OrderedDictionary does not reliably resolve
+    # the stored Key property. Use an explicit ordinal map.
+    $byPair=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach($memberNode in $Nodes){
+        $pairKey=Get-AdaptiveReviewedPairKey $memberNode
+        if (!$pairKey -or $memberNode.InitialStatus -cnotin @('PENDING','WAITING_Q4_EVIDENCE')){continue}
+        if (!$byPair.ContainsKey($pairKey)){$byPair.Add($pairKey,[Collections.Generic.List[object]]::new())}
+        $byPair[$pairKey].Add($memberNode)
+    }
+    foreach($pairKey in @($byPair.Keys|Sort-Object)){
+        $members=@($byPair[$pairKey].ToArray()|Sort-Object Quantization,Name)
+        $refs=@($members|Where-Object {$_.Quantization -ceq 'Q4_K_M'})
+        $quantizations=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $digests=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $ambiguous=$false
+        foreach($m in $members){if(!$quantizations.Add($m.Quantization) -or !$digests.Add($m.Digest)){$ambiguous=$true;break}}
+        if ($refs.Count -ne 1 -or $members.Count -lt 2 -or $ambiguous){continue}
+        [ordered]@{Key=$pairKey;Method='GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1';Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'
+            ReferenceDigest=$refs[0].Digest;ReferenceName=$refs[0].Name
+            Variants=@(foreach($m in $members){[ordered]@{Name=$m.Name;Digest=$m.Digest;Quantization=$m.Quantization;SizeBytes=$m.SizeBytes;Status=$m.Status}})
+            IndependentQualificationRequired=$true}
+    }
+}
+function Get-AdaptivePrivateQ5Headroom {
+    param([string]$Root,$Nodes,[string]$QueueIdentity)
+    $policy=Get-AdaptivePolicy
+    foreach($group in @(Get-AdaptivePrivateWeightComparisons $Nodes)){
+        $ref=@($Nodes|Where-Object {$_.Digest -ceq $group.ReferenceDigest -and $_.Name -ceq $group.ReferenceName})[0]
+        $q5=@($group.Variants|Where-Object {$_.Quantization -ceq 'Q5_K_M'})
+        if ($q5.Count -ne 1){continue}
+        $decision=[ordered]@{PairKey=$group.Key;ReferenceDigest=$ref.Digest;CandidateDigest=$q5[0].Digest;Eligible=$false
+            Reason='Q4_EVIDENCE_REQUIRED';RequiredFreeBytes=$null;MinimumMeasuredFreeBytes=$null;Profile=$null}
+        $delta=[long]$q5[0].SizeBytes-[long]$ref.SizeBytes
+        if ($delta -le 0){$decision.Reason='INVALID_WEIGHT_DELTA';$decision;continue}
+        $decision.RequiredFreeBytes=[long][math]::Ceiling($delta*1.10+$policy.ReserveRamBytes+$policy.ConditionalWeightMarginBytes)
+        $bestMinimum=-1L
+        foreach($profile in @($ref.Profiles|Sort-Object Cache)){
+            $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
+            if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
+            $qual=$data.Qualifications[0]
+            if ($qual.Name -cne 'benchmark-model:latest' -or (ConvertTo-AdaptiveDigest $qual.Digest) -cne $ref.Digest -or
+                $qual.QualityEligible -ne $true -or $qual.QualityContext -ne 16384 -or $qual.MaximumQualifiedContext -notin @(16384,32768,65536)){continue}
+            $rungs=@($qual.ContextResults|Where-Object {$_.Outcome -ceq 'QUALIFIED'})
+            $expected=@($policy.ContextSteps|Where-Object {$_ -le $qual.MaximumQualifiedContext})
+            if (($rungs.Context -join ',') -cne ($expected -join ',')){continue}
+            $minimum=[long]::MaxValue;$valid=$true
+            foreach($rung in $rungs){
+                $m=@($qual.Measurements|Where-Object {$_.Id -ceq $rung.BestSettings.Id -and $_.Context -eq $rung.Context})
+                if ($rung.BestSettings.Context -ne $rung.Context -or $m.Count -ne 1 -or !(Get-AdaptiveContextDecision $rung.BestSettings $m[0]).ContextQualified -or
+                    $null -eq $m[0].MinFreeRamBytes -or ![double]::IsFinite([double]$m[0].MinFreeRamBytes) -or
+                    $m[0].MinFreeRamBytes -lt $policy.ReserveRamBytes){$valid=$false;break}
+                $minimum=[math]::Min($minimum,[long]$m[0].MinFreeRamBytes)
+            }
+            if ($valid -and $minimum -gt $bestMinimum){
+                $bestMinimum=$minimum;$decision.MinimumMeasuredFreeBytes=$minimum;$decision.Profile=$profile
+            }
+        }
+        if ($bestMinimum -ge 0){
+            $decision.Eligible=$bestMinimum -ge $decision.RequiredFreeBytes
+            $decision.Reason=if($decision.Eligible){'Q4_HEADROOM_CONFIRMED'}else{'Q4_HEADROOM_INSUFFICIENT'}
+        }
+        $decision
+    }
+}
+
+
+function Get-AdaptivePrivateQ5AuthorizationRecord {
+    [CmdletBinding()]
+    param([string]$Root,$Nodes,[string]$QueueIdentity,$Q5Node)
+    if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $Q5Node.Quantization -cne 'Q5_K_M' -or
+        $Q5Node.InitialStatus -cne 'WAITING_Q4_EVIDENCE' -or $Q5Node.Digest -cnotmatch '^[a-f0-9]{64}$'){
+        Write-Verbose 'Q5: candidate identity not eligible.';return
+    }
+    $wantedPairKey=Get-AdaptiveReviewedPairKey $Q5Node
+    if (!$wantedPairKey){Write-Verbose 'Q5: no structural pair key.';return}
+    # Materialize downstream evidence first. Do not execute the filtering
+    # script block while nested helper functions have active local scopes.
+    $allHeadroom=@(Get-AdaptivePrivateQ5Headroom $Root $Nodes $QueueIdentity)
+    $matches=[Collections.Generic.List[object]]::new()
+    foreach($headroomRow in $allHeadroom){
+        if ($headroomRow.PairKey -ceq $wantedPairKey -and $headroomRow.CandidateDigest -ceq $Q5Node.Digest -and $headroomRow.Eligible -eq $true){$matches.Add($headroomRow)}
+    }
+    if ($matches.Count -ne 1){Write-Verbose "Q5: expected one eligible headroom record, found $($matches.Count).";return}
+    $selectedHeadroom=$matches[0]
+    $referenceNodes=[Collections.Generic.List[object]]::new()
+    foreach($referenceNode in $Nodes){
+        if ($referenceNode.Digest -ceq $selectedHeadroom.ReferenceDigest -and $referenceNode.InitialStatus -ceq 'PENDING' -and $referenceNode.Quantization -ceq 'Q4_K_M'){$referenceNodes.Add($referenceNode)}
+    }
+    if ($referenceNodes.Count -ne 1){Write-Verbose "Q5: expected one Q4 reference, found $($referenceNodes.Count).";return}
+    $referenceProfiles=@($referenceNodes[0].Profiles)
+    $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
+    if ($referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'){
+        Write-Verbose "Q5: incomplete dual-cache evidence: $($referenceCaches -join ',').";return
+    }
+    foreach($referenceProfile in $referenceProfiles){
+        $referenceData=Get-AdaptivePrivateQueueProfileEvidence $Root $referenceProfile $selectedHeadroom.ReferenceDigest $QueueIdentity
+        if ($referenceData.Completed -ne $true -or $referenceData.TraversalFinished -ne $true){Write-Verbose 'Q5: reference traversal incomplete.';return}
+    }
+    [ordered]@{Schema=1;Method='CONDITIONAL_Q5_V1';Queue=$QueueIdentity;PairKey=$wantedPairKey;CandidateDigest=$Q5Node.Digest
+        CandidateName=$Q5Node.Name;CandidateReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Q5Node.Review))
+        ReferenceDigest=$selectedHeadroom.ReferenceDigest;ReferenceReviewSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $referenceNodes[0].Review))
+        ReferenceProfiles=@($referenceProfiles|Sort-Object Cache);Headroom=$selectedHeadroom}
+}
+function Get-AdaptivePrivateQ5Authorization {
+    param([string]$Root,$Nodes,[string]$QueueIdentity,$Node,[switch]$Create)
+    $record=Get-AdaptivePrivateQ5AuthorizationRecord $Root $Nodes $QueueIdentity $Node
+    if (!$record){return}
+    $bytes=Get-AdaptiveJsonBytes $record;$sha=Get-AdaptiveSha256 $bytes
+    $dir=Assert-AdaptiveStagePath (Join-Path $Root "private-queues/$QueueIdentity/q5-authorizations") -MayNotExist
+    $path=Assert-AdaptiveStagePath (Join-Path $dir "$($record.PairKey).json") -MayNotExist
+    if (![IO.File]::Exists($path)){
+        if (!$Create){return}
+        $null=[IO.Directory]::CreateDirectory($dir)
+        Write-AdaptiveAtomicBytes $path $bytes
+    }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha){throw 'Q5: existing group authorization differs; explicit review required.'}
+    [ordered]@{Sha256=$sha;Record=$record}
+}
+function Assert-AdaptivePrivateQ5Authorization {
+    param($Context,$Candidate,$Review)
+    if (!$Context -or $Context.QueueIdentity -cnotmatch '^[a-f0-9]{64}$'){return}
+    $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
+    $nodes=@($Context.Nodes|Where-Object {$_.Digest -ceq $digest -and $_.Name -ceq $Candidate.Name -and $_.Quantization -ceq 'Q5_K_M' -and $_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE'})
+    if ($nodes.Count -ne 1 -or $nodes[0].SizeBytes -ne $Candidate.SizeBytes -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $nodes[0].Review)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Review))){return}
+    Get-AdaptivePrivateQ5Authorization $Context.Root $Context.Nodes $Context.QueueIdentity $nodes[0]
+}
+function Resolve-AdaptivePrivateQ5Admissions {
+    param([string]$Root,$Nodes,[string]$QueueIdentity)
+    foreach($node in @($Nodes|Where-Object {$_.Status -ceq 'WAITING_Q4_EVIDENCE' -and !$_.Attempted})){
+        $auth=Get-AdaptivePrivateQ5Authorization $Root $Nodes $QueueIdentity $node -Create
+        if ($auth){$node.Q5AuthorizationSha256=$auth.Sha256;$node.Status='PENDING'}
+    }
+}

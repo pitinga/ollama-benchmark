@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "status": "HISTORICAL_CONTROL_EVIDENCE_NOT_A_CURRENT_TASK_BUNDLE",
+  "source_commit": "ed13bd96abcc4aec473f5940a7395835206fa585",
+  "workflow_run_id": 47804944853,
+  "workflow_job_id": 146580330956,
+  "artifact_id": 16054661916,
+  "receipt": {
+    "base": "FAIL_WITH_EXACT_TRANSITIONS",
+    "base_commit": "7b5629bcfca156051253db7d6f6510db5862a967",
+    "catalog_sha256": "21782d0e449879b48877539ee5e09a5663dd551ac49325b1567310058bed4766",
+    "control_counts": {
+      "base_passed_tests": 53,
+      "expected_tests": 55,
+      "reference_passed_tests": 55
+    },
+    "control_identity": "41bbba472965a9aa494858190ea9d6f9c7dfeea60e89e45233241e4e06407c49",
+    "controls_verified": true,
+    "derived_image_id": "sha256:977c12c579be9c05b289754766ac4b7693b10536d26c811c6ee42bd36b7137c6",
+    "gold": "PASS",
+    "id": "google__gson-2475",
+    "inventory_sha256": "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb",
+    "recipe_sha256": "78ce9e5a9672f54148004266a0b67ca7bb11b155c013fd22e25e61be9084396b",
+    "review_sha256": "c1a95214fd8ca734a69e96456161df8ff6f3b5c46992efc9903a264097e0c2fc",
+    "schema": 1,
+    "status": "VERIFIED",
+    "suite": "swe-polybench-java",
+    "task_identity": "41bbba472965a9aa494858190ea9d6f9c7dfeea60e89e45233241e4e06407c49",
+    "upstream_image_id": "sha256:a4417b8dfc7de7b0338809ab9a3c406c61a53087e6650d5d96f2653f002fdf2a",
+    "sha256": "1a080712f292d75690cc0de22a337ebb146bc19c9327748aaf92cc2234cf8ef0"
+  }
+}

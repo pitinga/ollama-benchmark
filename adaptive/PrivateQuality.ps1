@@ -1,0 +1,191 @@
+#requires -Version 7.2
+# Controlled 16K replay for the lexical cohort. No host execution of
+# generated answers and no functional score implied by lexical checks.
+function Get-AdaptivePrivateQualityPlan {
+    param([string]$Root,$Node,[string]$QueueIdentity)
+    if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'QUALITY_PENDING') {return}
+    $comparison=Get-AdaptivePrivateQueueComparison $Root $Node $QueueIdentity
+    $winner=$comparison.QualityReplayCandidate
+    if (!$winner) {return}
+    $profile=@($Node.Profiles|Where-Object {$_.Cache -ceq $winner.Cache -and $_.Campaign -ceq $winner.Campaign -and $_.SummarySha256 -ceq $winner.SummarySha256})
+    if ($profile.Count -ne 1) {throw 'QUALITY: ambiguous winning profile.'}
+    $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile[0] $Node.Digest $QueueIdentity
+    $qualification=$data.Qualifications[0]
+    $directory=Join-Path $Root $winner.Campaign
+    $identity=Read-AdaptiveStageJson (Join-Path $directory 'identity.json')
+    if (!(Get-AdaptiveFunctionalAdmission $qualification $identity.OllamaVersion)) {throw 'QUALITY: missing sequential admission.'}
+    # Verify every preceding rung, not merely the winning 16K summary.
+    foreach($rung in @($qualification.ContextResults|Select-Object -First 4)) {
+        $probe=$rung.BestSettings
+        $recorded=@($qualification.Probes|Where-Object {$_.Id -ceq $probe.Id -and $_.Context -eq $probe.Context})
+        $measured=@($qualification.Measurements|Where-Object {$_.Id -ceq $probe.Id -and $_.Context -eq $probe.Context})
+        if ($recorded.Count -ne 1 -or $measured.Count -ne 1 -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $recorded[0])) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $probe)) -or
+            !(Get-AdaptiveContextDecision $probe $measured[0]).ContextQualified) {throw 'QUALITY: prior rung not independently qualified.'}
+    }
+    if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $qualification.QualitySettings)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $winner.Probe))) {
+        throw 'QUALITY: selected probe differs from exact quality settings.'
+    }
+    # Immutable replay identity. Include the source performance summary,
+    # all settings and the exact original lexical workload definition.
+    $replay=[ordered]@{Schema=1;Protocol='3.8';Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Cache=$winner.Cache
+        Campaign=$winner.Campaign;PerformanceSha256=$winner.SummarySha256;Probe=$winner.Probe
+        FixtureSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveReviewCases)))}
+    [ordered]@{Replay=$replay;ReplaySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replay));Identity=$identity
+        Qualification=$qualification;Performance=$data;Directory=$directory}
+}
+function Write-AdaptivePrivateFunctionalAdmission {
+    param($Plan)
+    $replayJson=[Text.UTF8Encoding]::new($false).GetString((Get-AdaptiveJsonBytes $Plan.Replay))
+    if ((Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($replayJson))) -cne $Plan.ReplaySha256) {throw 'QUALITY: replay identity changed.'}
+    $admission=[ordered]@{schema=2;protocol='3.8';ollama=$Plan.Identity.OllamaVersion;qualification=$Plan.Qualification
+        replay_json=$replayJson;replay_sha256=$Plan.ReplaySha256}
+    $bytes=Get-AdaptiveJsonBytes $admission
+    $sha=Get-AdaptiveSha256 $bytes
+    $path=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional-admission-$sha.json") -MayNotExist
+    if (![IO.File]::Exists($path)){Write-AdaptiveAtomicBytes $path $bytes}
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha) {throw 'QUALITY: functional admission changed.'}
+    [ordered]@{Status='ADMISSION_PREPARED_NOT_EXECUTED';AdmissionSha256=$sha;ReplaySha256=$Plan.ReplaySha256;File=[IO.Path]::GetFileName($path)}
+}
+function Get-AdaptivePrivateHeuristicReceipt {
+    param($Plan)
+    $path=Assert-AdaptiveStagePath (Join-Path $Plan.Directory 'heuristic-summary.json') -MayNotExist
+    if (![IO.File]::Exists($path)) {return}
+    $summary=Read-AdaptiveStageJson $path
+    if ($summary.ReplayEvidenceSha256 -cne $Plan.ReplaySha256) {return}
+    if ($summary.Protocol -cne '3.8' -or $summary.Campaign -cne $Plan.Replay.Campaign -or
+        $summary.ScoreType -cne 'HEURISTIC_LEXICAL_EVIDENCE_NOT_FUNCTIONAL_CORRECTNESS' -or $summary.CasesPerVariant -ne 14 -or
+        @($summary.Models).Count -ne 1) {throw 'QUALITY: invalid heuristic summary.'}
+    $model=$summary.Models[0]
+    if ($model.Digest -cne $Plan.Replay.ManifestDigest -or $model.Name -cne 'benchmark-model:latest' -or $model.Context -ne 16384) {throw 'QUALITY: heuristic model identity mismatch.'}
+    $ids=@(Get-AdaptiveReviewCases|ForEach-Object {$_.Id})
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $attempted=0;$valid=0
+    foreach($row in @($model.Cases)) {
+        # Deferrals contain only a probe identity; they are not scores.
+        $id=([string]$row.Id) -creplace '^review-',''
+        if ($id -cnotin $ids -or !$seen.Add($id) -or $row.Context -ne 16384) {throw 'QUALITY: unexpected lexical case.'}
+        if ($row.Status -cin @('OK','INVALID_SAMPLE')) {
+            if ($row.CaseId -cne $id -or $row.EffectiveProfile.Status -cne 'VERIFIED' -or
+                $row.EffectiveProfile.EffectiveKvCache -cne $Plan.Replay.Cache -or $row.EffectiveProfile.FlashAttention -ne $true -or
+                ($null -ne $Plan.Replay.Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Plan.Replay.Probe $row.EffectiveProfile 1))) {throw 'QUALITY: lexical replay profile mismatch.'}
+            $attempted++
+            if ($row.Status -ceq 'OK') {$valid++}
+        }
+    }
+    if ($model.Attempted -ne $attempted -or $model.Valid -ne $valid -or $model.Completed -ne ($attempted -eq 14)) {throw 'QUALITY: inconsistent lexical summary counts.'}
+    [ordered]@{Status=if($model.Completed){'HEURISTIC_COMPLETED'}else{'HEURISTIC_RESUMABLE'}
+        Campaign=$Plan.Replay.Campaign;ReplaySha256=$Plan.ReplaySha256;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        Cache=$Plan.Replay.Cache;Context=16384;Attempted=$attempted;Valid=$valid;Scheduled=14
+        EvidencePct=$model.EvidencePct;ScoreType=$summary.ScoreType;FunctionalComplete=$false}
+}
+function Get-AdaptivePrivateQualityCompletion {
+    param($Plan,[string]$TaskBundle,[string]$RepositoryRoot)
+    if (!$Plan){return}
+    $heuristic=Get-AdaptivePrivateHeuristicReceipt $Plan
+    if (!$heuristic -or $heuristic.Status -cne 'HEURISTIC_COMPLETED'){return}
+    $admission=Write-AdaptivePrivateFunctionalAdmission $Plan
+    $functional=Get-AdaptivePrivateFunctionalCompletion $Plan $admission @{Name='benchmark-model:latest';Digest=$Plan.Replay.ManifestDigest} $TaskBundle $RepositoryRoot
+    if (!$functional){return}
+    $heuristic.FunctionalAdmission=$admission
+    $heuristic.Functional=$functional
+    $heuristic.FunctionalComplete=$functional.Complete -eq $true
+    $heuristic
+}
+function Invoke-AdaptivePrivateHeuristicReplayLocked {
+    param([string]$Root,$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
+        [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435,
+        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot,$ConditionalQ5)
+    $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity
+    if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
+    $q5Authorization=$null
+    if ($Node.Quantization -ceq 'Q5_K_M'){
+        $q5Authorization=Assert-AdaptivePrivateQ5Authorization $ConditionalQ5 $Node.Candidate $Node.Review
+        if (!$q5Authorization -or $plan.Identity.Q5AuthorizationSha256 -cne $q5Authorization.Sha256){throw 'Q5: quality replay authorization mismatch.'}
+    }
+    $completed=Get-AdaptivePrivateQualityCompletion $plan $TaskBundle $RepositoryRoot
+    if ($completed){return $completed}
+    $functionalAdmission=Write-AdaptivePrivateFunctionalAdmission $plan
+    $prior=Get-AdaptivePrivateHeuristicReceipt $plan
+    if ($prior -and $prior.Status -ceq 'HEURISTIC_COMPLETED' -and (!$TaskBundle -or ![IO.File]::Exists($TaskBundle))) {
+        $prior.FunctionalAdmission=$functionalAdmission
+        $prior.Functional=@{Status="FUNCTIONAL_TASK_BUNDLE_REQUIRED";Complete=$false}
+        return $prior
+    }
+    if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {
+        if ($prior) {$prior.FunctionalAdmission=$functionalAdmission;return $prior}
+        return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false;FunctionalAdmission=$functionalAdmission}
+    }
+    Assert-AdaptiveNoOutstandingOwnership $Root
+    $offline={param($models) Test-AdaptivePrivatePilotOffline $Root $Port}
+    if (!(& $offline $null)) {throw 'QUALITY: prior private server unresolved.'}
+    $externalPair=$null
+    if ($Node.Review.Method -ceq 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1'){
+        $inventory=Get-AdaptivePilotHardware
+        $externalPair=Get-AdaptivePrivateExternalDraftPair $Root $Node.Digest $Node.Candidate $Node.Review $inventory.RamBytes $DeadlineUtc
+    }
+    $session=$null
+    try {
+        $session=Start-AdaptiveOwnedServer $Root $Node.Digest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $plan.Replay.Cache -Port $Port -ExternalDraftPair $externalPair
+        $hardware=Get-AdaptivePilotHardware
+        if ($session.Version -cne $plan.Identity.OllamaVersion -or $session.ExecutableSha256 -cne $plan.Identity.RuntimeProfile.ExecutableSha256 -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $hardware)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $plan.Identity.Hardware))) {
+            throw 'QUALITY: runtime hardware or binary differs from qualification.'
+        }
+        $privateQualityRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0) Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
+        $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest
+        if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
+        if (@($catalog.Candidates).Count -eq 1){$catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $session.Version $externalPair}
+        $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
+        if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)) -cne $plan.Identity.CatalogSha256 -or
+            @($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Digest -cne $Node.Digest) {throw 'QUALITY: local catalog changed.'}
+        $qualityStore=New-AdaptiveCampaignStore $Root $plan.Identity
+        if ($qualityStore.IdentityHash -cne $plan.Replay.Campaign) {throw 'QUALITY: replay campaign identity changed.'}
+        $qualityCacheVerified=@{Value=$false}
+        $qualityAdmit={
+            param($candidate,$probe)
+            $estimate=if($qualityCacheVerified.Value){Get-AdaptiveContextBufferEstimate $candidate $probe.Context -EffectiveKvCache $plan.Replay.Cache -VerifiedFlashAttention}else{Get-AdaptiveContextBufferEstimate $candidate $probe.Context}
+            $buffer=Get-AdaptiveDraftBufferBytes $candidate $probe $estimate
+            if (!$buffer) {return @{Status='METADATA_REQUIRED'}}
+            $disk=Get-AdaptiveDiskBytes $Root
+            $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
+                ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
+            Get-AdaptiveHardwareAdmission $candidate $inventory $buffer
+        }
+        $qualityJournal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $qualityStore $state $candidate $probe}
+        $qualityProfileStart={param($candidate,$probe) New-AdaptiveLogCursor $session}
+        $qualityProfileVerify={
+            param($candidate,$probe,$cursor)
+            $fresh=Read-AdaptiveFreshLog $session $cursor
+            if ($externalPair){Get-AdaptiveExternalRunnerEvidence $fresh $plan.Replay.Cache $probe $externalPair (Join-Path $session.ModelsDirectory 'blobs')}
+            else{Get-AdaptiveRunnerLaunchEvidence $fresh $plan.Replay.Cache -Probe $probe}
+        }
+        # Fresh 2K check establishes quantized KV evidence for this launch.
+        # No credit from old log files or cached performance checkpoints.
+        foreach($probe in @($plan.Qualification.ContextResults[0].BestSettings,$plan.Replay.Probe)){
+            if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false}}
+            $check=Invoke-AdaptiveRuntimeProbe $catalog.Candidates[0] $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify
+            if ($check.EffectiveProfile.Status -cne 'VERIFIED' -or $check.EffectiveProfile.EffectiveKvCache -cne $plan.Replay.Cache -or
+                !(Get-AdaptiveContextDecision $probe $check).ContextQualified) {
+                return @{Status='QUALITY_REVALIDATION_DEFERRED';Reason=$check.Status;Context=$probe.Context;FunctionalComplete=$false}
+            }
+            $qualityCacheVerified.Value=$true
+        }
+        $reviewMeasure={
+            param($candidate,$probe,$case)
+            Invoke-AdaptiveRuntimeProbe $candidate $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify -ReviewCase $case
+        }
+        if (!$prior -or $prior.Status -cne "HEURISTIC_COMPLETED") {
+            Invoke-AdaptiveHeuristicReviews @($plan.Qualification) $catalog $qualityStore $session.Version $DeadlineUtc $reviewMeasure -ReplayEvidenceSha256 $plan.ReplaySha256
+        }
+        Write-AdaptiveCampaignReport $qualityStore $plan.Performance $DeadlineUtc $StartedUtc
+        $receipt=Get-AdaptivePrivateHeuristicReceipt $plan
+        if (!$receipt) {return @{Status='HEURISTIC_RESUMABLE';FunctionalComplete=$false}}
+        $receipt.FunctionalAdmission=$functionalAdmission
+        if ($receipt.Status -ceq 'HEURISTIC_COMPLETED') {
+            $receipt.Functional=Invoke-AdaptivePrivateFunctionalChild $Python $RepositoryRoot $TaskBundle $plan $functionalAdmission $catalog.Candidates[0] $plan.Replay.Probe $DeadlineUtc $privateQualityRequest $qualityAdmit $qualityJournal $qualityProfileStart $qualityProfileVerify ('thinking' -cin @($session.Show.capabilities))
+            $receipt.FunctionalComplete=$receipt.Functional.Complete -eq $true
+        }
+        $receipt
+    } finally {if($session){Stop-AdaptiveOwnedServer $session}}
+}

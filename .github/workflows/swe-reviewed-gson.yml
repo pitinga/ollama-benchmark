@@ -1,0 +1,61 @@
+name: Verify reviewed real SWE instances
+on:
+  push:
+    branches: [main, 'feature/**']
+    paths: ['quality/swe_reviewed_gson.py', 'quality/swe_dayjs.py', 'quality/swe_pytest.py', 'quality/swe_worker.py', 'quality/swe.py', 'quality/swe_results.py', 'quality/swe_recipe_runner.py', 'quality/swe-recipe-tests.sh', 'quality/verify_swe.py', 'quality/run.py', 'quality/swe_catalog.py', 'quality/swe_plan.py', 'quality/data/swe-image-inventory-2026-12-07.json', '.github/workflows/swe-reviewed-gson.yml']
+  workflow_dispatch:
+    inputs:
+      case:
+        description: 'Run all reviewed cases or only one affected case'
+        required: true
+        default: all
+        type: choice
+        options: [all, google__gson-2549, google__gson-2475, google__gson-2479, apache__rocketmq-1636, apache__rocketmq-7964, iamkun__dayjs_1008, iamkun__dayjs_1019, iamkun__dayjs_1567, iamkun__dayjs_882, iamkun__dayjs_1470, iamkun__dayjs_589, iamkun__dayjs_957, iamkun__dayjs_872, yt-dlp__yt-dlp-4841]
+permissions:
+  contents: read
+concurrency:
+  group: swe-reviewed-gson-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  review-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Validate all reviewed identities before allocating image runners
+        run: python quality/swe_reviewed_gson.py --contract-only --inventory quality/data/swe-image-inventory-2026-12-07.json
+      - run: python -m unittest discover -s quality/tests -p test_swe_reviewed_gson.py -v
+      - run: python -m unittest discover -s quality/tests -p test_swe_results.py -v
+      - run: python -m unittest discover -s quality/tests -p test_swe_worker.py -v
+  controls:
+    needs: review-contract
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        case: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.case != 'all' && format('["{0}"]', inputs.case) || '["google__gson-2549","google__gson-2475","google__gson-2479","apache__rocketmq-1636","apache__rocketmq-7964","iamkun__dayjs_1008","iamkun__dayjs_1019","iamkun__dayjs_1567","iamkun__dayjs_882","iamkun__dayjs_1470","iamkun__dayjs_589","iamkun__dayjs_957","iamkun__dayjs_872","yt-dlp__yt-dlp-4841"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install huggingface-hub==0.36.0
+      - name: Run actual reviewed base and reference controls offline
+        run: |
+          python quality/swe_reviewed_gson.py --case '${{ matrix.case }}' --inventory quality/data/swe-image-inventory-2026-12-07.json --report "${RUNNER_TEMP}/swe-gson-control-receipt.json"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: swe-gson-control-receipt-${{ matrix.case }}
+          path: ${{ runner.temp }}/swe-gson-control-receipt.json
+          retention-days: 7
+          if-no-files-found: error

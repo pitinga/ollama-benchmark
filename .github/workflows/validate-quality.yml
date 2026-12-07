@@ -1,0 +1,92 @@
+name: Validate functional coding benchmarks
+on:
+  push:
+    branches: [main, 'feature/**']
+    paths: ['quality/**', 'adaptive/PrivateBroker.ps1', 'adaptive/Functional.ps1', '.github/workflows/validate-quality.yml']
+  pull_request:
+    branches: [main]
+    types: [ready_for_review]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  unit:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m compileall -q quality
+      - run: python -m unittest discover -s quality/tests -v
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: docker build -f quality/Dockerfile.evalplus -t ollama-quality-evalplus:0.3.1 quality
+      - run: docker pull node:24-bookworm-slim
+      - run: docker build -f quality/Dockerfile.java -t ollama-quality-java:25 quality
+      - run: docker build -f quality/Dockerfile.typescript -t ollama-quality-typescript:24 quality
+      - run: docker build -f quality/Dockerfile.exercise-node -t ollama-quality-exercise-node:24 quality
+      - run: docker build -f quality/Dockerfile.groovy -t ollama-quality-groovy:4.0.24 quality
+      - name: Build Godot evaluator with official asset digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest=$(gh api repos/godotengine/godot-builds/releases/tags/4.7.2-stable --jq '.assets[] | select(.name == "Godot_v4.7.2-stable_linux.x86_64.zip") | .digest')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker build --build-arg GODOT_SHA256="${digest#sha256:}" -f quality/Dockerfile.godot -t ollama-quality-godot:4.7.2 quality
+      - name: Exercise supported adapters inside restricted Linux containers
+        env:
+          RUN_DOCKER_TESTS: '1'
+        run: python -m unittest discover -s quality/tests -v
+  gradle-testkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: docker build -f quality/Dockerfile.gradle -t ollama-quality-gradle:9.1.0 quality
+      - name: Validate every Gradle TestKit reference and negative control
+        env:
+          RUN_GRADLE_TESTS: '1'
+        run: python -m unittest discover -s quality/tests -p test_gradle.py -v
+  swe-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: docker build -f quality/Dockerfile.swe-fixture -t ollama-quality-swe-fixture:1 quality
+      - name: Validate isolated repository patch controls
+        env:
+          RUN_SWE_TESTS: '1'
+        run: python -m unittest discover -s quality/tests -p test_swe.py -v
+  swe-upstream-catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install huggingface-hub==0.36.0
+      - name: Validate real pinned SWE data schemas and seven cohort candidate counts
+        run: python quality/swe_catalog.py --output "${RUNNER_TEMP}/swe-catalog.json"
+      - name: Select 105 real candidates for reviewed preparation (no controls claimed)
+        run: python quality/swe_plan.py --catalog "${RUNNER_TEMP}/swe-catalog.json" --verified "${RUNNER_TEMP}/not-yet-verified.json" --output "${RUNNER_TEMP}/swe-preparation-queue.json" --require-complete

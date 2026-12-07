@@ -1,0 +1,241 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+foreach($module in @('Policy','Metadata','Hardware','Checkpoint','Transport','RemoteCatalog','Download','AutoReview')){. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
+function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
+$license=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../adaptive/licenses/Apache-2.0.txt'))
+$ld=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($license))
+$manifest=@{Digest=('a'*64);SizeBytes=2GB;LicenseDigests=@($ld);Descriptors=@()}
+$catalog=@{LicenseTexts=@{$ld=$license}}
+Assert-Equal (Get-AdaptiveApprovedLicense $catalog $manifest) 'Apache-2.0' 'complete known license'
+$catalog.LicenseTexts[$ld]+=' extra terms'
+Assert-Equal ($null -eq (Get-AdaptiveApprovedLicense $catalog $manifest)) $true 'changed license refused'
+$bad='Apache-2.0';$badHash=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($bad))
+$catalog.LicenseTexts[$badHash]=$bad;$manifest.LicenseDigests=@($badHash)
+Assert-Equal ($null -eq (Get-AdaptiveApprovedLicense $catalog $manifest)) $true 'identifier alone refused'
+$catalog.LicenseTexts[$ld]=$license;$manifest.LicenseDigests=@($ld)
+$references=Get-AdaptiveLicenseReferences
+foreach($id in @('MIT','BSD-2-Clause','BSD-3-Clause','Unlicense','CC0-1.0')){
+    $text=$references[$id].Replace('<year>','2026').Replace('<copyright holders>','Example Foundation').Replace('<owner>','Example Foundation')
+    $digest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($text))
+    $catalog.LicenseTexts[$digest]=$text;$manifest.LicenseDigests=@($digest)
+    Assert-Equal (Get-AdaptiveApprovedLicense $catalog $manifest) $id "known complete $id"
+    $modified="$text Additional restriction applies."
+    $badDigest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($modified))
+    $catalog.LicenseTexts[$badDigest]=$modified;$manifest.LicenseDigests=@($digest,$badDigest)
+    Assert-Equal ($null -eq (Get-AdaptiveApprovedLicense $catalog $manifest)) $true 'any unknown layer blocks approval'
+}
+$manifest.LicenseDigests=@($ld)
+$mem=[IO.MemoryStream]::new();$bw=[IO.BinaryWriter]::new($mem)
+function Write-Str([string]$value){$data=[Text.Encoding]::UTF8.GetBytes($value);$bw.Write([uint64]$data.Length);$bw.Write($data)}
+$bw.Write([uint32]0x46554747);$bw.Write([uint32]3);$bw.Write([uint64]1);$bw.Write([uint64]7)
+Write-Str 'general.architecture';$bw.Write([uint32]8);Write-Str 'qwen2'
+foreach($kv in @(@('general.file_type',15),@('qwen2.context_length',32768),@('qwen2.block_count',24),
+    @('qwen2.attention.head_count_kv',4),@('qwen2.attention.head_count',16),@('qwen2.embedding_length',2048))){
+    Write-Str $kv[0];$bw.Write([uint32]4);$bw.Write([uint32]$kv[1])
+}
+$bw.Flush();$prefix=$mem.ToArray();$bw.Dispose();$mem.Dispose()
+$candidate=@{Name='one:4b';Family='one';Tag='4b';Digest=$manifest.Digest;SizeBytes=2GB;Quantization='Q4_K_M';Status='REMOTE_REVIEW_REQUIRED';LicenseDigests=@($ld)}
+$geometry=Get-AdaptiveRemoteGgufGeometry $prefix $candidate
+Assert-Equal $geometry.Architecture 'qwen2' 'GGUF geometry from actual metadata'
+Assert-Equal ($geometry.ContextBufferBytes -gt 1GB) $true 'conservative estimate'
+$badPrefix=[byte[]]$prefix.Clone();$badPrefix[0]=0
+Assert-Throws {Get-AdaptiveRemoteGgufGeometry $badPrefix $candidate} 'bad magic'
+Assert-Throws {Get-AdaptiveRemoteGgufGeometry ([byte[]]$prefix[0..($prefix.Length-2)]) $candidate} 'truncated header'
+$candidate.Quantization='Q3_K_M'
+Assert-Equal ($null -eq (Get-AdaptiveRemoteGgufGeometry $prefix $candidate)) $true 'file type mismatch'
+$candidate.Quantization='Q4_K_M'
+$manifest.Descriptors=@(@{Digest=('b'*64);Bytes=$prefix.Length;MediaType='application/vnd.ollama.image.model'})
+$catalog.Candidates=@($candidate)
+$review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {param($f,$t,$until)$manifest} -PrefixFetcher {param($f,$d,$until,$guard)return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $review.Reviews.Count 1 'auto review produced'
+Assert-Equal $review.Reviews[0].GeometryVerified $true 'bounded geometry accepted'
+Assert-Equal $review.Reviews[0].ModelBlobDigest ('b'*64) 'pinned layer'
+$root=Join-Path ([IO.Path]::GetTempPath()) ('auto-review-prefix-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($root)
+    $blob=Join-Path $root 'fixture.gguf';[IO.File]::WriteAllBytes($blob,$prefix)
+    Assert-AdaptiveAutomaticReviewBlob $review.Reviews[0] $manifest.Digest $blob $prefix.Length ([datetime]::UtcNow.AddMinutes(5)) {}
+    $altered=[byte[]]$prefix.Clone();$altered[0]=0
+    [IO.File]::WriteAllBytes($blob,$altered)
+    Assert-Throws {Assert-AdaptiveAutomaticReviewBlob $review.Reviews[0] $manifest.Digest $blob $prefix.Length ([datetime]::UtcNow.AddMinutes(5)) {}} 'different full-blob prefix refused before launch'
+}finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+$review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -MaximumPrefixBytes 1 -ManifestFetcher {param($f,$t,$until)$manifest} -PrefixFetcher {throw 'unexpected range'} -FreeBytes {8GB}
+Assert-Equal $review.Reviews.Count 0 'metadata budget respected'
+Assert-Equal $review.Outcomes[0].Status 'REVIEW_BUDGET_DEFERRED' 'bounded deferral'
+# Full metadata and tensor directory evidence; quantization type and
+# offsets differ while tokenizer, source and dimensions remain identical.
+function New-PairPrefix([uint32]$Type,[string]$Revision,[uint64]$Dimension,[string]$Tokenizer){
+    $stream=[IO.MemoryStream]::new();$writer=[IO.BinaryWriter]::new($stream)
+    function Put([string]$value){$data=[Text.Encoding]::UTF8.GetBytes($value);$writer.Write([uint64]$data.Length);$writer.Write($data)}
+    try{
+        $writer.Write([uint32]0x46554747);$writer.Write([uint32]3);$writer.Write([uint64]1);$writer.Write([uint64]9)
+        Put 'general.architecture';$writer.Write([uint32]8);Put 'qwen2'
+        Put 'general.source.repo_url';$writer.Write([uint32]8);Put $Revision
+        Put 'tokenizer.ggml.model';$writer.Write([uint32]8);Put $Tokenizer
+        foreach($kv in @(@('general.file_type',$Type),@('qwen2.context_length',32768),@('qwen2.block_count',24),
+            @('qwen2.attention.head_count_kv',4),@('qwen2.attention.head_count',16),@('qwen2.embedding_length',2048))){
+            Put $kv[0];$writer.Write([uint32]4);$writer.Write([uint32]$kv[1])
+        }
+        Put 'blk.0.attn_q.weight';$writer.Write([uint32]2);$writer.Write($Dimension);$writer.Write([uint64]2048)
+        $writer.Write($Type);$writer.Write([uint64]($Type*32));$writer.Flush()
+        return ,$stream.ToArray()
+    }finally{$writer.Dispose();$stream.Dispose()}
+}
+$rev='https://huggingface.co/example/model/tree/'+('1'*40)
+$c4=[ordered]@{Family='one';Tag='4b-instruct-q4_K_M';Quantization='Q4_K_M';SizeBytes=2GB;ParametersB=4;ConfigModelFamily='qwen2';ConfigCapabilities=@('completion')}
+$c5=[ordered]@{};foreach($key in $c4.Keys){$c5[$key]=$c4[$key]}
+$c5.Tag='4b-instruct-q5_K_M';$c5.Quantization='Q5_K_M';$c5.SizeBytes=3GB
+$m4=@{Descriptors=@(@{MediaType='application/vnd.ollama.image.model';Digest=('1'*64);Bytes=2GB},@{MediaType='application/vnd.ollama.image.template';Digest=('2'*64);Bytes=100})}
+$m5=@{Descriptors=@(@{MediaType='application/vnd.ollama.image.model';Digest=('3'*64);Bytes=3GB},$m4.Descriptors[1])}
+$g4=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 15 $rev 2048 'bpe') $c4
+$g5=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 17 $rev 2048 'bpe') $c5
+$p4=Get-AdaptiveRemotePairEvidence $c4 $m4 $g4;$p5=Get-AdaptiveRemotePairEvidence $c5 $m5 $g5
+Assert-Equal ($p4.Key -cmatch '^[a-f0-9]{64}$') $true 'complete structural pair evidence'
+Assert-Equal $p4.Key $p5.Key 'same declared revision and structure across quantization'
+foreach($alter in @(@{Rev=($rev -replace '1{40}$',('2'*40));Dim=2048;Tokenizer='bpe'},@{Rev=$rev;Dim=4096;Tokenizer='bpe'},@{Rev=$rev;Dim=2048;Tokenizer='other'})){
+    $g=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 17 $alter.Rev $alter.Dim $alter.Tokenizer) $c5
+    Assert-Equal ((Get-AdaptiveRemotePairEvidence $c5 $m5 $g).Key -cne $p4.Key) $true 'different source, shapes or tokenizer not equivalent'
+}
+$g=Get-AdaptiveRemoteGgufGeometry (New-PairPrefix 17 'https://huggingface.co/example/model' 2048 'bpe') $c5
+Assert-Equal ($null -eq (Get-AdaptiveRemotePairEvidence $c5 $m5 $g)) $true 'mutable source not enough'
+$m5.Descriptors[1]=@{MediaType='application/vnd.ollama.image.template';Digest=('4'*64);Bytes=100}
+Assert-Equal ((Get-AdaptiveRemotePairEvidence $c5 $m5 $g5).Key -cne $p4.Key) $true 'different template not equivalent'
+$full=New-PairPrefix 17 $rev 2048 'bpe'
+$partial=[byte[]]$full[0..($full.Length-5)]
+$g=Get-AdaptiveRemoteGgufGeometry $partial $c5
+Assert-Equal ($null -eq $g.Comparison) $true 'truncated tensor directory only permits geometry'
+# An external draft must remain outside the ordinary admission list.
+$external=@{Digest=$manifest.Digest;SizeBytes=($prefix.Length*2);LicenseDigests=@($ld);Descriptors=@(
+    @{Digest=('b'*64);Bytes=$prefix.Length;MediaType='application/vnd.ollama.image.model'},
+    @{Digest=('c'*64);Bytes=$prefix.Length;MediaType='application/vnd.ollama.image.draft'})}
+$candidate.SizeBytes=$external.SizeBytes
+$candidate.DraftConfig=@{ModelFormat='gguf';Architecture='qwen2'}
+$pref=Get-AdaptiveExternalDraftPreflight $candidate $external $prefix $prefix 16GB
+Assert-Equal $pref.Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'no tokenizer proof from architecture alone'
+Assert-Equal $pref.CanStage $false 'external preflight cannot stage'
+$review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {param($f,$t,$until)$external} -PrefixFetcher {param($f,$d,$until,$guard)return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $review.Reviews.Count 0 'external manifest not authorized by ordinary review'
+Assert-Equal $review.Outcomes[0].Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'diagnostic preserved'
+Assert-Equal $review.PrefixBytesCharged ($prefix.Length*2) 'both prefixes charged'
+function New-ExternalPrefix([string]$Arch,[uint32]$Type,[string]$Token,[int]$Hidden=2048,[int[]]$Layers=@(0,1,2)){
+    $stream=[IO.MemoryStream]::new();$writer=[IO.BinaryWriter]::new($stream)
+    function PutText([string]$value){$raw=[Text.Encoding]::UTF8.GetBytes($value);$writer.Write([uint64]$raw.Length);$writer.Write($raw)}
+    try{
+        $writer.Write([uint32]0x46554747);$writer.Write([uint32]3);$writer.Write([uint64]1)
+        $count=if($Arch -ceq 'eagle3'){13}else{11}
+        $writer.Write([uint64]$count)
+        PutText 'general.architecture';$writer.Write([uint32]8);PutText $Arch
+        PutText 'tokenizer.ggml.model';$writer.Write([uint32]8);PutText 'bpe'
+        PutText 'tokenizer.ggml.tokens';$writer.Write([uint32]9);$writer.Write([uint32]8);$writer.Write([uint64]2);PutText 'a';PutText $Token
+        foreach($entry in @(@('general.file_type',$Type),@("$Arch.context_length",16384),@("$Arch.block_count",4),
+            @("$Arch.embedding_length",2048),@("$Arch.attention.head_count",16),@("$Arch.attention.head_count_kv",4),
+            @("$Arch.attention.key_length",128),@("$Arch.attention.value_length",128))){
+            PutText $entry[0];$writer.Write([uint32]4);$writer.Write([uint32]$entry[1])
+        }
+        if($Arch -ceq 'eagle3'){
+            PutText 'eagle3.target_hidden_size';$writer.Write([uint32]4);$writer.Write([uint32]$Hidden)
+            PutText 'eagle3.target_layers';$writer.Write([uint32]9);$writer.Write([uint32]4);$writer.Write([uint64]$Layers.Length)
+            foreach($layer in $Layers){$writer.Write([uint32]$layer)}
+        }
+        $writer.Flush();return ,$stream.ToArray()
+    }finally{$writer.Dispose();$stream.Dispose()}
+}
+$target=New-ExternalPrefix 'qwen2' 15 'b'
+foreach($kind in @('qwen2','eagle3')){
+    $draftPrefix=New-ExternalPrefix $kind 15 'b'
+    $external.Descriptors[0].Bytes=$target.Length
+    $external.Descriptors[1].Bytes=$draftPrefix.Length
+    $external.SizeBytes=$target.Length+$draftPrefix.Length
+    $candidate.SizeBytes=$external.SizeBytes;$candidate.DraftConfig.Architecture=$kind
+    $pref=Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 16GB
+    Assert-Equal $pref.Status 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED' "$kind valid metadata"
+    Assert-Equal $pref.MaximumContext 16384 "$kind bounded context"
+    Assert-Equal $pref.EstimatedRequiredRamBytes ($external.SizeBytes+$pref.TargetContextBufferBytes+$pref.DraftContextBufferBytes+1GB) "$kind both buffers and weights charged"
+    Assert-Equal $pref.CanExecute $false "$kind no execution permission"
+    Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 1GB).Status 'EXTERNAL_DRAFT_HARDWARE_INELIGIBLE' "$kind RAM gate"
+}
+$changed=New-ExternalPrefix 'eagle3' 15 'b' -Layers @(0,1,4)
+$external.Descriptors[1].Bytes=$changed.Length
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_METADATA_REQUIRED' 'invalid target layer'
+$changed=New-ExternalPrefix 'eagle3' 15 'b' -Hidden 4096
+$external.Descriptors[1].Bytes=$changed.Length
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_METADATA_REQUIRED' 'incompatible hidden width'
+$changed=New-ExternalPrefix 'eagle3' 1 'b'
+$external.Descriptors[1].Bytes=$changed.Length
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_WEIGHT_QUANTIZATION_BLOCKED' 'FP16 draft refused'
+$changed=New-ExternalPrefix 'qwen2' 15 'different'
+$external.Descriptors[1].Bytes=$changed.Length
+$candidate.DraftConfig.Architecture='qwen2'
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'different tokenizer refused'
+# Real byte files with content-derived descriptors, not arbitrary digest labels.
+$target=New-ExternalPrefix 'qwen2' 15 'b'
+$draftPrefix=New-ExternalPrefix 'qwen2' 12 'b'
+$targetDigest=Get-AdaptiveSha256 $target;$draftDigest=Get-AdaptiveSha256 $draftPrefix
+$external.Descriptors=@(@{Digest=$targetDigest;Bytes=$target.Length;MediaType='application/vnd.ollama.image.model'},
+    @{Digest=$draftDigest;Bytes=$draftPrefix.Length;MediaType='application/vnd.ollama.image.draft'})
+$external.SizeBytes=$target.Length+$draftPrefix.Length
+$candidate.SizeBytes=$external.SizeBytes;$candidate.DraftConfig.Architecture='qwen2'
+$pref=Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 16GB
+$e2=Get-AdaptiveExternalDraftRungEstimate $pref 2048
+$e16=Get-AdaptiveExternalDraftRungEstimate $pref 16384
+Assert-Equal ($e16.RequiredRamBytes -gt $e2.RequiredRamBytes) $true 'both caches scale by rung'
+Assert-Equal ($null -eq (Get-AdaptiveExternalDraftRungEstimate $pref 32768)) $true 'draft context ceiling'
+Assert-Equal ($null -eq (Get-AdaptiveExternalDraftRungEstimate $pref 2048 -Cache q4_0)) $true 'no unverified cache credit'
+$e4=Get-AdaptiveExternalDraftRungEstimate $pref 2048 -Cache q4_0 -VerifiedFlashAttention
+Assert-Equal ($e4.BufferBytes -lt $e2.BufferBytes) $true 'verified quantized dual cache'
+$root=Join-Path ([IO.Path]::GetTempPath()) ('dual-blob-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($root)
+    $targetPath=Join-Path $root "sha256-$targetDigest";$draftPath=Join-Path $root "sha256-$draftDigest"
+    [IO.File]::WriteAllBytes($targetPath,$target);[IO.File]::WriteAllBytes($draftPath,$draftPrefix)
+    $until=[datetime]::UtcNow.AddMinutes(1)
+    $pair=Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {}
+    Assert-Equal $pair.Method 'EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1' 'dual full blob verification'
+    Assert-Equal $pair.CanExecute $false 'blob evidence not runtime authorization'
+    $pref.DraftGeometry.Blocks=2
+    Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {}} 'changed draft geometry'
+    $pref=Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 16GB
+    $changed=[byte[]]$draftPrefix.Clone();$changed[-1]=$changed[-1] -bxor 1
+    [IO.File]::WriteAllBytes($draftPath,$changed)
+    Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {}} 'tampered auxiliary weight'
+    [IO.File]::WriteAllBytes($draftPath,$draftPrefix)
+    Assert-Throws {Get-AdaptiveVerifiedExternalDraftPair $candidate $external $pref $root 16GB $until {throw 'guard'}} 'RAM guard honored'
+}finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+Write-Host 'Automatic remote review controls passed.'
+
+
+# Full manifest/review contract: ordinary reviews must not admit a draft.
+$target=New-ExternalPrefix 'qwen2' 15 'b'
+$draftPrefix=New-ExternalPrefix 'qwen2' 12 'b'
+$targetDigest=Get-AdaptiveSha256 $target;$draftDigest=Get-AdaptiveSha256 $draftPrefix
+$cfg=[Text.Encoding]::UTF8.GetBytes('{"model_format":"gguf","draft":{"model_format":"gguf","architecture":"qwen2"}}')
+$licenseBytes=[Text.Encoding]::UTF8.GetBytes($license)
+$rawManifest=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
+    config=@{digest=('sha256:'+(Get-AdaptiveSha256 $cfg));size=$cfg.Length;mediaType='application/vnd.docker.container.image.v1+json'}
+    layers=@(@{digest="sha256:$targetDigest";size=$target.Length;mediaType='application/vnd.ollama.image.model'},
+        @{digest="sha256:$draftDigest";size=$draftPrefix.Length;mediaType='application/vnd.ollama.image.draft'},
+        @{digest=('sha256:'+(Get-AdaptiveSha256 $licenseBytes));size=$licenseBytes.Length;mediaType='application/vnd.ollama.image.license'})}
+$manifest=ConvertFrom-AdaptiveRegistryManifest $rawManifest
+$remote=@{Name='one:4b';Family='one';Tag='4b';Digest=$manifest.Digest;SizeBytes=$manifest.SizeBytes;Quantization='Q4_K_M'
+    Status='REMOTE_REVIEW_REQUIRED';LicenseDigests=$manifest.LicenseDigests;Installed=$false;Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED'
+    TextGeneration=$true;ModelFormat='gguf';DraftConfig=@{ModelFormat='gguf';Architecture='qwen2'}}
+$catalog.Candidates=@($remote)
+$script:prefixes=@{$targetDigest=$target;$draftDigest=$draftPrefix}
+$review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {param($f,$tag,$until)$manifest} -PrefixFetcher {param($f,$desc,$until,$guard)return ,$script:prefixes[$desc.Digest]} -FreeBytes {8GB}
+Assert-Equal $review.Reviews.Count 1 'external review is separately generated'
+$receipt=$review.Reviews[0]
+Assert-Equal $receipt.Method 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1' 'distinct authorization'
+Assert-Equal $review.Outcomes[0].Status 'EXTERNAL_DRAFT_STAGING_REVIEWED' 'catalog outcome'
+$hw=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB}
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'STAGING_ADMITTED' 'both layers admitted by exact review'
+$ordinary=@{};foreach($key in $receipt.Keys){$ordinary[$key]=$receipt[$key]};$ordinary.Method='BOUNDED_AUTO_REVIEW_V1'
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $ordinary $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'ordinary review cannot admit draft'
+$receipt.ExternalDraftSha256='f'*64
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'changed external receipt rejected'
+$receipt.ExternalDraftSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt.ExternalDraft)
+$hw.AvailableRamBytes=1GB
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'RAM_ADMISSION_DEFERRED' 'live RAM admission still required'
+$hw.AvailableRamBytes=12GB;$remote.Quantization='Q5_K_M'
+Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'external Q5 not authorized by Q4 review'
+Write-Host 'External staging review controls passed.'

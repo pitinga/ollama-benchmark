@@ -1,0 +1,75 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../adaptive/Policy.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Hardware.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Scheduler.ps1')
+$script:Checks=0
+function Assert-Equal($Actual,$Expected,[string]$Label){
+    if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"}
+    $script:Checks++
+}
+$h=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=50GB;ReportDiskFreeBytes=10GB;DedicatedVerified=$true;DedicatedShared=$true;DedicatedFreeBytes=8GB}
+$c=@{SizeBytes=6GB;Locality='LOCAL_VERIFIED';TextGeneration=$true;Digest=('a'*64);Installed=$false;DedicatedOffloadVerified=$true}
+$a=Get-AdaptiveHardwareAdmission $c $h 1GB
+Assert-Equal $a.Status 'PENDING' 'normal admission'
+Assert-Equal $a.DedicatedCreditBytes 0 'shared not double-counted'
+Assert-Equal $a.DownloadBytes 6GB 'download estimate'
+$h.AvailableRamBytes=7GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'RAM_ADMISSION_DEFERRED' 'current RAM'
+$h.AvailableRamBytes=8GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'exact reserve'
+$h.DedicatedShared=$false
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).DedicatedCreditBytes 6GB 'single verified offload capped by size'
+$c.DedicatedOffloadVerified=$false
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).DedicatedCreditBytes 0 'unverified offload'
+$h.ModelDiskFreeBytes=20GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'DISK_ADMISSION_DEFERRED' 'disk reserve'
+$c.Installed=$true
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'installed no new download'
+$c.Installed=$false;$h.ModelDiskFreeBytes=50GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'no cumulative download limit'
+$h.TotalRamBytes=128GB;$h.AvailableRamBytes=120GB;$h.ModelDiskFreeBytes=100GB
+$c.SizeBytes=50GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'larger than historical 43 GiB admitted'
+$h.ModelDiskFreeBytes=64GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'DISK_ADMISSION_DEFERRED' 'actual disk reserve'
+$h.ModelDiskFreeBytes=65GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'exact remaining disk reserve'
+$h.TotalRamBytes=16GB;$h.AvailableRamBytes=8GB;$h.ModelDiskFreeBytes=50GB
+$c.SizeBytes=16GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'HARDWARE_INELIGIBLE' 'physical upper limit'
+$c.Locality='UNVERIFIED'
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'METADATA_REQUIRED' 'unknown locality'
+$configs=@(Get-AdaptiveInitialConfigurations 12 8192 -GpuAvailable)
+Assert-Equal ($configs.Id -join ',') 'auto-gpu,cpu' 'endpoints first'
+Assert-Equal $configs[0].Threads 6 'GPU prior'
+Assert-Equal $configs[0].Context 2048 'always start at 2K'
+Assert-Equal $configs[1].Context 2048 'CPU also starts at 2K'
+Assert-Equal $configs[1].Threads 8 'CPU prior'
+Assert-Equal @(Get-AdaptiveInitialConfigurations 4 2048).Count 1 'CPU only'
+Assert-Equal @(Get-AdaptiveInitialConfigurations 4 1024).Count 0 'unsupported context'
+function New-M([string]$Id,[double]$A,[double]$B,[string]$Status='OK'){
+    @{Id=$Id;Status=$Status;Samples=@(@{Status='OK';Rate=$A;OutputTokens=64;DoneReason='length'},@{Status='OK';Rate=$B;OutputTokens=64;DoneReason='length'})}
+}
+$ids=@('auto-gpu','cpu')
+$ms=@((New-M 'auto-gpu' 4.1 4.2),(New-M 'cpu' 4.7 4.8))
+$d=Get-AdaptiveScreenDecision $ids $ms -BoundedSearchFinished
+Assert-Equal $d.Status 'BELOW_PERFORMANCE_FLOOR' 'all confirmed below'
+Assert-Equal $d.Prune $true 'prune'
+Assert-Equal $d.WinnerId 'cpu' 'best minimum'
+Assert-Equal (Get-AdaptiveScreenDecision $ids $ms).Prune $false 'search unfinished'
+Assert-Equal (Get-AdaptiveScreenDecision $ids @($ms[0]) -BoundedSearchFinished).Prune $false 'missing endpoint'
+$ms[0].Status='RAM_LIMIT'
+Assert-Equal (Get-AdaptiveScreenDecision $ids $ms -BoundedSearchFinished).Prune $false 'load failure not evidence'
+$ms[0]=New-M 'auto-gpu' 5 5.1
+Assert-Equal (Get-AdaptiveScreenDecision $ids $ms -BoundedSearchFinished).Prune $false 'exact five'
+$ms[0]=New-M 'auto-gpu' 10 10.1
+$d=Get-AdaptiveScreenDecision $ids $ms -BoundedSearchFinished
+Assert-Equal $d.Status 'NORMAL_ADAPTIVE' 'exact ten'
+Assert-Equal $d.QualityEligible $false 'short screening cannot admit quality'
+$nodes=@(@{Name='a:8b';Family='a';ParametersB=8;Status='PENDING'},@{Name='a:2b';Family='a';ParametersB=2;Status='PENDING'},@{Name='b:3b';Family='b';ParametersB=3;Status='PENDING'})
+Assert-Equal (Get-AdaptiveNextCandidate $nodes).Name 'a:2b' 'smallest first'
+Assert-Equal (Get-AdaptiveNextCandidate $nodes @('a')).Name 'b:3b' 'fair family scheduling'
+$nodes[1].Status='SKIPPED_ANCESTOR_BELOW_FLOOR'
+Assert-Equal (Get-AdaptiveNextCandidate $nodes @('b')).Name 'a:8b' 'skip pruned nodes'
+Write-Host "$script:Checks hardware and scheduler assertions passed."

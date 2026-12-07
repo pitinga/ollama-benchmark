@@ -1,0 +1,79 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+foreach($module in @('Policy','Metadata','Catalog','Checkpoint','RemoteCatalog')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
+function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
+$cfg=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='qwen2';model_type='3B';file_type='Q4_K_M';capabilities=@('completion');context_length=32768;requires='0.40.0'}
+$fixtureLicenseBytes=[Text.Encoding]::UTF8.GetBytes('Local fixture license; review required.')
+$cd=Get-AdaptiveSha256 $cfg;$ld=Get-AdaptiveSha256 $fixtureLicenseBytes
+$manifest=@{Digest=('a'*64);SizeBytes=2GB;HasLocalWeightLayer=$true;ConfigDigest=$cd;ConfigBytes=$cfg.Length;LicenseDigests=@($ld)
+    Descriptors=@(@{Digest=$cd;Bytes=$cfg.Length;MediaType='application/vnd.docker.container.image.v1+json'},@{Digest=$ld;Bytes=$fixtureLicenseBytes.Length;MediaType='application/vnd.ollama.image.license'})}
+$c=[ordered]@{Name='one:latest';Family='one';Tag='latest';Locality='UNVERIFIED'}
+$d=ConvertFrom-AdaptiveRemoteConfig $c $manifest $cfg '0.40.21'
+Assert-Equal $d.Status 'REMOTE_REVIEW_REQUIRED' 'public metadata never admits model'
+Assert-Equal $d.Locality 'REMOTE_LOCAL_WEIGHTS_VERIFIED' 'local weights evidence'
+Assert-Equal $d.LicenseStatus 'REVIEW_REQUIRED' 'license not inferred'
+Assert-Equal $d.ParametersB 3 'config parameter size'
+Assert-Equal ($null -eq $d.Architecture) $true 'not inferred GGUF architecture'
+Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $c $manifest $cfg '0.39.0').Status 'EXCLUDED_VERSION_REQUIREMENT' 'minimum version'
+Assert-Throws {ConvertFrom-AdaptiveRemoteConfig $c $manifest ([byte[]](1,2,3)) '0.40.21'} 'tampered config'
+Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://registry.ollama.ai/v2/library/one/blobs/sha256:$cd") $cd) $true 'exact registry blob'
+Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://example.com/v2/library/one/blobs/sha256:$cd") $cd) $false 'foreign host rejected'
+Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/$($cd.Substring(0,2))/$cd/data?signature=fixture") $cd) $true 'specific object store'
+Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/00/$cd/data") $cd) $false 'wrong object path'
+$script:requested=[Collections.Generic.List[string]]::new()
+$discovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c,@{Name='one:q4_k_m';Family='one';Tag='q4_k_m'},@{Name='two:latest';Family='two';Tag='latest'},@{Name='three:cloud';Family='three';Tag='cloud'})}
+$catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 2 -ManifestFetcher {
+    param($family,$tag,$deadline)
+    $script:requested.Add("$($family):$tag")
+    $manifest
+} -BlobFetcher {param($family,$descriptor,$deadline);if($descriptor.Digest -ceq $cd){return ,$cfg};return ,$fixtureLicenseBytes}
+Assert-Equal ($script:requested -join ',') 'one:latest,two:latest' 'fair family budget'
+Assert-Equal $catalog.Candidates.Count 4 'unvisited tags retained'
+Assert-Equal $catalog.LicenseTexts.Count 1 'license stored only once per digest'
+Assert-Equal $catalog.LicenseBlobBytes $fixtureLicenseBytes.Length 'deduplicated license metadata budget'
+Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'REMOTE_REVIEW_REQUIRED'}).Count) 2 'verified config candidates'
+Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'REMOTE_METADATA_REQUIRED'}).Count) 1 'budget unknown retained'
+Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'EXCLUDED_REMOTE'}).Count) 1 'cloud excluded'
+$local=@{Candidates=@(@{Name='one:latest';Family='one';Tag='latest';Status='PENDING';Installed=$true;Digest=('b'*64)})}
+$catalog.Candidates[2].Status='PENDING';$catalog.Candidates[2].Installed=$true
+$combined=Merge-AdaptiveRemoteCatalog $local $catalog ('c'*64)
+Assert-Equal ($combined.Candidates|Where-Object {$_.Name -eq 'one:latest'}).Digest ('b'*64) 'installed digest authoritative'
+Assert-Equal (@($combined.Candidates|Where-Object {$_.Status -eq 'PENDING'}).Count) 1 'remote cannot authorize work'
+$root=Join-Path ([IO.Path]::GetTempPath()) ('remote-catalog-'+[guid]::NewGuid())
+try {
+    $null=[IO.Directory]::CreateDirectory($root)
+    $path=Join-Path $root 'catalog.json'
+    $bytes=Get-AdaptiveJsonBytes $catalog
+    Write-AdaptiveAtomicBytes $path $bytes
+    $sha=Get-AdaptiveSha256 $bytes
+    Assert-Equal (Read-AdaptiveRemoteCatalog $path $sha '0.40.21').Candidates.Count 4 'immutable snapshot'
+    Assert-Throws {Read-AdaptiveRemoteCatalog $path ('d'*64) '0.40.21'} 'wrong digest'
+    Assert-Throws {Read-AdaptiveRemoteCatalog $path $sha '0.39.0'} 'wrong server version'
+} finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
+# Legacy review is explicit and bound to the exact immutable config and
+# manifest. Missing or malformed capabilities are never inferred by default.
+$legacy=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='llama';model_type='135M';file_type='Q2_K'}
+$lm=@{Digest=('e'*64);SizeBytes=88MB;HasLocalWeightLayer=$true;ConfigDigest=(Get-AdaptiveSha256 $legacy);ConfigBytes=$legacy.Length;LicenseDigests=@($ld)}
+$lc=@{Name='smollm2:135m-instruct-q2_K';Family='smollm2';Tag='135m-instruct-q2_K'}
+$lr=@{Name=$lc.Name;ManifestDigest=$lm.Digest;ConfigDigest=$lm.ConfigDigest;Source="https://ollama.com/library/$($lc.Name)";CompletionReviewed=$true}
+Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21').Status 'REMOTE_METADATA_REQUIRED' 'no inferred legacy capabilities'
+$reviewed=ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $lr
+Assert-Equal $reviewed.Status 'REMOTE_REVIEW_REQUIRED' 'explicit legacy review metadata only'
+Assert-Equal $reviewed.CapabilityEvidence 'EXPLICIT_IMMUTABLE_LEGACY_REVIEW' 'record legacy provenance'
+$wrong=@{}+$lr;$wrong.ManifestDigest='f'*64
+Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $wrong).Status 'REMOTE_METADATA_REQUIRED' 'wrong manifest refused'
+foreach($caps in @(@{capabilities=@('embedding')},@{capabilities='completion'},@{remote_host='https://example.com'})){
+    $payload=@{model_format='gguf';model_family='llama';model_type='135M';file_type='Q2_K'}+$caps
+    $bytes=Get-AdaptiveJsonBytes $payload
+    $newManifest=@{}+$lm;$newManifest.ConfigDigest=Get-AdaptiveSha256 $bytes;$newManifest.ConfigBytes=$bytes.Length
+    $newReview=@{}+$lr;$newReview.ConfigDigest=$newManifest.ConfigDigest
+    $row=ConvertFrom-AdaptiveRemoteConfig $lc $newManifest $bytes '0.40.21' $newReview
+    Assert-Equal ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') $false 'explicit review cannot override declared incompatible capability'
+}
+$single=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c)}
+$bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {throw 'private url'} 
+Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_MANIFEST_UNAVAILABLE_OR_INVALID' 'manifest category without raw exception'
+$bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$manifest} -BlobFetcher {throw 'private url'}
+Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_CONFIG_FETCH_UNAVAILABLE_OR_INVALID' 'config category without raw exception'
+Write-Host 'Remote metadata and merge tests passed.'

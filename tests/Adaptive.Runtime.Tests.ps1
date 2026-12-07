@@ -1,0 +1,114 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../adaptive/Policy.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Metadata.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Qualification.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Transport.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Runtime.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Heuristic.ps1')
+$script:Checks=0
+function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
+$c=@{Name='example:2b';Digest=('a'*64);Installed=$true;Locality='LOCAL_VERIFIED';TextGeneration=$true}
+$p=New-AdaptiveProbe 'probe' 0 8 4096
+$script:loaded=$false;$script:events=[Collections.Generic.List[string]]::new();$script:fail=$false;$script:cancelGeneration=$false
+$request={
+    param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
+    if ($guard) {& $guard}
+    switch ($path) {
+        '/api/tags' {@{Data=@{models=@(@{name=$c.Name;digest=$c.Digest})}}}
+        '/api/show' {@{Data=@{capabilities=@('completion','thinking')}}}
+        '/api/ps' {@{Data=@{models=@(if($script:loaded){@{name=$c.Name;digest=$c.Digest;context_length=$p.Context;size=2GB;size_vram=0}})}}}
+        '/api/generate' {
+            if ($body.keep_alive -eq 0) {$script:loaded=$false;$script:events.Add('unload');return @{Data=@{done=$true}}}
+            if (!$body.prompt) {$script:loaded=$true;$script:events.Add('load');return @{Data=@{done=$true};WallSec=1}}
+            if ($script:fail) {throw 'mock transport failure'}
+            $script:events.Add('generate')
+            if ($script:cancelGeneration) {
+                return @{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=1;WallSec=2+$wallBudget;GenerationWallBudgetSec=$wallBudget}
+            }
+            $answer='valid output';$output=$p.OutputTarget
+            if ($p.Kind -eq 'HeuristicReview') {$answer='{"issues":["one"],"patch":"Write-Host 1","tests":["verify"]}'}
+            if ($body.prompt -match 'policyCode: POLICY-([a-f0-9]+)') {$answer="POLICY-$($Matches[1]) LAST-$($Matches[1])";$output=24}
+            @{Data=@{done=$true;done_reason='stop';eval_count=$output;eval_duration=$output*1e9/12;prompt_eval_count=$p.InputTarget;prompt_eval_duration=$p.InputTarget*1e9/100};Answer=$answer;FirstTextSec=1.0;ThinkingObserved=$false;WallSec=2}
+        }
+    }
+}
+$journal={param($state,$candidate,$probe);$script:events.Add($state)}
+$admit={param($candidate,$probe);@{Status='PENDING'}}
+$free={3GB}
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'OK' 'measurement'
+Assert-Equal $d.Samples.Count 2 'repeat count'
+Assert-Equal $d.RetrievalPassed $true 'retrieval'
+Assert-Equal $d.Samples[0].Rate 12 'API token counter rate'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,generate,unload,CLEARED' 'ownership and reuse'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'runtime feeds ladder'
+Assert-Equal $d.MinFreeRamBytes 3GB 'sampled memory'
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) { @{Status='RAM_ADMISSION_DEFERRED'} } $journal -Request {throw 'must not request'} -FreeBytes $free
+Assert-Equal $d.Status 'RAM_ADMISSION_DEFERRED' 'preflight denial'
+$script:events.Clear();$script:fail=$true
+$failed=$false
+try {Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'transport failure stops session'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,REVIEW_REQUIRED' 'failure cleanup and durable review'
+$failed=$false
+try {Get-AdaptiveOwnedRunner @{Data=@{models=@(@{name='other';digest=('b'*64)})}} $c|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'foreign runner rejected'
+Assert-Equal ((Get-AdaptivePhysicalFreeBytes) -gt 0) $true 'real host RAM API'
+$script:fail=$false;$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='UNVERIFIED'}}
+Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'unverified profile cannot qualify'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'unverified profile unloads without inference'
+$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true}}
+Assert-Equal $d.EffectiveProfile.EffectiveKvCache 'q8_0' 'verified profile recorded'
+Assert-Equal $d.Status 'OK' 'verified profile measurement'
+Assert-Equal (Get-AdaptiveGenerationWallBudget 64) 40.6 '64-token operational wall budget'
+Assert-Equal (Get-AdaptiveGenerationWallBudget 192) 91.8 '192-token operational wall budget'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded $null 500 40.6 $false) $false 'no prefill cancellation from decode budget'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 41 40.6 $false) $false 'before cap'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 42 40.6 $false) $true 'over cap'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 42 40.6 $true) $false 'completed stream not cancelled'
+Assert-Equal (Test-AdaptiveGenerationWallBudgetExceeded 1 100 0 $false) $false 'disabled for other workloads'
+$script:events.Clear();$script:cancelGeneration=$true
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'EARLY_GENERATION_CANCELLED' 'operational cancellation'
+Assert-Equal $d.Samples.Count 0 'no invented samples'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).Prune $false 'cancelled sample never prunes'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).QualityEligible $false 'cancelled sample never qualifies'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,unload,CLEARED' 'owned runner cleaned before continuation'
+$script:cancelGeneration=$false
+$case=Get-AdaptiveReviewCases|Where-Object Id -eq 'powershell'
+$p=New-AdaptiveProbe 'review-powershell' 0 8 16384
+$p.Kind='HeuristicReview';$p.OutputTarget=$case.Output
+$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ReviewCase $case
+Assert-Equal $d.Status 'OK' 'heuristic review valid'
+Assert-Equal $d.CaseId 'powershell' 'review case identity'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,unload,CLEARED' 'review runtime cleanup'
+Write-Host "$script:Checks adaptive runtime assertions passed."
+
+. (Join-Path $PSScriptRoot '../adaptive/Advanced.ps1')
+$p=New-AdaptiveProbe 'draft-runtime' 0 8 2048 0 $null 4
+$script:events.Clear()
+$script:missingSecondDraft=$false
+$profile={
+    param($candidate,$probe,$cursor)
+    $n=@($script:events|Where-Object {$_ -ceq 'generate'}).Count
+    if ($script:missingSecondDraft -and $n -gt 1){$n=1}
+    @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true;SpecType='draft-mtp';DraftCache='q8_0';DraftTokens=4
+        DraftState=if($n){'USED'}else{'INITIALIZED'};DraftObservations=$n;DraftGenerated=20*$n;DraftAccepted=10*$n}
+}
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $profile
+Assert-Equal $d.Status 'OK' 'verified speculative runtime'
+Assert-Equal $d.Samples[0].DraftGenerated 20 'first sample own generated count'
+Assert-Equal $d.Samples[1].DraftGenerated 20 'second sample own generated count'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'verified draft qualifies'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'speculative runner unloaded'
+$script:events.Clear();$script:missingSecondDraft=$true
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $profile
+Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'second response cannot reuse first draft observation'
+Assert-Equal $d.Samples.Count 1 'unverified response not counted'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $false 'missing evidence never qualifies'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'missing observation safely unloaded'
+Write-Host 'Speculative runtime controls passed.'

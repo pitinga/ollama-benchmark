@@ -239,5 +239,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-Path(sys.argv[1]).write_text(str(server.server_port), encoding="ascii")
+ready = Path(sys.argv[1])
+ready_temp = ready.with_suffix(".tmp")
+ready_temp.write_text(str(server.server_port), encoding="ascii")
+ready_temp.replace(ready)
 server.serve_forever()

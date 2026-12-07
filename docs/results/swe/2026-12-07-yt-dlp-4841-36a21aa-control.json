@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "status": "HISTORICAL_CONTROL_EVIDENCE_NOT_A_CURRENT_TASK_BUNDLE",
+  "source_commit": "36a21aa57d59172ec6e807b825f3bdd7ec33f312",
+  "workflow_run_id": 47812971280,
+  "workflow_job_id": 146607959300,
+  "artifact_id": 16056182875,
+  "receipt": {
+    "schema": 1,
+    "suite": "swe-polybench-python",
+    "id": "yt-dlp__yt-dlp-4841",
+    "base_commit": "07a1250e0e90515ff8142161536f9dafa6eaba1b",
+    "inventory_sha256": "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb",
+    "review_sha256": "46db10be53a28a031324963e8826c436c75a027cdb0dfa73dbb42df6f9edd94b",
+    "controls_verified": true,
+    "status": "VERIFIED",
+    "catalog_sha256": "21782d0e449879b48877539ee5e09a5663dd551ac49325b1567310058bed4766",
+    "upstream_image_id": "sha256:607882829dbc136fc4930a2382dc97343ca2ad6a5fb397b87d4d870fafb3a9e5",
+    "recipe_sha256": "19aa6a73a7e7beda48c0d3d9e9cc12db7feca81bd1bb0dbfa740b03297e7d73a",
+    "derived_image_id": "sha256:3d0d6d65e0d8f0c3961fdcc32b7cfde9c5addb4b537d24c436b883c7d2c6d0ba",
+    "task_identity": "7c2bce243fb0ad8cafd9db316b2d649b2b67eb661eaabd4d17782d6689993b62",
+    "control_identity": "7c2bce243fb0ad8cafd9db316b2d649b2b67eb661eaabd4d17782d6689993b62",
+    "control_counts": {
+      "expected_tests": 104,
+      "base_passed_tests": 103,
+      "reference_passed_tests": 104
+    },
+    "base": "FAIL_WITH_EXACT_TRANSITIONS",
+    "gold": "PASS",
+    "sha256": "4cfaeae59e6614f664538e429ef633de87055a73066c6e124ab0bc633e83cf46"
+  }
+}
