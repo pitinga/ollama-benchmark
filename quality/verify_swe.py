@@ -1,6 +1,7 @@
 """Prepare and verify reviewed repository tasks; no model inference or automatic image builds."""
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,7 +46,8 @@ def validate_plan(entries,catalog):
         raise ValueError("Plan must be a list")
     seen=set()
     for entry in entries:
-        if not isinstance(entry,dict) or set(entry)!={"suite","id","checkout","context_paths","editable_paths","image_id"}:
+        required={"suite","id","checkout","context_paths","editable_paths","image_id"}
+        if not isinstance(entry,dict) or not required<=set(entry) or set(entry)-required-{"context_ranges"}:
             raise ValueError("Invalid reviewed plan entry")
         ident=(entry["suite"],entry["id"])
         if ident not in catalog or ident in seen:
@@ -65,17 +67,42 @@ def reviewed_task(row,entry):
     paths=entry["context_paths"]
     if not isinstance(paths,list) or not 1<=len(paths)<=12 or len(paths)!=len(set(paths)) or not all(swe.safe_path(p) for p in paths):
         raise ValueError("Invalid reviewed context paths")
+    ranges=entry.get("context_ranges",{})
+    if not isinstance(ranges,dict) or not set(ranges)<=set(paths):
+        raise ValueError("Unknown reviewed context range path")
     context={}
+    slices={}
     for path in paths:
         meta=git_read(checkout,"ls-tree",commit,"--",path).decode().strip()
         if not re.fullmatch(r"100(?:644|755) blob [a-f0-9]{40}\t"+re.escape(path),meta):
             raise ValueError("Context is not an exact regular committed file")
         blob=meta.split()[2]
         size=int(git_read(checkout,"cat-file","-s",blob))
-        if size>swe.MAX_CONTEXT_BYTES:
-            raise ValueError("Context file exceeds prompt budget")
-        context[path]=git_read(checkout,"cat-file","blob",blob).decode("utf-8",errors="strict")
+        limit=swe.MAX_REVIEWED_FILE_BYTES if path in ranges else swe.MAX_CONTEXT_BYTES
+        if not 0<=size<=limit:
+            raise ValueError("Context file exceeds reviewed file budget")
+        raw=git_read(checkout,"cat-file","blob",blob)
+        if len(raw)!=size:
+            raise ValueError("Reviewed blob size changed")
+        text=raw.decode("utf-8",errors="strict")
+        if path in ranges:
+            interval=ranges[path]
+            if (not isinstance(interval,list) or len(interval)!=2
+                    or any(type(x) is not int for x in interval)
+                    or not 1<=interval[0]<=interval[1]<=swe.MAX_REVIEWED_LINES):
+                raise ValueError("Invalid reviewed line range")
+            start,end=interval
+            lines=text.splitlines(keepends=True)
+            if end>len(lines):
+                raise ValueError("Reviewed range exceeds exact base file")
+            context[path]="".join(lines[start-1:end])
+            slices[path]={"start_line":start,"end_line":end,
+                          "file_sha256":hashlib.sha256(raw).hexdigest()}
+        else:
+            context[path]=text
     task.update(context=context,editable_paths=entry["editable_paths"],image_id=entry["image_id"])
+    if slices:
+        task["context_slices"]=slices
     swe.validate(task,require_controls=False)
     return task
 
