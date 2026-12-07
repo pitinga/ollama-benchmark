@@ -155,6 +155,25 @@ class SWETests(unittest.TestCase):
             record=json.loads((root/"swe-preparation"/"functional-ownership.json").read_text())
             self.assertEqual(record["State"],"OWNED_INTENT")
 
+    def test_explicit_hosted_control_environment(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(verify_swe.hosted_control_environment())
+        with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"self-hosted"},clear=True):
+            self.assertFalse(verify_swe.hosted_control_environment())
+        with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted"},clear=True):
+            with patch.object(sys,"platform","win32"):
+                self.assertFalse(verify_swe.hosted_control_environment())
+            with patch.object(sys,"platform","linux"):
+                self.assertTrue(verify_swe.hosted_control_environment())
+        task=normalized()
+        idle=unittest.mock.Mock()
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle") as local_idle, \
+                patch.object(run,"require_memory"),patch.object(run,"evaluate",side_effect=[
+                    {"status":"FAIL","baseline_ok":True},{"status":"PASS"}]):
+            verify_swe.verify_task(task,idle_check=idle)
+            idle.assert_called_once()
+            local_idle.assert_not_called()
+
     def test_duplicate_plan_and_unknown_case(self):
         task=normalized()
         ident=(task["suite"],task["id"])
