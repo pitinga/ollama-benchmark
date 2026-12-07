@@ -83,6 +83,19 @@ def validate_result(task, result, require_counts=False):
             or (status=="PASS")!=(passed==count)
             or (base and passed!=baseline_passes)):
         raise ValueError("SWE test evidence is inconsistent")
+    if "transition_counts" in result:
+        states=("PASS","FAIL","SKIP","MISSING")
+        matrix=result["transition_counts"]
+        if (not isinstance(matrix,dict) or set(matrix)!=set(states)
+                or any(not isinstance(row,dict) or set(row)!=set(states)
+                       or any(type(n) is not int or n<0 for n in row.values())
+                       for row in matrix.values())):
+            raise ValueError("Invalid aggregate SWE transition evidence")
+        if (any(sum(matrix[state].values())!=sum(v==state for v in task["baseline"].values())
+                for state in states)
+                or sum(matrix[state]["PASS"] for state in states)!=passed
+                or base!=all(matrix[a][b]==0 for a in states for b in states if a!=b)):
+            raise ValueError("Aggregate SWE transitions contradict test counts")
 
 def make_prompt(task):
     # File selection is separately reviewed against the base commit, never
