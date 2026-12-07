@@ -37,7 +37,8 @@ class SwePlanTests(unittest.TestCase):
         task = normalized(row["suite"])
         task.update(row)
         task["controls"] = {"identity": swe.key(task), "base": "FAIL",
-                            "base_transitions_verified": True, "reference": "PASS"}
+                            "base_transitions_verified": True, "reference": "PASS",
+                            "expected_tests": 2, "base_passed_tests": 1, "reference_passed_tests": 2}
         excluded = {"suite": row["suite"], "id": data["tasks"][1]["id"], "reason": "Reviewed build not compatible"}
         result = swe_plan.prepare_queue(data, "a" * 64, [task], [excluded])
         self.assertEqual(len(result["tasks"]), 104)
