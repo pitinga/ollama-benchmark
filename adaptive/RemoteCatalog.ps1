@@ -71,6 +71,9 @@ function ConvertFrom-AdaptiveRemoteConfig {
     $row.Quantization=if($data.file_type -is [string]){$data.file_type.ToUpperInvariant()}else{$null}
     $row.ParametersB=Get-AdaptiveParameterBillions $data.model_type
     $row.ConfigModelFamily=$data.model_family
+    if ($data.draft -is [Collections.IDictionary]){
+        $row.DraftConfig=@{ModelFormat=$data.draft.model_format;Architecture=$data.draft.architecture;TensorPrefix=$data.draft.tensor_prefix;Config=$data.draft.config}
+    }
     $row.ModelFormat=$data.model_format
     $row.ConfigContext=if($data.context_length -is [long] -or $data.context_length -is [int]){$data.context_length}else{$null}
     $row.Requires=$data.requires

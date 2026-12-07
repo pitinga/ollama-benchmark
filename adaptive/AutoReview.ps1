@@ -58,7 +58,7 @@ function Get-AdaptiveApprovedLicense {
 function Get-AdaptiveRegistryGgufPrefix {
     param([string]$Family,$Descriptor,[datetime]$Deadline,[scriptblock]$Guard)
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
-    if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cne 'application/vnd.ollama.image.model' -or $Descriptor.Bytes -lt 24){throw 'GGUF: invalid descriptor.'}
+    if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cnotin @('application/vnd.ollama.image.model','application/vnd.ollama.image.draft') -or $Descriptor.Bytes -lt 24){throw 'GGUF: invalid descriptor.'}
     $length=[int][math]::Min(32MB,[long]$Descriptor.Bytes)
     $seconds=[math]::Min(60,($Deadline-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0){throw 'GGUF: deadline.'}
@@ -135,6 +135,75 @@ function Get-AdaptiveRemoteGgufGeometry {
     [ordered]@{Architecture=$arch;ContextBufferBytes=$estimate.Bytes;PrefixSha256=(Get-AdaptiveSha256 $Prefix)
         PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method;Comparison=$comparison}
 }
+function Get-AdaptiveExternalDraftPreflight {
+    param($Candidate,$Manifest,[byte[]]$TargetPrefix,[byte[]]$DraftPrefix,[long]$TotalRamBytes)
+    $out=[ordered]@{Status='EXTERNAL_DRAFT_METADATA_REQUIRED';CanStage=$false;CanExecute=$false}
+    $model=@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
+    $draft=@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+    $types=@('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.model',
+        'application/vnd.ollama.image.draft','application/vnd.ollama.image.license','application/vnd.ollama.image.template',
+        'application/vnd.ollama.image.params','application/vnd.ollama.image.system','application/vnd.ollama.image.messages')
+    if ($model.Count -ne 1 -or $draft.Count -ne 1 -or $model[0].Digest -ceq $draft[0].Digest -or
+        @($Manifest.Descriptors|Where-Object {$_.MediaType -cnotin $types -or $_.Bytes -le 0}).Count -or
+        $Candidate.DraftConfig.ModelFormat -cne 'gguf' -or $Candidate.DraftConfig.TensorPrefix -or $Candidate.DraftConfig.Config -or
+        $TargetPrefix.Length -ne [math]::Min(32MB,$model[0].Bytes) -or $DraftPrefix.Length -ne [math]::Min(32MB,$draft[0].Bytes)){return $out}
+    if (!('AdaptiveBenchmark.GgufPrefix' -as [type])){Add-Type -Path (Join-Path $PSScriptRoot 'GgufPrefix.cs')}
+    $ti=[AdaptiveBenchmark.GgufPrefix]::Parse($TargetPrefix)
+    $di=[AdaptiveBenchmark.GgufPrefix]::Parse($DraftPrefix)
+    $ta=$ti['general.architecture'];$da=$di['general.architecture']
+    if ($da -cne $Candidate.DraftConfig.Architecture){return $out}
+    $quant=switch($di['general.file_type']){10{'Q2_K'};12{'Q3_K_M'};15{'Q4_K_M'};default{$null}}
+    if (!$quant){$out.Status='EXTERNAL_DRAFT_WEIGHT_QUANTIZATION_BLOCKED';return $out}
+    $target=Get-AdaptiveRemoteGgufGeometry $TargetPrefix @{Quantization=$Candidate.Quantization;SizeBytes=$model[0].Bytes}
+    if (!$target){return $out}
+    $targetCtx=Get-AdaptiveGeometryInteger $ti["$ta.context_length"] 2048 2147483647
+    $draftCtx=Get-AdaptiveGeometryInteger $di["$da.context_length"] 2048 2147483647
+    if (!$targetCtx -or !$draftCtx){return $out}
+    $kind='EXTERNAL_STANDARD'
+    $draftEstimate=$null
+    if ($da -ceq 'eagle3'){
+        $kind='EXTERNAL_EAGLE3'
+        $layers=$di["$da.target_layers"]
+        $hidden=Get-AdaptiveGeometryInteger $di["$da.target_hidden_size"]
+        $targetHidden=Get-AdaptiveGeometryInteger $ti["$ta.embedding_length"]
+        $targetBlocks=Get-AdaptiveGeometryInteger $ti["$ta.block_count"] 1 1024
+        if (!$hidden -or !$targetHidden -or $hidden -ne $targetHidden -or !$targetBlocks -or
+            $layers -isnot [Collections.IList] -or $layers.Count -ne 3){return $out}
+        $seen=[Collections.Generic.HashSet[int]]::new()
+        foreach($layer in $layers){
+            $n=Get-AdaptiveGeometryInteger $layer 0 ($targetBlocks-1)
+            if ($null -eq $n -or !$seen.Add($n)){return $out}
+        }
+        # Eagle3 features/target-vocabulary mapping must be confirmed by
+        # actual runner initialization. Do not pretend dimensions prove
+        # that this auxiliary was trained for the target weights.
+        $blocks=Get-AdaptiveGeometryInteger $di["$da.block_count"] 1 1024
+        if (!$blocks){return $out}
+        $row=@{Architecture='llama';SizeBytes=$draft[0].Bytes;Blocks=$blocks
+            KvHeads=(Get-AdaptiveLayerDimension $di["$da.attention.head_count_kv"] $blocks)
+            KeyLength=(Get-AdaptiveLayerDimension $di["$da.attention.key_length"] $blocks)
+            ValueLength=(Get-AdaptiveLayerDimension $di["$da.attention.value_length"] $blocks)}
+        $draftEstimate=Get-AdaptiveContextBufferEstimate $row 2048
+        if ($draftEstimate){$draftEstimate=[long]$draftEstimate.Bytes+256MB}
+    }else{
+        if ($ta -cne $da -or $ti['_tokenizer_sha256'] -cnotmatch '^[a-f0-9]{64}$' -or
+            $ti['_tokenizer_sha256'] -cne $di['_tokenizer_sha256']){ $out.Status='EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED';return $out }
+        if ($di["$da.nextn_predict_layers"] -gt 0){$out.Status='EXTERNAL_MTP_REVIEW_REQUIRED';return $out}
+        $g=Get-AdaptiveRemoteGgufGeometry $DraftPrefix @{Quantization=$quant;SizeBytes=$draft[0].Bytes}
+        if ($g){$draftEstimate=[long]$g.ContextBufferBytes}
+    }
+    if (!$draftEstimate){return $out}
+    $total=[long]$Manifest.SizeBytes+[long]$target.ContextBufferBytes+$draftEstimate+(Get-AdaptivePolicy).ReserveRamBytes
+    $out.Kind=$kind;$out.ManifestDigest=$Manifest.Digest
+    $out.TargetDigest=$model[0].Digest;$out.DraftDigest=$draft[0].Digest
+    $out.TargetPrefixSha256=Get-AdaptiveSha256 $TargetPrefix;$out.DraftPrefixSha256=Get-AdaptiveSha256 $DraftPrefix
+    $out.DraftQuantization=$quant;$out.DraftWeightBytes=[long]$draft[0].Bytes
+    $out.TargetContextBufferBytes=$target.ContextBufferBytes;$out.DraftContextBufferBytes=$draftEstimate
+    $out.MaximumContext=[math]::Min(65536,[math]::Min($targetCtx,$draftCtx))
+    $out.EstimatedRequiredRamBytes=$total
+    $out.Status=if($total -gt $TotalRamBytes){'EXTERNAL_DRAFT_HARDWARE_INELIGIBLE'}else{'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'}
+    $out
+}
 function New-AdaptiveAutomaticReviews {
     param($Catalog,[string]$CatalogSha256,[datetime]$Deadline,[long]$TotalRamBytes,
         [ValidateRange(1,5000)][int]$MaximumCandidates=250,[long]$MaximumPrefixBytes=512MB,
@@ -166,7 +235,22 @@ function New-AdaptiveAutomaticReviews {
             if (!$license){$row.Status='LICENSE_REVIEW_REQUIRED';continue}
             $model=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
             if ($model.Count -ne 1 -or $model[0].Bytes -lt 24){$row.Status='UNSUPPORTED_STAGING_MANIFEST';continue}
+            $draft=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+            if ($draft.Count -gt 1){$row.Status='EXTERNAL_DRAFT_SHARDS_UNSUPPORTED';continue}
             $charge=[long][math]::Min(32MB,$model[0].Bytes)
+            if ($draft.Count -eq 1){
+                $charge+=[long][math]::Min(32MB,$draft[0].Bytes)
+                if ($charge -gt $MaximumPrefixBytes-$charged){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
+                $charged+=$charge
+                $targetPrefix=& $PrefixFetcher $item.Family $model[0] $Deadline $guard
+                $draftPrefix=& $PrefixFetcher $item.Family $draft[0] $Deadline $guard
+                $row.ExternalDraft=Get-AdaptiveExternalDraftPreflight $item $manifest $targetPrefix $draftPrefix $TotalRamBytes
+                $row.Status=$row.ExternalDraft.Status
+                # No automatic staging authorization until both installed
+                # prefixes, runner identities, per-rung RAM and quality
+                # replay are supported end-to-end.
+                continue
+            }
             if ($charge -gt $MaximumPrefixBytes-$charged){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
             $charged+=$charge
             $prefix=& $PrefixFetcher $item.Family $model[0] $Deadline $guard

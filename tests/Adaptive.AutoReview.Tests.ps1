@@ -105,4 +105,17 @@ $full=New-PairPrefix 17 $rev 2048 'bpe'
 $partial=[byte[]]$full[0..($full.Length-5)]
 $g=Get-AdaptiveRemoteGgufGeometry $partial $c5
 Assert-Equal ($null -eq $g.Comparison) $true 'truncated tensor directory only permits geometry'
+# An external draft must remain outside the ordinary admission list.
+$external=@{Digest=$manifest.Digest;SizeBytes=($prefix.Length*2);LicenseDigests=@($ld);Descriptors=@(
+    @{Digest=('b'*64);Bytes=$prefix.Length;MediaType='application/vnd.ollama.image.model'},
+    @{Digest=('c'*64);Bytes=$prefix.Length;MediaType='application/vnd.ollama.image.draft'})}
+$candidate.SizeBytes=$external.SizeBytes
+$candidate.DraftConfig=@{ModelFormat='gguf';Architecture='qwen2'}
+$pref=Get-AdaptiveExternalDraftPreflight $candidate $external $prefix $prefix 16GB
+Assert-Equal $pref.Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'no tokenizer proof from architecture alone'
+Assert-Equal $pref.CanStage $false 'external preflight cannot stage'
+$review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {param($f,$t,$until)$external} -PrefixFetcher {param($f,$d,$until,$guard)return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $review.Reviews.Count 0 'external manifest not authorized by ordinary review'
+Assert-Equal $review.Outcomes[0].Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'diagnostic preserved'
+Assert-Equal $review.PrefixBytesCharged ($prefix.Length*2) 'both prefixes charged'
 Write-Host 'Automatic remote review controls passed.'
