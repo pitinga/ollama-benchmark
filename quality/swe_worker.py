@@ -23,6 +23,44 @@ def safe(value):
             and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*",value)
             and all(p not in (".","..",".git") for p in value.split("/")))
 
+def safe_archive_path(name):
+    """Archive-only Linux names; model-editable paths remain restrictive."""
+    if (not isinstance(name,str) or not name or len(name.encode("utf-8"))>4096
+            or "\\" in name or any(ord(c)<32 or ord(c)==127 for c in name)):
+        return False
+    return all(p and p.casefold() not in (".","..",".git")
+               and len(p.encode("utf-8"))<=255 for p in name.split("/"))
+
+def extract_snapshot(tar, root):
+    total=0
+    count=0
+    seen=set()
+    for member in tar:
+        name=member.name.rstrip("/") if member.isdir() else member.name
+        count+=1
+        total+=member.size
+        if not safe_archive_path(name):
+            raise HarnessError("SWE_SOURCE_ARCHIVE_PATH")
+        if count>100000 or member.size<0 or total>MAX_SOURCE:
+            raise HarnessError("SWE_SOURCE_ARCHIVE_BUDGET")
+        if not (member.isdir() or member.isfile()) or getattr(member,"sparse",None):
+            raise HarnessError("SWE_SOURCE_ARCHIVE_TYPE")
+        if name in seen:
+            raise HarnessError("SWE_SOURCE_ARCHIVE_DUPLICATE")
+        seen.add(name)
+        path=root/name
+        if member.isdir():
+            path.mkdir(parents=True,exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True,exist_ok=True)
+            with tar.extractfile(member) as src, path.open("xb") as dst:
+                shutil.copyfileobj(src,dst)
+            path.chmod(0o755 if member.mode&0o111 else 0o644)
+
+def regular_source(root, name):
+    path=root/name
+    return safe(name) and path.is_file() and path.resolve()==path
+
 def git_base(*args):
     return subprocess.check_output(["git","-c","safe.directory=/opt/quality-repo","-C",str(BASE),*args],timeout=20)
 
@@ -32,23 +70,8 @@ def snapshot(root, commit):
     proc=subprocess.Popen(["git","-c","safe.directory=/opt/quality-repo","-C",str(BASE),"archive","--format=tar",commit],
                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     try:
-        total=0
-        count=0
         with tarfile.open(fileobj=proc.stdout,mode="r|") as tar:
-            for member in tar:
-                name=member.name.rstrip("/")
-                count+=1
-                total+=member.size
-                if not safe(name) or count>100000 or total>MAX_SOURCE or not (member.isdir() or member.isfile()):
-                    raise HarnessError("SWE_SOURCE_ARCHIVE_CONTRACT")
-                path=root/name
-                if member.isdir():
-                    path.mkdir(parents=True,exist_ok=True)
-                else:
-                    path.parent.mkdir(parents=True,exist_ok=True)
-                    with tar.extractfile(member) as src, path.open("xb") as dst:
-                        shutil.copyfileobj(src,dst)
-                    path.chmod(0o755 if member.mode&0o111 else 0o644)
+            extract_snapshot(tar,root)
         if proc.wait(timeout=20)!=0:
             raise HarnessError("SWE_SOURCE_ARCHIVE_FAILED")
     finally:
@@ -103,7 +126,7 @@ def evaluate(payload):
         root.mkdir()
         snapshot(root,task["base_commit"])
         for path,content in task["context"].items():
-            if not safe(path) or not (root/path).is_file() or (root/path).read_bytes()!=content.encode():
+            if not regular_source(root,path) or (root/path).read_bytes()!=content.encode():
                 raise HarnessError("SWE_CONTEXT_MISMATCH")
         test_patch=task["test_patch"]
         protected=paths_in_patch(root,test_patch)
@@ -115,7 +138,7 @@ def evaluate(payload):
             except (ValueError,UnicodeError):
                 return {"status":"FAIL","reason":"INVALID_PATCH"}
             allowed=set(task["editable_paths"])
-            if (not paths<=allowed or paths&protected or any(not (root/p).is_file() or (root/p).is_symlink() for p in paths)
+            if (not paths<=allowed or paths&protected or any(not regular_source(root,p) for p in paths)
                     or re.search(r"(?m)^(?:new file mode|deleted file mode|old mode|new mode|rename (?:from|to)|copy (?:from|to)|GIT binary patch)\b",patch)):
                 return {"status":"FAIL","reason":"PATCH_OUTSIDE_REVIEWED_SOURCE"}
             if not apply(root,patch):
@@ -141,12 +164,13 @@ def evaluate(payload):
             return {"status":"FAIL","reason":"CANDIDATE_BUILD_FAILED"}
         return score(task["baseline"],data["tests"])
 
-try:
-    result=evaluate(json.load(sys.stdin))
-except HarnessError as exc:
-    result={"status":"HARNESS_ERROR","reason":str(exc)}
-except subprocess.TimeoutExpired:
-    result={"status":"EVAL_TIMEOUT"}
-except Exception as exc:
-    result={"status":"HARNESS_ERROR","reason":type(exc).__name__}
-print(json.dumps(result),flush=True)
+if __name__=="__main__":
+    try:
+        result=evaluate(json.load(sys.stdin))
+    except HarnessError as exc:
+        result={"status":"HARNESS_ERROR","reason":str(exc)}
+    except subprocess.TimeoutExpired:
+        result={"status":"EVAL_TIMEOUT"}
+    except Exception as exc:
+        result={"status":"HARNESS_ERROR","reason":type(exc).__name__}
+    print(json.dumps(result),flush=True)
