@@ -141,10 +141,16 @@ class QualityTests(unittest.TestCase):
     def test_container_cleanup_even_on_error(self):
         def fake(*args, **kwargs):
             if args[0] == "create":
+                fake.name=args[args.index("--name")+1]
                 return "c" * 64
             if args[0] == "ps":
+                self.assertIn("--no-trunc",args)
                 return "" if fake.removed else "c" * 64
+            if args[0] == "inspect":
+                return json.dumps({"Id":"c"*64,"Name":"/"+fake.name,"Image":IMAGE,
+                    "Config":{"Labels":{"ollama-benchmark.evaluation-name":fake.name}}})
             if args[0] == "rm":
+                self.assertEqual(args[-1],"c"*64)
                 fake.removed = True
                 return ""
             raise AssertionError(args)
@@ -154,6 +160,27 @@ class QualityTests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 run.evaluate(AIDER, "x=1", IMAGE)
         self.assertTrue(fake.removed)
+
+    def test_cleanup_refuses_foreign_container_or_changed_identity(self):
+        name="ollama-quality-"+"a"*32
+        ident="c"*64
+        data={"Id":ident,"Name":"/"+name,"Image":IMAGE,
+              "Config":{"Labels":{"ollama-benchmark.evaluation-name":name}}}
+        for altered in (dict(data,Image="sha256:"+"e"*64),
+                        dict(data,Name="/other"),
+                        dict(data,Config={"Labels":{}})):
+            with patch.object(run,"docker",side_effect=[ident,json.dumps(altered)]) as command:
+                with self.assertRaises(run.InfrastructureError):
+                    run.cleanup_evaluation(name,IMAGE,ident)
+                self.assertEqual(command.call_count,2)
+                self.assertNotIn("rm",[c.args[0] for c in command.call_args_list])
+        with patch.object(run,"docker",side_effect=[ident]) as command:
+            with self.assertRaises(run.InfrastructureError):
+                run.cleanup_evaluation(name,IMAGE,"d"*64)
+            command.assert_called_once()
+        with patch.object(run,"docker",side_effect=[ident,json.dumps(data),"",""]) as command:
+            run.cleanup_evaluation(name,IMAGE,None)
+            self.assertIn(unittest.mock.call("rm","-f",ident),command.call_args_list)
 
     def test_model_identity_and_idle(self):
         with patch.object(run, "api", return_value={"models": [{"name": "other:1b", "digest": "x"}]}):
