@@ -206,3 +206,11 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn("src/plugin/utc/index.js",review["context_paths"])
             self.assertNotIn("timezone_profile",swe_dayjs.recipe(row,review))
         self.assertIn("types/index.d.ts",swe_dayjs.REVIEWS["iamkun__dayjs_882"]["context_paths"])
+
+    def test_committed_inventory_matches_original_artifact(self):
+        path=Path(__file__).resolve().parents[1]/'data'/'swe-image-inventory-2026-12-07.json'
+        inventory,sha=reviewed.swe_plan.read_bound(path,'UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED')
+        self.assertEqual(sha,reviewed.INVENTORY_SHA)
+        self.assertEqual(len(inventory['tasks']),105)
+        self.assertEqual(reviewed.validate_review_table(inventory),len(reviewed.REVIEWS))
+        self.assertTrue(all(not row['controls_verified'] and not row['local_image_ready'] for row in inventory['tasks']))
