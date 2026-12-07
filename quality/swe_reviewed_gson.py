@@ -88,7 +88,7 @@ def image_contract(ref):
         raise ValueError("Reviewed upstream checkout layout changed")
     return image["Id"]
 
-def build_recipe(row, work):
+def build_recipe(row, work, checkout):
     recipe = {"schema": 1, "argv": REVIEW["argv"], "report_format": "junit",
               "report_globs": REVIEW["report_globs"],
               "test_ids": maven_ids(row["baseline"])}
@@ -103,17 +103,43 @@ def build_recipe(row, work):
         "USER 0:0\n"
         'SHELL ["/bin/sh", "-c"]\n'
         "WORKDIR /\n"
-        "COPY --from=upstream /testbed/.git /opt/quality-repo/.git\n"
+        "COPY base-git /opt/quality-repo/.git\n"
         "COPY --from=upstream /root/.m2/repository /opt/quality-m2\n"
         "COPY swe_results.py swe_recipe_runner.py recipe.json /opt/quality/\n"
         "COPY swe-recipe-tests.sh /opt/quality/run-tests.sh\n"
-        "RUN chmod -R a+rX /opt/quality-repo /opt/quality-m2 /opt/quality "
+        "RUN rm -rf /testbed /home/fix.patch /home/test.patch "
+        "&& chmod -R a+rX /opt/quality-repo /opt/quality-m2 /opt/quality "
         "&& chmod 755 /opt/quality/run-tests.sh\n"
         "USER 65534:65534\n", encoding="utf-8")
+    # Never copy the upstream Git object store. Only the separately fetched
+    # shallow base checkout is included; no remote PR/gold objects.
+    shutil.copytree(checkout / ".git", context / "base-git")
     for name in ("swe_results.py", "swe_recipe_runner.py", "swe-recipe-tests.sh"):
         shutil.copyfile(HERE / name, context / name)
     prepare.write_json(context / "recipe.json", recipe)
     return context, swe_catalog.digest(recipe)
+
+def fetch_reviewed_base(checkout, commit):
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+    def git(*args, timeout=30):
+        return subprocess.check_output(["git", "-C", str(checkout), *args],
+                                       env=env, timeout=timeout).decode("utf-8").strip()
+    checkout.mkdir()
+    git("init", "-q", "--template=")
+    git("-c", "core.hooksPath=/dev/null", "fetch", "--quiet", "--no-tags", "--depth=1",
+        "https://github.com/google/gson.git", commit, timeout=120)
+    git("update-ref", "refs/heads/benchmark-base", commit)
+    git("symbolic-ref", "HEAD", "refs/heads/benchmark-base")
+    if (git("rev-parse", "HEAD") != commit or git("rev-list", "--all", "--count") != "1"
+            or git("rev-parse", "--is-shallow-repository") != "true"):
+        raise ValueError("Expected one exact shallow base commit")
+    # Count all reachable and unreachable commit objects, not just branches.
+    objects=git("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)",
+                timeout=60).splitlines()
+    commits=[line.split(" ")[0] for line in objects if line.endswith(" commit")]
+    if commits != [commit] or any(line.endswith(" tag") for line in objects):
+        raise ValueError("Unexpected additional Git commits or tags in base image input")
 
 def fetch_catalog(output):
     from huggingface_hub import hf_hub_download
@@ -163,22 +189,15 @@ def main():
             if row["repo"] != REVIEW["repo"] or row["base_commit"] != REVIEW["base_commit"]:
                 raise ValueError("Reviewed dataset identity changed")
             report["catalog_sha256"] = catalog["sha256"]
-            context, report["recipe_sha256"] = build_recipe(row, work)
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + 2 * preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Insufficient disk for isolated derived image")
-            record("RECIPE_PREPARED")
             pin = REVIEW["pinned_reference"]
             checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
             report["upstream_image_id"] = image_contract(pin)
             checkout = work / "checkout"
-            checkout.mkdir()
-            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
-                       GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
-            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True, timeout=30)
-            subprocess.run(["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null",
-                            "fetch", "--quiet", "--no-tags", "--depth=1",
-                            "https://github.com/google/gson.git", REVIEW["base_commit"]],
-                           env=env, check=True, timeout=120)
+            fetch_reviewed_base(checkout, REVIEW["base_commit"])
+            context, report["recipe_sha256"] = build_recipe(row, work, checkout)
+            record("RECIPE_PREPARED")
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Disk reserve would be exceeded by derived image")
             tag = "ollama-quality-swe-reviewed:gson-2549"
@@ -190,6 +209,15 @@ def main():
             image = run.image_id(tag)
             swe.inspect_image(run.docker, image)
             report["derived_image_id"] = image
+            # Check only the exact prepared base and known upstream paths;
+            # this is not a proof that an arbitrary upstream image is gold-free.
+            checked_command("docker", "run", "--rm", "--pull=never", "--network=none",
+                            "--read-only", "--user=65534:65534", "--cap-drop=ALL",
+                            "--security-opt=no-new-privileges", "--memory=128m",
+                            "--pids-limit=32", "--entrypoint", "/bin/sh", image, "-c",
+                            "test ! -e /testbed && test ! -e /home/fix.patch && "
+                            "test ! -e /home/test.patch && "
+                            "test \"$(git -c safe.directory=/opt/quality-repo -C /opt/quality-repo rev-list --all --count)\" = 1")
             entry = {"suite": row["suite"], "id": row["id"], "checkout": str(checkout),
                      "context_paths": REVIEW["context_paths"], "editable_paths": REVIEW["context_paths"],
                      "image_id": image}
