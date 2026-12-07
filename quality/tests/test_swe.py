@@ -57,7 +57,7 @@ class SWETests(unittest.TestCase):
         swe.validate(task,require_controls=False)
         with self.assertRaises(ValueError):
             swe.validate(task)
-        task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS"}
+        task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS","expected_tests":2,"base_passed_tests":1,"reference_passed_tests":2}
         swe.validate(task)
         prompt=run.make_prompt(task)
         for secret in (PATCH,TEST_PATCH,"regression"):
@@ -110,11 +110,37 @@ class SWETests(unittest.TestCase):
         with self.assertRaises(ValueError):
             swe.validate_result(task,{"status":"FAIL","reason":"INVALID_PATCH"},require_counts=True)
 
+    def test_receipt_counts_fail_closed(self):
+        task=normalized()
+        receipt={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,
+                 "reference":"PASS","expected_tests":2,"base_passed_tests":1,"reference_passed_tests":2}
+        task["controls"]=receipt
+        swe.validate(task)
+        for key in ("expected_tests","base_passed_tests","reference_passed_tests"):
+            task["controls"]={k:v for k,v in receipt.items() if k!=key}
+            with self.assertRaises(ValueError):
+                swe.validate(task)
+            task["controls"]=dict(receipt,**{key:True})
+            with self.assertRaises(ValueError):
+                swe.validate(task)
+            task["controls"]=dict(receipt,**{key:0})
+            with self.assertRaises(ValueError):
+                swe.validate(task)
+
+    def test_transition_diagnostics_consistency(self):
+        import swe_worker
+        task=normalized()
+        result=swe_worker.score(task["baseline"],{"fix":"FAIL","regression":"PASS"})
+        swe.validate_result(task,result,require_counts=True)
+        result["transition_counts"]["FAIL"]["MISSING"]=1
+        with self.assertRaises(ValueError):
+            swe.validate_result(task,result,require_counts=True)
+
     def test_existing_controls_exact_catalog_and_no_duplicate(self):
         task=normalized()
         row={k:v for k,v in task.items() if k not in ("image_id","context","editable_paths")}
         ident=(task["suite"],task["id"])
-        task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS"}
+        task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS","expected_tests":2,"base_passed_tests":1,"reference_passed_tests":2}
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"verified.json"
             def put(tasks):
