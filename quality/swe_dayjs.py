@@ -45,7 +45,7 @@ REVIEWS={
         "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:6902798ce8a7f7cd8e276941653929a40fc05596fc2c7173b3c1779b7b9722fb",
         "issue":"https://github.com/iamkun/dayjs/issues/881",
         # The issue describes zero-valued date parts and custom parsing.
-        "context_paths":["src/plugin/customParseFormat/index.js","src/index.js"],
+        "context_paths":["src/plugin/customParseFormat/index.js","src/index.js","types/index.d.ts"],
     },
     "iamkun__dayjs_1470":{
         **SHARED,"id":"iamkun__dayjs_1470",
@@ -54,6 +54,29 @@ REVIEWS={
         "issue":"https://github.com/iamkun/dayjs/issues/1465",
         # The issue points to the format method's invalid-date constant.
         "context_paths":["src/index.js","src/constant.js","src/locale/en.js"],
+    },
+    "iamkun__dayjs_589":{
+        **SHARED,"id":"iamkun__dayjs_589",
+        "base_commit":"de14682fa5e5815d73ae3d377b499321648c20ba",
+        "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:187011e0a68167f1448aa120402e7f333debb00a5dd99ac130e5c931cf6dccde",
+        "issue":"https://github.com/iamkun/dayjs/issues/587",
+        "context_paths":["src/plugin/quarterOfYear/index.js"],
+        # Exact base package.json has no America/Whitehorse phase.
+        "timezone_profile":"legacy-three",
+    },
+    "iamkun__dayjs_957":{
+        **SHARED,"id":"iamkun__dayjs_957",
+        "base_commit":"14ab808a7b7e226f2eb2cbe894916a18ed5d967d",
+        "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:1b7b7871d1104ae07691855753655017bfde25d566bf9b3a21b5fb109d06584f",
+        "issue":"https://github.com/iamkun/dayjs/issues/953",
+        "context_paths":["src/plugin/utc/index.js","src/index.js"],
+    },
+    "iamkun__dayjs_872":{
+        **SHARED,"id":"iamkun__dayjs_872",
+        "base_commit":"62b092d9f9a3db5506ef01f798bdf211f163f53f",
+        "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:f33de6e307eda8ce3b062ceee7fd3a88db7e9abe25ff6841660bff61acb4c820",
+        "issue":"https://github.com/iamkun/dayjs/issues/809",
+        "context_paths":["src/plugin/utc/index.js","src/index.js"],
     },
 }
 
@@ -71,10 +94,15 @@ def test_ids(baseline):
         mapping[raw]=ident
     return mapping
 
-def recipe(row):
-    return {"schema":1,"layout":"dayjs","argv":list(swe_recipe_runner.DAYJS_ARGV),
-            "report_format":"jest-leaf","report_globs":list(swe_recipe_runner.DAYJS_REPORTS),
-            "test_ids":test_ids(row["baseline"])}
+def recipe(row,review=None):
+    profile=(review or {}).get("timezone_profile","standard-four")
+    reports=swe_recipe_runner.dayjs_reports(profile)
+    value={"schema":1,"layout":"dayjs","argv":list(swe_recipe_runner.DAYJS_ARGV),
+           "report_format":"jest-leaf","report_globs":list(reports),
+           "test_ids":test_ids(row["baseline"])}
+    if profile!="standard-four":
+        value["timezone_profile"]=profile
+    return value
 
 def dockerfile(pin):
     if pin not in {r["pinned_reference"] for r in REVIEWS.values()}:

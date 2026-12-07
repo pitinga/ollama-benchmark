@@ -193,3 +193,16 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn(path,review["context_paths"])
             self.assertEqual(review["layout"],"dayjs")
             self.assertRegex(review["pinned_reference"],r"@sha256:[a-f0-9]{64}$")
+
+    def test_dayjs_legacy_review_and_additional_utc_cases(self):
+        import swe_dayjs
+        row={"baseline":{"test/timezone.test.js:works":"PASS"}}
+        legacy=swe_dayjs.REVIEWS["iamkun__dayjs_589"]
+        recipe=swe_dayjs.recipe(row,legacy)
+        self.assertEqual(recipe["timezone_profile"],"legacy-three")
+        self.assertEqual(len(recipe["report_globs"]),4)
+        for ident in ("iamkun__dayjs_957","iamkun__dayjs_872"):
+            review=swe_dayjs.REVIEWS[ident]
+            self.assertIn("src/plugin/utc/index.js",review["context_paths"])
+            self.assertNotIn("timezone_profile",swe_dayjs.recipe(row,review))
+        self.assertIn("types/index.d.ts",swe_dayjs.REVIEWS["iamkun__dayjs_882"]["context_paths"])

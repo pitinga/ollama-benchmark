@@ -61,3 +61,37 @@ class AssemblyTests(unittest.TestCase):
                 assembly.assemble({},[])
             with self.assertRaises(ValueError):
                 assembly.assemble({},[Path(temp)/"missing"])
+
+    def test_readiness_checks_exact_deterministic_selection_and_engine(self):
+        from unittest.mock import Mock
+        good="sha256:"+"a"*64
+        bad="sha256:"+"b"*64
+        absent="sha256:"+"c"*64
+        suite=swe.SUITES[0]
+        rows=[{"suite":suite,"id":str(i),"image_id":image}
+              for i,image in enumerate((good,good,bad,absent))]
+        calls=[]
+        def docker(*args):
+            calls.append(args)
+            if args[0]=="info":
+                return "engine-123|linux"
+            if args[:2]==("image","ls"):
+                return good+"\n"+bad
+            if args[:2]==("image","inspect"):
+                return json.dumps([{"Id":args[2],"Os":"linux",
+                    "Architecture":"amd64" if args[2]==good else "arm64",
+                    "Size":1024,"Config":{}}])
+            raise AssertionError("Unexpected command")
+        value={"tasks":rows}
+        result=assembly.readiness(value,docker)
+        self.assertEqual(result["status"],"NOT_READY")
+        self.assertEqual(result["cohorts"][suite],{"selected":4,"available":2,
+            "missing":1,"incompatible":1,"unprepared":11})
+        self.assertEqual(sum(c[:2]==("image","inspect") for c in calls),2)
+        self.assertTrue(all(c[0] in ("info","image") for c in calls))
+        changed=Mock(side_effect=["engine-123|linux","","engine-456|linux"])
+        with self.assertRaisesRegex(ValueError,"engine changed"):
+            assembly.readiness({"tasks":[]},changed)
+        invalid=Mock(side_effect=["engine-123|linux","mutable:latest"])
+        with self.assertRaises(ValueError):
+            assembly.readiness({"tasks":[]},invalid)

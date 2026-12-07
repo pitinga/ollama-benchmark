@@ -193,7 +193,7 @@ def expected_class_selection(mapping):
 
 def build_recipe(row, work, checkout, review=REVIEW):
     if review.get("layout")=="dayjs":
-        recipe=swe_dayjs.recipe(row)
+        recipe=swe_dayjs.recipe(row,review)
     elif review.get("layout")=="pytest":
         recipe=swe_pytest.recipe(row)
     else:

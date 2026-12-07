@@ -119,9 +119,12 @@ def relative_report_name(value, root):
     return relative.as_posix()
 
 def jest(path, root, leaf=False):
-    data = json.loads(read_report(path), object_pairs_hook=no_duplicates)
-    if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
-        raise ValueError("Unsupported Jest JSON")
+    try:
+        data=json.loads(read_report(path),object_pairs_hook=no_duplicates)
+    except (json.JSONDecodeError,UnicodeError) as exc:
+        raise ReportContractError("Invalid Jest JSON encoding or syntax",50) from exc
+    if not isinstance(data,dict) or not isinstance(data.get("testResults"),list):
+        raise ReportContractError("Unsupported Jest JSON envelope",39)
     rows = {}
     statuses = {"passed": "PASS", "failed": "FAIL", "pending": "SKIP",
                 "skipped": "SKIP", "disabled": "SKIP", "todo": "SKIP"}
@@ -182,7 +185,15 @@ def jest(path, root, leaf=False):
                 failed+=state=="FAIL"
                 if state=="FAIL" and suite_state!="FAIL":
                     raise ReportContractError("Jest assertion contradicts suite status",42)
-            ident=raw_id(name,test.get("title" if leaf else "fullName"))
+            title=test.get("title" if leaf else "fullName")
+            # Upstream's verbose regex cannot identify an empty leaf title.
+            # Count it for suite/exit consistency, but never manufacture an ID.
+            if leaf and isinstance(title,str) and not title.strip():
+                continue
+            try:
+                ident=raw_id(name,title)
+            except ValueError as exc:
+                raise ReportContractError("Invalid Jest assertion identity",51) from exc
             if leaf and ident in rows:
                 # The upstream Day.js verbose parser stores sets of
                 # file:leaf-title IDs; nested describes may repeat a title.
@@ -194,7 +205,7 @@ def jest(path, root, leaf=False):
         if leaf and (not scored or (suite_state=="FAIL")!=(failed>0)):
             raise ReportContractError("Jest suite status lacks matching scored assertions",43)
     if not rows:
-        raise ValueError("No Jest assertions")
+        raise ReportContractError("No scored Jest assertions",43)
     return rows
 
 def merge(reports, kind, root, allow_identical_repeats=False):

@@ -185,6 +185,49 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(runner.diagnostic_code(b"protoc permission denied"),48)
         self.assertEqual(runner.diagnostic_code(b"Tests are skipped"),49)
 
+    def test_dayjs_blank_leaf_title_and_invalid_json_diagnostics(self):
+        data={"testResults":[{"name":str(self.root/"test/blank.test.js"),
+            "status":"passed","assertionResults":[
+                {"title":"","status":"passed"},{"title":"works","status":"passed"}]}]}
+        self.assertEqual(results.jest(self.put(json.dumps(data)),self.root,leaf=True),
+                         {results.raw_id("test/blank.test.js"):"PASS",
+                          results.raw_id("test/blank.test.js","works"):"PASS"})
+        data["testResults"][0]["assertionResults"][0]["title"]=None
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,51)
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put("{broken"),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,50)
+
+    def test_dayjs_legacy_timezone_profile_is_exact(self):
+        recipe={"schema":1,"layout":"dayjs","timezone_profile":"legacy-three",
+                "argv":list(runner.DAYJS_ARGV),"report_format":"jest-leaf",
+                "report_globs":list(runner.dayjs_reports("legacy-three")),
+                "test_ids":{results.raw_id("test/timezone.test.js"):"test/timezone.test.js"}}
+        runner.validate(recipe)
+        self.assertEqual(len(recipe["report_globs"]),4)
+        with self.assertRaises(ValueError):
+            runner.validate(dict(recipe,report_globs=list(runner.DAYJS_REPORTS)))
+        with self.assertRaises(ValueError):
+            runner.validate(dict(recipe,timezone_profile="arbitrary"))
+        if sys.platform=="win32":
+            return
+        deps=self.root/"deps"
+        (deps/"jest/bin").mkdir(parents=True)
+        (deps/"jest/bin/jest.js").write_text("")
+        calls=[]
+        def fake(argv,**kwargs):
+            calls.append(kwargs["env"]["TZ"])
+            output=next(a.split("=",1)[1] for a in argv if a.startswith("--outputFile="))
+            value={"testResults":[{"name":str(self.root/"test/timezone.test.js"),
+                "status":"passed","assertionResults":[{"title":"timezone","status":"passed"}]}]}
+            (self.root/output).write_text(json.dumps(value),encoding="utf-8")
+            return type("Process",(),{"returncode":0})()
+        with patch.object(runner,"DAYJS_DEPENDENCIES",deps),patch.object(runner,"command_result",side_effect=fake):
+            self.assertEqual(runner.execute(recipe,self.root),{"tests":{"test/timezone.test.js":"PASS"}})
+        self.assertEqual(calls,["Pacific/Auckland","Europe/London","UTC","UTC"])
+
     def test_dayjs_phase_contract_and_timeout_budget(self):
         recipe={"schema":1,"layout":"dayjs","argv":list(runner.DAYJS_ARGV),
                 "report_format":"jest-leaf","report_globs":list(runner.DAYJS_REPORTS),

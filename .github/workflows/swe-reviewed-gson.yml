@@ -10,7 +10,7 @@ on:
         required: true
         default: all
         type: choice
-        options: [all, google__gson-2549, google__gson-2475, google__gson-2479, apache__rocketmq-1636, apache__rocketmq-7964, iamkun__dayjs_1008, iamkun__dayjs_1019, iamkun__dayjs_1567, iamkun__dayjs_882, iamkun__dayjs_1470, yt-dlp__yt-dlp-4841]
+        options: [all, google__gson-2549, google__gson-2475, google__gson-2479, apache__rocketmq-1636, apache__rocketmq-7964, iamkun__dayjs_1008, iamkun__dayjs_1019, iamkun__dayjs_1567, iamkun__dayjs_882, iamkun__dayjs_1470, iamkun__dayjs_589, iamkun__dayjs_957, iamkun__dayjs_872, yt-dlp__yt-dlp-4841]
 permissions:
   contents: read
   actions: read
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        case: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.case != 'all' && format('["{0}"]', inputs.case) || '["google__gson-2549","google__gson-2475","google__gson-2479","apache__rocketmq-1636","apache__rocketmq-7964","iamkun__dayjs_1008","iamkun__dayjs_1019","iamkun__dayjs_1567","iamkun__dayjs_882","iamkun__dayjs_1470","yt-dlp__yt-dlp-4841"]') }}
+        case: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.case != 'all' && format('["{0}"]', inputs.case) || '["google__gson-2549","google__gson-2475","google__gson-2479","apache__rocketmq-1636","apache__rocketmq-7964","iamkun__dayjs_1008","iamkun__dayjs_1019","iamkun__dayjs_1567","iamkun__dayjs_882","iamkun__dayjs_1470","iamkun__dayjs_589","iamkun__dayjs_957","iamkun__dayjs_872","yt-dlp__yt-dlp-4841"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:

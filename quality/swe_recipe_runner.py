@@ -16,7 +16,15 @@ RECIPE = Path("/opt/quality/recipe.json")
 MAX_REPORTS = 128
 DAYJS_DEPENDENCIES=Path("/opt/quality-node-modules")
 DAYJS_TIMEZONES=("Pacific/Auckland","Europe/London","America/Whitehorse","UTC")
-DAYJS_REPORTS=tuple(".quality-jest-tz"+str(i)+".json" for i in range(len(DAYJS_TIMEZONES)))+(".quality-jest-full.json",)
+DAYJS_PROFILES={"standard-four":DAYJS_TIMEZONES,
+                "legacy-three":("Pacific/Auckland","Europe/London","UTC")}
+
+def dayjs_reports(profile):
+    if profile not in DAYJS_PROFILES:
+        raise ValueError("Unknown reviewed timezone profile")
+    return tuple(".quality-jest-tz"+str(i)+".json" for i in range(len(DAYJS_PROFILES[profile])))+(".quality-jest-full.json",)
+
+DAYJS_REPORTS=dayjs_reports("standard-four")
 DAYJS_ARGV=("node","node_modules/jest/bin/jest.js","--runInBand",
             "--json","--coverage=false","--no-cache","--verbose")
 
@@ -103,7 +111,7 @@ def no_duplicates(pairs):
 def validate(recipe):
     required={"schema","argv","report_format","report_globs","test_ids"}
     if (not isinstance(recipe,dict) or recipe.get("schema")!=1
-            or not required<=set(recipe) or set(recipe)-required-{"layout"}):
+            or not required<=set(recipe) or set(recipe)-required-{"layout","timezone_profile"}):
         raise ValueError("Invalid reviewed recipe")
     argv = recipe["argv"]
     if (not isinstance(argv, list) or not 1 <= len(argv) <= 100
@@ -111,9 +119,12 @@ def validate(recipe):
             or argv[0] not in ("mvn", "gradle", "python", "python3", "node", "npm", "npx", "./gradlew")):
         raise ValueError("Invalid reviewed command")
     layout=recipe.get("layout")
+    profile=recipe.get("timezone_profile","standard-four")
+    if not isinstance(profile,str) or ("timezone_profile" in recipe and layout!="dayjs"):
+        raise ValueError("Invalid timezone profile")
     if layout is not None:
         if (layout!="dayjs" or recipe["report_format"]!="jest-leaf"
-                or argv!=list(DAYJS_ARGV) or recipe["report_globs"]!=list(DAYJS_REPORTS)):
+                or argv!=list(DAYJS_ARGV) or recipe["report_globs"]!=list(dayjs_reports(profile))):
             raise ValueError("Invalid fixed Day.js recipe")
     elif recipe["report_format"] not in ("junit","pytest-junit","jest"):
         raise ValueError("Unknown report format")
@@ -141,7 +152,7 @@ def find_reports(root, patterns):
                 raise ValueError("Too many test reports")
     return sorted(found)
 
-def dayjs_phases(root, env):
+def dayjs_phases(root, env, profile="standard-four"):
     # Dependencies are copied into the read-only image during trusted
     # preparation. Never download dependencies or copy a large tree to tmpfs.
     link=root/"node_modules"
@@ -151,11 +162,13 @@ def dayjs_phases(root, env):
     link.symlink_to(DAYJS_DEPENDENCIES,target_is_directory=True)
     deadline=time.monotonic()+480
     codes=[]
-    for i,zone in enumerate(DAYJS_TIMEZONES+("UTC",)):
+    zones=DAYJS_PROFILES[profile]
+    reports=dayjs_reports(profile)
+    for i,zone in enumerate(zones+("UTC",)):
         argv=list(DAYJS_ARGV)+["--rootDir="+str(root),
               "--cacheDirectory=/tmp/quality-jest-cache-"+str(i),
-              "--outputFile="+DAYJS_REPORTS[i]]
-        if i<len(DAYJS_TIMEZONES):
+              "--outputFile="+reports[i]]
+        if i<len(zones):
             argv.append("test/timezone.test")
         remaining=deadline-time.monotonic()
         if remaining<=0:
@@ -168,7 +181,7 @@ def dayjs_phases(root, env):
         codes.append(process.returncode)
         # Upstream npm test chains timezone phases with &&. Do not score a
         # partial run if an earlier phase failed to reach the full suite.
-        if i<len(DAYJS_TIMEZONES) and process.returncode:
+        if i<len(zones) and process.returncode:
             raise RecipeFailure("Upstream timezone prerequisite failed",failure_code(process,35))
     return SimpleNamespace(returncode=max(codes),diagnostic=getattr(process,"diagnostic",0))
 
@@ -183,7 +196,7 @@ def execute(recipe, root):
                 "PYTHONDONTWRITEBYTECODE": "1"})
     try:
         if recipe.get("layout")=="dayjs":
-            result=dayjs_phases(root,env)
+            result=dayjs_phases(root,env,recipe.get("timezone_profile","standard-four"))
         else:
             result=command_result(recipe["argv"],cwd=root,env=env,timeout=480)
         exit_code=result.returncode
@@ -194,7 +207,7 @@ def execute(recipe, root):
     reports = find_reports(root, recipe["report_globs"])
     if not reports:
         raise RecipeFailure("Command produced no test reports",failure_code(result,24))
-    if recipe.get("layout")=="dayjs" and {p.name for p in reports}!=set(DAYJS_REPORTS):
+    if recipe.get("layout")=="dayjs" and {p.name for p in reports}!=set(recipe["report_globs"]):
         raise RecipeFailure("A reviewed Day.js phase report is missing",failure_code(result,24))
     try:
         rows=swe_results.merge(reports,recipe["report_format"],root,
