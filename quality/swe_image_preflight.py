@@ -104,7 +104,8 @@ def isolated(image, name, workdir, entrypoint, args, command=docker, uid=65534):
         raise ValueError("Only fixed non-root probe identities are allowed")
     # Exact image identity; no writable root, host mount, socket or network.
     # Explicit entrypoint prevents upstream entrypoint/startup scripts.
-    return command("run", "--rm", "--name", name, "--pull=never",
+    return command("run", "--rm", "--name", name, "--label",
+        "ollama-benchmark.image-probe="+name, "--pull=never",
         "--platform=linux/amd64", "--network=none", "--read-only",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
         f"--user={uid}:{uid}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -113,16 +114,38 @@ def isolated(image, name, workdir, entrypoint, args, command=docker, uid=65534):
         "--entrypoint", entrypoint, image, *args, timeout=30)
 
 def release_probe_container(name, command):
-    listing=command("ps","-aq","--filter","name=^/"+name+"$")
-    if listing.returncode:
-        raise RuntimeError("Cannot establish probe container cleanup")
-    if listing.stdout.strip():
-        removal=command("rm","-f",name)
-        if removal.returncode:
-            raise RuntimeError("Probe container cleanup failed")
-    verify=command("ps","-aq","--filter","name=^/"+name+"$")
-    if verify.returncode or verify.stdout.strip():
-        raise RuntimeError("Probe container still present")
+    """Confirm exact absence, including a concurrent Docker --rm."""
+    filters=("ps","-aq","--no-trunc","--filter","name=^/"+name+"$")
+    def lookup():
+        listing=command(*filters)
+        if listing.returncode:
+            raise RuntimeError("Cannot establish probe container cleanup")
+        found=listing.stdout.strip()
+        if found and not re.fullmatch(r"[a-f0-9]{64}",found):
+            raise RuntimeError("Invalid exact probe container ID")
+        return found
+    ident=lookup()
+    if not ident:
+        return
+    inspected=command("inspect","--format","{{json .}}",ident)
+    if inspected.returncode:
+        if not lookup():
+            return  # --rm completed between listing and inspect
+        raise RuntimeError("Cannot establish probe container ownership")
+    data=json.loads(inspected.stdout)
+    labels=data.get("Config",{}).get("Labels") or {}
+    if (data.get("Id")!=ident or data.get("Name")!="/"+name
+            or labels.get("ollama-benchmark.image-probe")!=name):
+        raise RuntimeError("Refusing removal of an unverified probe container")
+    removal=command("rm","-f",ident)
+    # Docker can auto-remove it concurrently; a failed rm is not itself
+    # evidence that it survived. Never accept an uncertain final listing.
+    for _ in range(5):
+        if not lookup():
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Probe container cleanup failed" if removal.returncode
+                       else "Probe container still present")
 
 def copied_git_probe(row, image, denied, deadline, name, command, disk_free):
     """Prepare an isolated metadata-only view of an inaccessible Git directory.
