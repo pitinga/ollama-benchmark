@@ -4,6 +4,7 @@
 param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,
     [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$false
 if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'Windows and PowerShell 7.7.0 required.'}
 if (@(@($ExtractOnly,$CheckOnly,$PrepareOnly)|Where-Object {$_}).Count -gt 1){throw 'Choose one preparation/check mode.'}
 $expected='__BUNDLE_SHA256__'
@@ -78,7 +79,7 @@ try {
         if ($archive.Entries.Count -gt 513){throw 'PACKAGE: too many entries.'}
         $manifestBytes=Get-PackageEntryBytes ($archive.GetEntry('runtime-manifest.json')) 1MB
         $manifest=[Text.UTF8Encoding]::new($false,$true).GetString($manifestBytes)|ConvertFrom-Json -AsHashtable -DateKind String
-        if ($manifest.schema -ne 1 -or $manifest.version -cne '3.8' -or $manifest.files.Count+1 -ne $archive.Entries.Count){throw 'PACKAGE: manifest contract.'}
+        if ($manifest.schema -ne 1 -or $manifest.version -cne '3.8' -or $manifest.source_commit -cnotmatch '^[a-f0-9]{40}$' -or $manifest.files.Count+1 -ne $archive.Entries.Count){throw 'PACKAGE: manifest contract.'}
         $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $null=$names.Add('runtime-manifest.json')
         $total=0L

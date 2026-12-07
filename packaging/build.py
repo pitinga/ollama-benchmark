@@ -25,6 +25,10 @@ def allowed(name):
     return (name in TOP or name.startswith(("adaptive/","quality/"))
             or name in ("docs/V3.8-RC-RUNBOOK.md","tests/Adaptive.RealOllama.Tests.ps1")) and not name.startswith("quality/tests/")
 def archive(root):
+    subprocess.run(["git","-C",str(root),"diff","--quiet","HEAD","--"],check=True,timeout=30)
+    commit=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],timeout=30).decode("ascii").strip()
+    if not re.fullmatch(r"[a-f0-9]{40}",commit):
+        raise ValueError("Expected exact committed source identity")
     tracked=subprocess.check_output(["git","-C",str(root),"ls-files","-z"],timeout=30).decode("utf-8").split("\0")
     files={}
     for name in sorted(n for n in tracked if allowed(n)):
@@ -38,7 +42,7 @@ def archive(root):
         files[name]=path.read_bytes()
     if not REQUIRED<=files.keys() or len(files)>512 or sum(map(len,files.values()))>MAX_TOTAL:
         raise ValueError("Incomplete or oversized runtime")
-    manifest={"schema":1,"version":"3.8","files":[{"path":n,"size":len(data),"sha256":sha(data)}
+    manifest={"schema":1,"version":"3.8","source_commit":commit,"files":[{"path":n,"size":len(data),"sha256":sha(data)}
               for n,data in files.items()]}
     files["runtime-manifest.json"]=json.dumps(manifest,sort_keys=True,separators=(",",":")).encode("ascii")
     out=io.BytesIO()

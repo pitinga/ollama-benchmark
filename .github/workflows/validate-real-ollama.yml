@@ -36,6 +36,8 @@ jobs:
       - name: Build single-file portable release candidate
         shell: pwsh
         run: |
+          python -m unittest discover -s packaging -p test_build.py -v
+          if ($LASTEXITCODE) {throw 'Package unit tests failed'}
           python packaging/build.py --output "$env:RUNNER_TEMP/package"
           if ($LASTEXITCODE) {throw 'Portable build failed'}
           python packaging/build.py --output "$env:RUNNER_TEMP/package-repeat"

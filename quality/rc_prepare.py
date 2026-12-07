@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.request
@@ -27,6 +28,11 @@ BUILDS={
     "ollama-quality-groovy:4.0.24":"groovy",
     "ollama-quality-gradle:9.1.0":"gradle",
 }
+def refuse_link(path):
+    if path.exists() or path.is_symlink():
+        attrs=getattr(path.lstat(),"st_file_attributes",0)
+        if path.is_symlink() or attrs & getattr(stat,"FILE_ATTRIBUTE_REPARSE_POINT",1024):
+            raise RuntimeError("Linked preparation path refused: "+path.name)
 def command(*args,timeout=1200):
     subprocess.run([str(x) for x in args],check=True,timeout=timeout)
 def disk_guard(data):
@@ -52,17 +58,20 @@ def main():
             raise RuntimeError("Docker engine changed during preparation")
     guard()
     bundle=data/"tasks.json"
+    refuse_link(bundle)
     if not bundle.exists():
         for name,(url,rev) in PINS.items():
             guard()
             dest=data/name
+            refuse_link(dest)
             if not dest.exists():
-                command("git","clone","--no-checkout","--filter=blob:none",url,dest,timeout=600)
-            if dest.is_symlink() or prepare.git_text(dest,"remote","get-url","origin").strip()!=url:
+                command("git","init","--quiet",dest)
+                command("git","-C",dest,"remote","add","origin",url)
+            if not dest.is_dir() or prepare.git_text(dest,"remote","get-url","origin").strip()!=url:
                 raise RuntimeError("Unexpected existing checkout: "+name)
             found=subprocess.run(["git","-C",str(dest),"cat-file","-e",rev+"^{commit}"],capture_output=True,timeout=30)
             if found.returncode:
-                command("git","-C",dest,"fetch","--no-tags","origin",rev,timeout=600)
+                command("git","-C",dest,"fetch","--depth=1","--no-tags","origin",rev,timeout=600)
         guard()
         command(sys.executable,HERE/"prepare.py","--expanded","--aider-checkout",data/"aider",
                 "--multipl-e-revision","28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
