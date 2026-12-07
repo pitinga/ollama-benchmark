@@ -92,6 +92,10 @@ def verify_task(task, idle_check=None):
         base=run.evaluate(task,"",task["image_id"],swe.MIN_TIMEOUT)
         if base.get("status") not in ("PASS","FAIL"):
             raise run.InfrastructureError("Base control infrastructure failure")
+        try:
+            swe.validate_result(task,base,require_counts=True)
+        except ValueError as exc:
+            raise run.InfrastructureError("Base control test evidence invalid") from exc
         if base.get("status")!="FAIL" or base.get("baseline_ok") is not True:
             raise ControlMismatch("Base test transitions were not reproduced")
         run.require_memory(swe.BUDGET_GIB)
@@ -101,7 +105,13 @@ def verify_task(task, idle_check=None):
             raise run.InfrastructureError("Reference control infrastructure failure")
         if gold.get("status")!="PASS":
             raise ControlMismatch("Reference did not resolve all expected tests")
-    task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS"}
+        try:
+            swe.validate_result(task,gold,require_counts=True)
+        except ValueError as exc:
+            raise run.InfrastructureError("Reference control test evidence invalid") from exc
+    task["controls"]={"identity":swe.key(task),"base":"FAIL","base_transitions_verified":True,"reference":"PASS",
+                      "expected_tests":base["expected_tests"],"base_passed_tests":base["passed_tests"],
+                      "reference_passed_tests":gold["passed_tests"]}
     swe.validate(task)
     return task
 
