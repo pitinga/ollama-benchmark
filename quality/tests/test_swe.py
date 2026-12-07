@@ -94,6 +94,23 @@ class SWETests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 verify_swe.verify_task(normalized())
 
+    def test_control_infrastructure_preserves_phase_and_confirmed_base(self):
+        task=normalized()
+        base={"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1}
+        with patch.object(swe,"inspect_image"),patch.object(run,"require_idle"),patch.object(run,"require_memory"), \
+                patch.object(run,"evaluate",side_effect=[base,run.InfrastructureError(
+                    "Evaluator did not report a valid candidate result: SWE_DEPENDENCY_UNAVAILABLE")]):
+            with self.assertRaises(verify_swe.ControlInfrastructure) as caught:
+                verify_swe.verify_task(task)
+        self.assertEqual(caught.exception.phase,"GOLD")
+        self.assertEqual(caught.exception.reason,"SWE_DEPENDENCY_UNAVAILABLE")
+        self.assertEqual(caught.exception.base_evidence,base)
+        with patch.object(run,"evaluate",side_effect=run.InfrastructureError("private raw output")):
+            with self.assertRaises(verify_swe.ControlInfrastructure) as caught:
+                verify_swe.evaluate_control(task,"","BASE")
+        self.assertEqual(caught.exception.reason,"EVALUATOR_INFRASTRUCTURE")
+        self.assertNotIn("private raw",str(caught.exception))
+
     def test_gold_rejection_preserves_confirmed_base_without_untrusted_reason(self):
         task=normalized()
         base={"status":"FAIL","baseline_ok":True,"expected_tests":2,"passed_tests":1}

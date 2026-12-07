@@ -59,7 +59,7 @@ class ReportTests(unittest.TestCase):
         def fake(*args,**kwargs):
             self.put('<testsuite><testcase classname="a" name="b"/></testsuite>')
             return type("Process",(),{"returncode":0})()
-        with patch.object(runner.subprocess,"run",side_effect=fake) as command:
+        with patch.object(runner,"command_result",side_effect=fake) as command:
             self.assertEqual(runner.execute(recipe,self.root),{"tests":{"upstream":"PASS"}})
             command.assert_called_once()
             with self.assertRaises(ValueError):
@@ -68,6 +68,32 @@ class ReportTests(unittest.TestCase):
         recipe["report_globs"]=["../outside.xml"]
         with self.assertRaises(ValueError):
             runner.validate(recipe)
+
+    def test_bounded_command_diagnostics_do_not_return_raw_output(self):
+        import os
+        result=runner.command_result([sys.executable,"-c",
+            "import sys; print('x'*200000); print('Cannot find module hidden-secret'); sys.exit(1)"],
+            self.root,os.environ.copy(),10)
+        self.assertEqual(result.returncode,1)
+        self.assertEqual(result.diagnostic,29)
+        self.assertNotIn("hidden-secret",repr(result))
+        self.assertEqual(runner.diagnostic_code(b"EACCES: permission denied"),30)
+        self.assertEqual(runner.diagnostic_code(b"Unknown option --abc"),31)
+        self.assertEqual(runner.diagnostic_code(b"Unsupported class file major version 65"),34)
+        self.assertEqual(runner.diagnostic_code(b"no tests found"),33)
+        self.assertEqual(runner.diagnostic_code(b"ordinary failure"),0)
+        with self.assertRaises(runner.subprocess.TimeoutExpired):
+            runner.command_result([sys.executable,"-c","import time; time.sleep(5)"],
+                                  self.root,os.environ.copy(),0.1)
+
+    def test_missing_report_reports_specific_infrastructure_category(self):
+        recipe={"schema":1,"argv":["python","-m","pytest"],"report_format":"junit",
+                "report_globs":["result.xml"],"test_ids":{results.raw_id("a","b"):"upstream"}}
+        with patch.object(runner,"command_result",return_value=type("P",(),{"returncode":1,"diagnostic":29})()):
+            with self.assertRaises(runner.RecipeFailure) as caught:
+                runner.execute(recipe,self.root)
+        self.assertEqual(caught.exception.code,29)
+        self.assertFalse(self.report.exists())
 
     def test_dayjs_leaf_suite_mapping_and_repeated_phases(self):
         data={"testResults":[{"name":str(self.root/"test/sample.test.js"),
@@ -115,7 +141,7 @@ class ReportTests(unittest.TestCase):
                     "assertionResults":[{"title":"timezone","status":"passed"}]}]}
             (self.root/file).write_text(json.dumps(data),encoding="utf-8")
             return type("Process",(),{"returncode":0})()
-        with patch.object(runner,"DAYJS_DEPENDENCIES",deps),patch.object(runner.subprocess,"run",side_effect=fake):
+        with patch.object(runner,"DAYJS_DEPENDENCIES",deps),patch.object(runner,"command_result",side_effect=fake):
             self.assertEqual(runner.execute(recipe,self.root),{"tests":{"test/timezone.test.js":"PASS"}})
         self.assertEqual([kwargs["env"]["TZ"] for _,kwargs in calls],list(runner.DAYJS_TIMEZONES)+["UTC"])
         self.assertTrue(all(argv[-1]=="test/timezone.test" for argv,_ in calls[:-1]))

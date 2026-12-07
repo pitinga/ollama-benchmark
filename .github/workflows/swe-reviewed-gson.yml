@@ -18,7 +18,27 @@ concurrency:
   group: swe-reviewed-gson-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  review-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47733714186
+          name: swe-image-inventory
+          path: ${{ runner.temp }}/swe-inputs
+      - name: Validate all reviewed identities before allocating image runners
+        run: python quality/swe_reviewed_gson.py --contract-only --inventory "${RUNNER_TEMP}/swe-inputs/swe-image-inventory.json"
+      - run: python -m unittest discover -s quality/tests -p test_swe_reviewed_gson.py -v
   controls:
+    needs: review-contract
     strategy:
       fail-fast: false
       max-parallel: 3

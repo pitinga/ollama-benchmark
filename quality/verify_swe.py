@@ -122,6 +122,25 @@ def control_evidence(result):
         evidence["reason"]=result["reason"]
     return evidence
 
+class ControlInfrastructure(run.InfrastructureError):
+    """Infrastructure failure is not a model score or reusable rejection."""
+    def __init__(self,phase,reason,base=None):
+        super().__init__(phase+" control infrastructure failure: "+reason)
+        self.phase=phase
+        self.reason=reason
+        self.base_evidence=control_evidence(base) if base is not None else None
+
+def evaluate_control(task,solution,phase,base=None):
+    try:
+        result=run.evaluate(task,solution,task["image_id"],swe.MIN_TIMEOUT)
+    except run.InfrastructureError as exc:
+        match=re.fullmatch(r"Evaluator did not report a valid candidate result: (SWE_[A-Z0-9_]{1,64})",str(exc))
+        raise ControlInfrastructure(phase,match[1] if match else "EVALUATOR_INFRASTRUCTURE",base) from exc
+    if result.get("status") not in ("PASS","FAIL"):
+        status=result.get("status")
+        raise ControlInfrastructure(phase,"EVAL_TIMEOUT" if status=="EVAL_TIMEOUT" else "EVALUATOR_INFRASTRUCTURE",base)
+    return result
+
 def verify_task(task, idle_check=None):
     swe.validate(task,require_controls=False)
     swe.inspect_image(run.docker,task["image_id"])
@@ -129,9 +148,7 @@ def verify_task(task, idle_check=None):
     for _ in (0,):
         idle_check()
         run.require_memory(swe.BUDGET_GIB)
-        base=run.evaluate(task,"",task["image_id"],swe.MIN_TIMEOUT)
-        if base.get("status") not in ("PASS","FAIL"):
-            raise run.InfrastructureError("Base control infrastructure failure")
+        base=evaluate_control(task,"","BASE")
         try:
             swe.validate_result(task,base,require_counts=True)
         except ValueError as exc:
@@ -139,10 +156,8 @@ def verify_task(task, idle_check=None):
         if base.get("status")!="FAIL" or base.get("baseline_ok") is not True:
             raise ControlMismatch("Base test transitions were not reproduced","BASE",base)
         run.require_memory(swe.BUDGET_GIB)
-        gold=run.evaluate(task,task["reference"],task["image_id"],swe.MIN_TIMEOUT)
+        gold=evaluate_control(task,task["reference"],"GOLD",base)
         run.require_memory()
-        if gold.get("status") not in ("PASS","FAIL"):
-            raise run.InfrastructureError("Reference control infrastructure failure")
         if gold.get("status")!="PASS":
             raise ControlMismatch("Reference did not resolve all expected tests","GOLD",gold,base)
         try:
@@ -233,7 +248,8 @@ def main():
     if not 0<args.hours<=12:
         p.error("Hours must be within (0,12]")
     rejections_path=args.rejections or args.output.with_name(args.output.stem+"-rejections.json")
-    inputs=[args.catalog,args.plan,args.output,rejections_path]
+    infrastructure_path=args.output.with_name(args.output.stem+"-infrastructure.json")
+    inputs=[args.catalog,args.plan,args.output,rejections_path,infrastructure_path]
     if len({path.resolve() for path in inputs})!=len(inputs):
         p.error("Catalog, plan, output and rejection journal must use separate files")
     catalog=read_catalog(args.catalog)
@@ -274,6 +290,13 @@ def main():
                 continue
             try:
                 existing[ident]=verify_task(task,idle_check=idle_check)
+            except ControlInfrastructure as exc:
+                evidence={"schema":1,"identity":identity,"suite":task["suite"],"id":task["id"],
+                          "phase":exc.phase,"reason":exc.reason,"base_evidence":exc.base_evidence}
+                evidence["sha256"]=swe_catalog.digest(evidence)
+                prepare.write_json(infrastructure_path,evidence)
+                print(task["suite"],task["id"],"CONTROL_INFRASTRUCTURE",exc.phase,exc.reason,flush=True)
+                raise
             except ControlMismatch as exc:
                 if not args.continue_on_control_mismatch:
                     raise

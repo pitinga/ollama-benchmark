@@ -61,7 +61,7 @@ REVIEWS = {
         **REVIEW,
         "id": "google__gson-2479",
         "base_commit": "4dfae77af3d543bea2782f85a154cc070290f086",
-        "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.google__gson-2479@sha256:211cc41e401d9513dccac7a6dbcfa2cffc77eca28f3c8835cc7ecd3e7725e7",
+        "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.google__gson-2479@sha256:211cc41e401d9513dccac7a7a6dbcfa2cffc77eca28f3c8835cc7ecd3e7725e7",
         "issue": "https://github.com/google/gson/issues/2436",
         # The original issue specifically names the two registration methods
         # and their documentation. The full file exceeds the prompt budget.
@@ -137,9 +137,25 @@ def checked_review(inventory, review=REVIEW):
     row = rows[0]
     for key in ("suite", "id", "repo", "base_commit", "pinned_reference"):
         if row[key] != review[key]:
-            raise ValueError("Reviewed immutable image or task identity changed")
+            raise ValueError("Reviewed immutable identity differs: "+key)
     preflight.valid_pin(row)
     return row
+
+def validate_review_table(inventory):
+    """Cheap, complete metadata contract before any image is pulled."""
+    seen=set()
+    for ident,review in sorted(REVIEWS.items()):
+        if ident!=review["id"] or ident in seen:
+            raise ValueError("Invalid reviewed case table identity")
+        seen.add(ident)
+        checked_review(inventory,review)
+        if not re.fullmatch(r"[a-f0-9]{40}",review["base_commit"]):
+            raise ValueError("Invalid reviewed base commit")
+        if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}",review["pinned_reference"]):
+            raise ValueError("Invalid reviewed image pin")
+        if not review["context_paths"] or not all(swe.safe_path(p) for p in review["context_paths"]):
+            raise ValueError("Invalid reviewed context paths")
+    return len(seen)
 
 def checked_command(*args, timeout=120):
     subprocess.run(args, check=True, timeout=timeout,
@@ -253,17 +269,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=sorted(REVIEWS), default=REVIEW["id"])
     parser.add_argument("--inventory", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--contract-only", action="store_true", help="Check all immutable reviewed identities without Docker")
     args = parser.parse_args()
-    review = REVIEWS[args.case]
+    review=REVIEWS[args.case]
+    inventory,sha=swe_plan.read_bound(args.inventory,"UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED")
+    if sha!=INVENTORY_SHA:
+        raise ValueError("Inventory digest differs from reviewed input")
+    if args.contract_only:
+        if args.report is not None:
+            parser.error("Contract-only mode does not write a case report")
+        print(json.dumps({"status":"REVIEW_TABLE_VALID","cases":validate_review_table(inventory),
+                          "inventory_sha256":sha}),flush=True)
+        return
+    if args.report is None:
+        parser.error("--report is required for actual controls")
     if not verify_swe.hosted_control_environment():
         parser.error("Use only a disposable Linux GitHub-hosted runner")
     if args.inventory.resolve() == args.report.resolve() or args.report.exists():
         parser.error("Report must be a distinct new path")
-    inventory, sha = swe_plan.read_bound(args.inventory, "UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED")
-    if sha != INVENTORY_SHA:
-        raise ValueError("Inventory digest differs from reviewed input")
-    checked_review(inventory, review)
     report = {"schema": 1, "suite": review["suite"], "id": review["id"],
               "base_commit": review["base_commit"], "inventory_sha256": sha,
               "review_sha256": swe_catalog.digest(review), "controls_verified": False}
@@ -274,6 +298,11 @@ def main():
         prepare.write_json(args.report, value)
         print(status, flush=True)
     record("PREPARATION_STARTED")
+    try:
+        checked_review(inventory,review)
+    except ValueError:
+        record("REVIEW_IDENTITY_MISMATCH")
+        raise
     with tempfile.TemporaryDirectory(prefix="swe-reviewed-") as temp:
         work = Path(temp)
         try:
@@ -340,6 +369,14 @@ def main():
             existing = verify_swe.read_existing_controls(output, {(row["suite"], row["id"]): row})
             verified = existing.get((row["suite"], row["id"]))
             if result.returncode or verified is None:
+                infrastructure=output.with_name(output.stem+"-infrastructure.json")
+                if infrastructure.is_file():
+                    evidence=json.loads(infrastructure.read_text(encoding="utf-8"))
+                    checksum=evidence.pop("sha256",None)
+                    if (evidence.get("schema")!=1 or swe_catalog.digest(evidence)!=checksum
+                            or evidence.get("identity")!=report["task_identity"]):
+                        raise ValueError("Invalid infrastructure evidence")
+                    report["infrastructure"]=evidence
                 journal=output.with_name(output.stem+"-rejections.json")
                 if journal.is_file():
                     value=json.loads(journal.read_text(encoding="utf-8"))

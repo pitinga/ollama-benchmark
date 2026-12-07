@@ -222,7 +222,12 @@ def evaluate(payload):
             diagnostic={21:"SWE_RECIPE_INVALID",22:"SWE_TEST_COMMAND_TIMEOUT",
                         23:"SWE_TEST_COMMAND_UNAVAILABLE",24:"SWE_REPORT_MISSING",
                         25:"SWE_REPORT_INVALID",26:"SWE_REPORT_EXIT_INCONSISTENT",
-                        27:"SWE_REPORT_STALE",28:"SWE_REPORT_OUTPUT_FAILED"}.get(
+                        27:"SWE_REPORT_STALE",28:"SWE_REPORT_OUTPUT_FAILED",
+                        29:"SWE_DEPENDENCY_UNAVAILABLE",30:"SWE_RECIPE_PERMISSION",
+                        31:"SWE_TOOL_CONFIGURATION",32:"SWE_COMPILATION_FAILED",
+                        33:"SWE_NO_TESTS_DISCOVERED",34:"SWE_RUNTIME_INCOMPATIBLE",
+                        35:"SWE_TIMEZONE_PREREQUISITE_FAILED",36:"SWE_COMMAND_EXIT_UNEXPECTED",
+                        37:"SWE_COMMAND_OUTPUT_UNCLOSED"}.get(
                             proc.returncode,"SWE_RECIPE_RUNNER_FAILED")
             raise HarnessError(diagnostic)
         if not output.is_file() or output.is_symlink() or output.stat().st_size>16*1024**2:

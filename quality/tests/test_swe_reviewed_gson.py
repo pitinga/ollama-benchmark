@@ -129,3 +129,18 @@ class ReviewedGsonTests(unittest.TestCase):
             image["Config"]["WorkingDir"]="/home/dayjs"
             with self.assertRaises(ValueError):
                 reviewed.image_contract(pin,review)
+
+    def test_all_reviewed_pins_and_catalog_identity(self):
+        rows=[]
+        for ident,review in reviewed.REVIEWS.items():
+            self.assertEqual(ident,review["id"])
+            self.assertRegex(review["pinned_reference"],r"@sha256:[a-f0-9]{64}$")
+            row={key:review[key] for key in ("suite","id","repo","base_commit","pinned_reference")}
+            row.update(language=review["suite"].rsplit("-",1)[-1],
+                       pull_number=int(ident.rsplit("-",1)[-1].rsplit("_",1)[-1]),
+                       registry_digest=row["pinned_reference"].split("@")[1])
+            rows.append(row)
+        self.assertEqual(reviewed.validate_review_table({"tasks":rows}),len(rows))
+        rows[0]["base_commit"]="e"*40
+        with self.assertRaisesRegex(ValueError,"base_commit"):
+            reviewed.validate_review_table({"tasks":rows})

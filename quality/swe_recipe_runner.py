@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import time
+import threading
+from types import SimpleNamespace
 
 import swe_results
 
@@ -15,13 +17,66 @@ MAX_REPORTS = 128
 DAYJS_DEPENDENCIES=Path("/opt/quality-node-modules")
 DAYJS_TIMEZONES=("Pacific/Auckland","Europe/London","America/Whitehorse","UTC")
 DAYJS_REPORTS=tuple(".quality-jest-tz"+str(i)+".json" for i in range(len(DAYJS_TIMEZONES)))+(".quality-jest-full.json",)
-DAYJS_ARGV=("node","/opt/quality-node-modules/jest/bin/jest.js","--runInBand",
+DAYJS_ARGV=("node","node_modules/jest/bin/jest.js","--runInBand",
             "--json","--coverage=false","--no-cache","--verbose")
 
 class RecipeFailure(ValueError):
     def __init__(self, message, code):
         super().__init__(message)
         self.code = code
+
+# Diagnostic categories only: never return raw candidate command output.
+MAX_DIAGNOSTIC_BYTES=64*1024
+DIAGNOSTIC_PATTERNS=(
+    (34,rb"unsupported class file major version|unsupportedclassversionerror|unsupported engine|requires node(?:\.js)? version|unsupported node"),
+    (30,rb"permission denied|eacces|erofs|read.only file system"),
+    (29,rb"cannot find module|module_not_found|could not resolve dependencies|could not find artifact|non.resolvable parent pom|cannot access .{0,200} in offline mode|plugin.{0,200}could not be resolved|modulenotfounderror|no module named"),
+    (31,rb"validation error|unrecognized (?:cli )?(?:option|argument)|unknown option|configuration error|invalid configuration"),
+    (33,rb"no tests found|no tests were executed|no tests matching"),
+    (32,rb"compilation failure|compilation error|failed to compile|syntaxerror|syntax error"),
+)
+
+def diagnostic_code(raw):
+    lower=raw[-MAX_DIAGNOSTIC_BYTES:].lower()
+    return next((code for code,pattern in DIAGNOSTIC_PATTERNS
+                 if re.search(pattern,lower)),0)
+
+def command_result(argv,cwd,env,timeout):
+    """Drain a command pipe, retain only a bounded diagnostic tail, never log it."""
+    proc=subprocess.Popen(argv,cwd=cwd,env=env,stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    tail=bytearray()
+    failures=[]
+    def drain():
+        try:
+            while True:
+                chunk=proc.stdout.read(4096)
+                if not chunk:
+                    return
+                tail.extend(chunk)
+                if len(tail)>MAX_DIAGNOSTIC_BYTES:
+                    del tail[:-MAX_DIAGNOSTIC_BYTES]
+        except OSError:
+            failures.append(True)
+    reader=threading.Thread(target=drain,daemon=True)
+    reader.start()
+    try:
+        proc.wait(timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        reader.join(timeout=2)
+        if not reader.is_alive():
+            proc.stdout.close()
+    if reader.is_alive() or failures:
+        raise RecipeFailure("Reviewed command output did not close",37)
+    return SimpleNamespace(returncode=proc.returncode,
+                           diagnostic=diagnostic_code(bytes(tail)) if proc.returncode else 0)
+
+def failure_code(result,default):
+    code=getattr(result,"diagnostic",0)
+    return code if result.returncode and code in (29,30,31,32,33,34) else default
 
 def no_duplicates(pairs):
     result = {}
@@ -83,22 +138,25 @@ def dayjs_phases(root, env):
     deadline=time.monotonic()+480
     codes=[]
     for i,zone in enumerate(DAYJS_TIMEZONES+("UTC",)):
-        argv=list(DAYJS_ARGV)+["--outputFile="+DAYJS_REPORTS[i]]
+        argv=list(DAYJS_ARGV)+["--rootDir="+str(root),
+              "--cacheDirectory=/tmp/quality-jest-cache-"+str(i),
+              "--outputFile="+DAYJS_REPORTS[i]]
         if i<len(DAYJS_TIMEZONES):
             argv.append("test/timezone.test")
         remaining=deadline-time.monotonic()
         if remaining<=0:
             raise RecipeFailure("Reviewed command timed out",22)
-        process=subprocess.run(argv,cwd=root,env=dict(env,TZ=zone),
-                               stdout=sys.stderr,stderr=sys.stderr,timeout=remaining,check=False)
+        process=command_result(argv,cwd=root,env=dict(env,TZ=zone,
+                               NODE_PATH=str(DAYJS_DEPENDENCIES),BABEL_ENV="test",NODE_ENV="test"),
+                               timeout=remaining)
         if process.returncode not in (0,1):
-            raise RecipeFailure("Test command failed outside expected exit contract",26)
+            raise RecipeFailure("Test command failed outside expected exit contract",failure_code(process,36))
         codes.append(process.returncode)
         # Upstream npm test chains timezone phases with &&. Do not score a
         # partial run if an earlier phase failed to reach the full suite.
         if i<len(DAYJS_TIMEZONES) and process.returncode:
-            raise RecipeFailure("Upstream timezone prerequisite failed",26)
-    return max(codes)
+            raise RecipeFailure("Upstream timezone prerequisite failed",failure_code(process,35))
+    return SimpleNamespace(returncode=max(codes),diagnostic=getattr(process,"diagnostic",0))
 
 def execute(recipe, root):
     validate(recipe)
@@ -111,20 +169,19 @@ def execute(recipe, root):
                 "PYTHONDONTWRITEBYTECODE": "1"})
     try:
         if recipe.get("layout")=="dayjs":
-            exit_code=dayjs_phases(root,env)
+            result=dayjs_phases(root,env)
         else:
-            result=subprocess.run(recipe["argv"],cwd=root,env=env,
-                                  stdout=sys.stderr,stderr=sys.stderr,timeout=480,check=False)
-            exit_code=result.returncode
+            result=command_result(recipe["argv"],cwd=root,env=env,timeout=480)
+        exit_code=result.returncode
     except subprocess.TimeoutExpired as exc:
         raise RecipeFailure("Reviewed command timed out", 22) from exc
     except OSError as exc:
         raise RecipeFailure("Reviewed command unavailable", 23) from exc
     reports = find_reports(root, recipe["report_globs"])
     if not reports:
-        raise RecipeFailure("Command produced no test reports", 24)
+        raise RecipeFailure("Command produced no test reports",failure_code(result,24))
     if recipe.get("layout")=="dayjs" and {p.name for p in reports}!=set(DAYJS_REPORTS):
-        raise RecipeFailure("A reviewed Day.js phase report is missing",24)
+        raise RecipeFailure("A reviewed Day.js phase report is missing",failure_code(result,24))
     try:
         rows=swe_results.merge(reports,recipe["report_format"],root,
                                allow_identical_repeats=recipe.get("layout")=="dayjs")
