@@ -161,6 +161,10 @@ def control_ownership(adaptive_root):
             raise run.InfrastructureError("SWE Docker ownership unresolved; explicit review required")
         durable_ownership_write(path,dict(record,State="CLEARED"))
 
+def hosted_control_environment():
+    return (os.environ.get("GITHUB_ACTIONS")=="true" and
+            os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted" and sys.platform.startswith("linux"))
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--catalog",type=Path,default=Path("quality-data/swe-catalog.json"))
@@ -172,8 +176,7 @@ def main():
     p.add_argument("--github-hosted",action="store_true",
                    help="Explicit disposable GitHub-hosted control runner; no Ollama inference")
     args=p.parse_args()
-    if args.github_hosted and (os.environ.get("GITHUB_ACTIONS")!="true" or
-            os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or not sys.platform.startswith("linux")):
+    if args.github_hosted and not hosted_control_environment():
         p.error("Hosted control mode requires a disposable Linux GitHub-hosted runner")
     idle_check=(lambda: None) if args.github_hosted else run.require_idle
     if not 0<args.hours<=12:
