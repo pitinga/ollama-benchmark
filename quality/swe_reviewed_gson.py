@@ -32,6 +32,11 @@ REVIEW = {
     "issue": "https://github.com/google/gson/issues/2547",
     "context_paths": [
         "gson/src/main/java/com/google/gson/internal/bind/DefaultDateTypeAdapter.java",
+        # Original issue explicitly covers java.util.Date subtypes. The
+        # two SQL adapters at the reviewed base also parse with mutable
+        # DateFormat instances. Timestamp delegates to the date adapter.
+        "gson/src/main/java/com/google/gson/internal/sql/SqlDateTypeAdapter.java",
+        "gson/src/main/java/com/google/gson/internal/sql/SqlTimeTypeAdapter.java",
     ],
     "argv": ["mvn", "-B", "-o", "-Dmaven.repo.local=/opt/quality-m2",
              "-Duser.home=/tmp", "-pl", "gson", "test"],
