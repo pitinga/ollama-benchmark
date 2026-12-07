@@ -63,6 +63,27 @@ def regular_source(root, name):
     path=root/name
     return safe(name) and path.is_file() and path.resolve()==path
 
+def context_matches(root, path, content, meta=None):
+    if not regular_source(root,path):
+        return False
+    source=root/path
+    if source.stat().st_size>(512*1024 if meta is not None else 32*1024):
+        return False
+    raw=source.read_bytes()
+    if meta is None:
+        return raw==content.encode("utf-8")
+    if (not isinstance(meta,dict) or set(meta)!={"start_line","end_line","file_sha256"}
+            or type(meta.get("start_line")) is not int or type(meta.get("end_line")) is not int
+            or not 1<=meta["start_line"]<=meta["end_line"]<=100000
+            or hashlib.sha256(raw).hexdigest()!=meta["file_sha256"]):
+        return False
+    try:
+        lines=raw.decode("utf-8",errors="strict").splitlines(keepends=True)
+    except UnicodeError:
+        return False
+    return meta["end_line"]<=len(lines) and "".join(
+        lines[meta["start_line"]-1:meta["end_line"]])==content
+
 def git_base(*args):
     return subprocess.check_output(["git","-c","safe.directory=/opt/quality-repo","-C",str(BASE),*args],timeout=20)
 
@@ -170,7 +191,7 @@ def evaluate(payload):
         root.mkdir()
         snapshot(root,task["base_commit"])
         for path,content in task["context"].items():
-            if not regular_source(root,path) or (root/path).read_bytes()!=content.encode():
+            if not context_matches(root,path,content,task.get("context_slices",{}).get(path)):
                 raise HarnessError("SWE_CONTEXT_MISMATCH")
         test_patch=task["test_patch"]
         protected=paths_in_patch(root,test_patch)
