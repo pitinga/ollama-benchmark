@@ -123,7 +123,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
             Quality=$row.Quality;StorageStatus=$row.StorageStatus;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
-            GlobalCoverageComplete=$false;QualityComplete=$false;UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
+            GlobalCoverageComplete=$false;QualityComplete=$false;FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
             WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
     }
     $reject={

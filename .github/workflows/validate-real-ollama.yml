@@ -92,6 +92,33 @@ jobs:
           $third=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
           if ($LASTEXITCODE -or $third -cne $runtime) {throw 'Restored artifact failed validation'}
           "PORTABLE_RUNTIME=$runtime" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Execute actual portable preparation and readiness without Python or Docker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
+          $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
+          $savedPath=$env:PATH
+          try {
+            $env:PATH="$([IO.Path]::GetDirectoryName($pwsh));$env:SystemRoot\System32;$env:SystemRoot"
+            foreach($mode in @('-PrepareOnly','-CheckOnly')){
+              $output=& $pwsh -NoProfile -NonInteractive -File $script $mode -OllamaExecutable $ollama
+              if ($LASTEXITCODE) {throw "Actual portable $mode failed."}
+              $receipt=($output|Select-Object -Last 1)|ConvertFrom-Json -AsHashtable
+              if ($receipt.Status -cne 'PERFORMANCE_HEURISTIC_PREFLIGHT_PASSED' -or $receipt.Mode -cne 'NO_DOCKER' -or
+                  $receipt.PythonRequired -ne $false -or $receipt.DockerRequired -ne $false -or
+                  $receipt.FunctionalStatus -cne 'FUNCTIONAL_DEFERRED_NO_SANDBOX' -or $receipt.FullQualityComplete -ne $false){
+                throw 'Unexpected portable readiness receipt.'
+              }
+              $output|Write-Host
+            }
+            $root=Join-Path $dir 'ollama-benchmark-adaptive'
+            foreach($unexpected in @('.quality-venv','quality-data','pip-cache')){
+              if (Test-Path -LiteralPath (Join-Path $root $unexpected)){throw "No-Docker mode unexpectedly prepared $unexpected"}
+            }
+          } finally {$env:PATH=$savedPath}
       - name: Run real production components with one tiny CPU model
         shell: pwsh
         run: |

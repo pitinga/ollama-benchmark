@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # Generated single-file Ollama Benchmark V3.8 distribution.
 [CmdletBinding()]
-param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,
+param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,[switch]$WithFunctional,
     [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
@@ -181,6 +181,24 @@ try {
     }finally{$archive.Dispose();$memory.Dispose()}
     if ($ExtractOnly){Write-Output $runtime;return}
     $state=Assert-PackagePath (Join-Path $root 'state')
+    # The default local benchmark never requires, installs, starts or queries
+    # Python, Git, Docker or WSL. Keep functional execution explicitly opt-in.
+    if (!$WithFunctional){
+        if ($Python){Write-Warning 'Python is not used in the default performance/heuristic mode.'}
+        $OllamaExecutable=Resolve-PackageOllama $OllamaExecutable
+        Assert-PackageTree $runtime $manifest $manifestBytes
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:($CheckOnly -or $PrepareOnly)
+        return
+    }
+    # Optional legacy isolated evaluator: fail before any expensive installs
+    # when no running Linux Docker engine is available. Never start it here.
+    $dockerCommand=Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
+    if (!$dockerCommand){throw 'PACKAGE: optional -WithFunctional requires an existing running Linux Docker engine; omit the switch for no-Docker operation.'}
+    $dockerExe=Assert-PackageExecutable $dockerCommand.Source 'docker.exe'
+    $dockerInfo=@(& $dockerExe info --format '{{.ID}}|{{.OSType}}' 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $dockerInfo.Count -ne 1 -or $dockerInfo[0] -cnotmatch '^[A-Za-z0-9:_-]{6,128}\|linux$'){
+        throw 'PACKAGE: optional -WithFunctional requires an existing running Linux Docker engine; omit the switch for no-Docker operation.'
+    }
     $dataRoot=Assert-PackagePath (Join-Path $root 'quality-data')
     $venv=Assert-PackagePath (Join-Path $root '.quality-venv')
     $taskBundle=Assert-PackagePath (Join-Path $dataRoot 'tasks.json')
@@ -207,17 +225,19 @@ try {
                 if ($LASTEXITCODE){throw 'PACKAGE: virtual environment preparation failed.'}
             }
             if (!(Test-PackagePython311 $venvPython)){throw 'PACKAGE: incompatible existing virtual environment; Python 3.11.x required.'}
-            & $venvPython -c 'import importlib.metadata as m; assert m.version("evalplus")=="0.3.1" and m.version("datasets")=="3.2.0"'
+            & $venvPython -I -c 'import importlib.metadata as m, sys; installed={d.metadata.get("Name","").lower():d.version for d in m.distributions()}; sys.exit(0 if installed.get("evalplus")=="0.3.1" and installed.get("datasets")=="3.2.0" else 1)'
             if ($LASTEXITCODE){
                 & $venvPython -m pip install --disable-pip-version-check evalplus==0.3.1 datasets==3.2.0
                 if ($LASTEXITCODE){throw 'PACKAGE: Python dependencies failed.'}
+                & $venvPython -m pip check
+                if ($LASTEXITCODE){throw 'PACKAGE: Python dependency consistency check failed.'}
             }
             & $venvPython (Join-Path $runtime 'quality/rc_prepare.py') --data $dataRoot
             if ($LASTEXITCODE){throw 'PACKAGE: functional preparation failed.'}
         }
         Assert-PackageTree $runtime $manifest $manifestBytes
         if ($PrepareOnly){return}
-        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly -WithFunctional
     }finally{
         foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')}
     }
