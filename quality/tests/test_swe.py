@@ -121,6 +121,40 @@ class SWETests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_swe.read_existing_controls(path,{})
 
+    def test_standalone_controls_durable_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            journal=root/"swe-preparation"/"functional-ownership.json"
+            engine="engine-123|linux"
+            with patch.object(run,"docker",side_effect=[engine,engine,""]):
+                with verify_swe.control_ownership(root):
+                    record=json.loads(journal.read_text())
+                    self.assertEqual(record["State"],"OWNED_INTENT")
+                    self.assertEqual(record["Token"],run._PRIVATE_SANDBOX_SESSION)
+                self.assertEqual(json.loads(journal.read_text())["State"],"CLEARED")
+                self.assertIsNone(run._PRIVATE_SANDBOX_SESSION)
+            with patch.object(run,"docker",side_effect=[engine,engine,"leftover"]):
+                with self.assertRaises(run.InfrastructureError):
+                    with verify_swe.control_ownership(root):
+                        pass
+            self.assertEqual(json.loads(journal.read_text())["State"],"OWNED_INTENT")
+            self.assertIsNone(run._PRIVATE_SANDBOX_SESSION)
+            with patch.object(run,"docker") as command:
+                with self.assertRaises(run.InfrastructureError):
+                    with verify_swe.control_ownership(root):
+                        pass
+                command.assert_not_called()
+
+    def test_standalone_controls_engine_change_preserves_intent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.object(run,"docker",side_effect=["engine-123|linux","engine-456|linux"]):
+                with self.assertRaises(run.InfrastructureError):
+                    with verify_swe.control_ownership(root):
+                        pass
+            record=json.loads((root/"swe-preparation"/"functional-ownership.json").read_text())
+            self.assertEqual(record["State"],"OWNED_INTENT")
+
     def test_duplicate_plan_and_unknown_case(self):
         task=normalized()
         ident=(task["suite"],task["id"])
