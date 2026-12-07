@@ -93,3 +93,56 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             preflight.isolated("sha256:"+"a"*64,"probe","/","git",[],command,uid=0)
         self.assertEqual(len(calls),1)
+
+    def test_denied_git_copy_probe_is_unprivileged_and_exact(self):
+        row={"suite":"swe-polybench-javascript","id":"sveltejs__svelte-906","repo":"sveltejs/svelte",
+             "language":"javascript","pull_number":906,"base_commit":"a"*40,
+             "registry_digest":"sha256:"+"b"*64}
+        ref="ghcr.io/timesler/swe-polybench.eval.x86_64.sveltejs__svelte-906@"+row["registry_digest"]
+        row["pinned_reference"]=ref
+        image={"Id":"sha256:"+"c"*64,"Os":"linux","Architecture":"amd64","Size":preflight.GIB,
+               "RepoDigests":[ref],"Config":{"WorkingDir":"/testbed","Volumes":None}}
+        derived=dict(image,Id="sha256:"+"d"*64)
+        state={"tag":None}
+        calls=[]
+        def command(*args,**kwargs):
+            calls.append(args)
+            if args[:2]==("image","inspect"):
+                item=derived if args[2]==state["tag"] else None
+                return subprocess.CompletedProcess(args,0 if item else 1,json.dumps([item]) if item else "","")
+            if args[0]=="build":
+                self.assertIn("--network=none",args)
+                self.assertIn("--pull=false",args)
+                dockerfile=(Path(args[-1])/"Dockerfile").read_text()
+                self.assertIn("FROM "+ref+" AS upstream",dockerfile)
+                self.assertIn("COPY --from=upstream --chown=65534:65534 --chmod=0700 /testbed/.git/",dockerfile)
+                self.assertNotIn("RUN ",dockerfile)
+                state["tag"]=args[args.index("-t")+1]
+                return subprocess.CompletedProcess(args,0,"","")
+            if args[0]=="run":
+                self.assertIn(derived["Id"],args)
+                self.assertIn("--read-only",args)
+                self.assertIn("--network=none",args)
+                self.assertIn("--user=65534:65534",args)
+                return subprocess.CompletedProcess(args,0,"/opt/benchmark-git-probe\n"+"a"*40+"\n","")
+            if args[0]=="ps":
+                return subprocess.CompletedProcess(args,0,"","")
+            if args[:2]==("image","rm"):
+                self.assertEqual(args[2],state["tag"])
+                state["tag"]=None
+                return subprocess.CompletedProcess(args,0,"","")
+            raise AssertionError(args)
+        result=preflight.copied_git_probe(row,image,["/testbed","/testbed"],
+            time.monotonic()+900,"probe",command,lambda:40*preflight.GIB)
+        self.assertEqual(result["status"],"BASE_GIT_COPY_CONFIRMED_RECIPE_REQUIRED")
+        self.assertEqual(result["observed_base_commit"],row["base_commit"])
+        self.assertIsNone(state["tag"])
+        count=len(calls)
+        result=preflight.copied_git_probe(row,image,["/testbed","/home/svelte"],
+            time.monotonic()+900,"probe",command,lambda:40*preflight.GIB)
+        self.assertEqual(result["status"],"GIT_COPY_PATH_UNCONFIRMED")
+        self.assertEqual(len(calls),count)
+        result=preflight.copied_git_probe(row,dict(image,Config={"OnBuild":["RUN anything"]}),["/testbed"],
+            time.monotonic()+900,"probe",command,lambda:40*preflight.GIB)
+        self.assertEqual(result["status"],"GIT_COPY_ONBUILD_UNSUPPORTED")
+        self.assertEqual(len(calls),count)
