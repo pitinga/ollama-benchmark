@@ -216,7 +216,8 @@ def sandbox_args(image, task, name):
         if not re.fullmatch(r"[a-f0-9]{32}", _PRIVATE_SANDBOX_SESSION):
             raise InfrastructureError("Invalid functional sandbox owner token.")
         ownership = ["--label", "ollama-benchmark.functional-session=" + _PRIVATE_SANDBOX_SESSION]
-    return ["create", "--name", name, *ownership, "--interactive", "--pull=never",
+    return ["create", "--name", name, *ownership,
+            "--label", "ollama-benchmark.evaluation-name="+name, "--interactive", "--pull=never",
             "--network=none", "--read-only", "--tmpfs", (f"/tmp:rw,noexec,nosuid,nodev,size={swe.TMPFS_MIB}m,mode=1777" if is_swe else "/tmp:rw,noexec,nosuid,nodev,size=768m,mode=1777" if is_gradle else "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"),
             "--workdir=/tmp", "--user=65534:65534", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", (f"--memory={swe.MEMORY_MIB}m" if is_swe else "--memory=1536m" if is_gradle else "--memory=768m"), (f"--memory-swap={swe.MEMORY_MIB}m" if is_swe else "--memory-swap=1536m" if is_gradle else "--memory-swap=768m"),
@@ -291,6 +292,29 @@ def bounded_attach(container, payload, timeout):
     return result, None
 
 
+def cleanup_evaluation(name, image, created_id):
+    """Remove only a proven owned container, even after a lost create reply."""
+    if not re.fullmatch(r"ollama-quality-[a-f0-9]{32}",name):
+        raise InfrastructureError("Invalid evaluation cleanup identity.")
+    filters=("ps","-aq","--no-trunc","--filter","name=^/"+name+"$")
+    existing=docker(*filters)
+    if existing:
+        if (not re.fullmatch(r"[a-f0-9]{64}",existing)
+                or (created_id is not None and created_id!=existing)):
+            raise InfrastructureError("Sandbox cleanup identity could not be confirmed.")
+        data=json.loads(docker("inspect","--format","{{json .}}",existing))
+        labels=data.get("Config",{}).get("Labels") or {}
+        if (data.get("Id")!=existing or data.get("Name")!="/"+name
+                or data.get("Image")!=image
+                or labels.get("ollama-benchmark.evaluation-name")!=name
+                or (_PRIVATE_SANDBOX_SESSION is not None and
+                    labels.get("ollama-benchmark.functional-session")!=_PRIVATE_SANDBOX_SESSION)):
+            raise InfrastructureError("Sandbox cleanup ownership could not be confirmed.")
+        docker("rm","-f",existing)
+    if docker(*filters):
+        raise InfrastructureError("Sandbox cleanup could not be confirmed.")
+
+
 def evaluate(task, solution, image, timeout=120):
     name = "ollama-quality-" + uuid.uuid4().hex
     if task["suite"] in swe.SUITES:
@@ -322,12 +346,9 @@ def evaluate(task, solution, image, timeout=120):
                 raise InfrastructureError("EvalPlus result is inconsistent.")
         return result
     finally:
-        # Exact random name: never remove unrelated containers.
-        existing = docker("ps", "-aq", "--filter", "name=^/" + name + "$")
-        if existing:
-            docker("rm", "-f", name)
-        if docker("ps", "-aq", "--filter", "name=^/" + name + "$"):
-            raise InfrastructureError("Sandbox cleanup could not be confirmed.")
+        # Exact name, ID, image and ownership labels are all required.
+        cleanup_evaluation(name,image,container if isinstance(container,str)
+                           and re.fullmatch(r"[a-f0-9]{64}",container) else None)
 
 
 def free_gib():
