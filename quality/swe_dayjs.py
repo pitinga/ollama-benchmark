@@ -39,6 +39,22 @@ REVIEWS={
         "issue":"https://github.com/iamkun/dayjs/issues/1533",
         "context_paths":["src/plugin/customParseFormat/index.js","src/plugin/advancedFormat/index.js"],
     },
+    "iamkun__dayjs_882":{
+        **SHARED,"id":"iamkun__dayjs_882",
+        "base_commit":"bcea06730da2d19ddbad844de3557ee077af821c",
+        "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:6902798ce8a7f7cd8e276941653929a40fc05596fc2c7173b3c1779b7b9722fb",
+        "issue":"https://github.com/iamkun/dayjs/issues/881",
+        # The issue describes zero-valued date parts and custom parsing.
+        "context_paths":["src/plugin/customParseFormat/index.js","src/index.js"],
+    },
+    "iamkun__dayjs_1470":{
+        **SHARED,"id":"iamkun__dayjs_1470",
+        "base_commit":"0fdac93ff2531542301b76952be9b084b2e2dfa0",
+        "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:16e86c9b5d263171fabd4a706cf9e039c08a7e4ace966753649bfd42cf4bfd54",
+        "issue":"https://github.com/iamkun/dayjs/issues/1465",
+        # The issue points to the format method's invalid-date constant.
+        "context_paths":["src/index.js","src/constant.js","src/locale/en.js"],
+    },
 }
 
 def test_ids(baseline):

@@ -180,3 +180,16 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn("-DskipTests=false",argv)
             self.assertIn("-Dsurefire.skipAfterFailureCount=0",argv)
             self.assertNotIn("-Dmaven.test.failure.ignore=true",argv)
+
+    def test_additional_dayjs_reviews_bind_original_issue_and_distinct_bases(self):
+        import swe_dayjs
+        for ident,issue,base,path in (
+            ("iamkun__dayjs_882","881","bcea06730da2d19ddbad844de3557ee077af821c","src/plugin/customParseFormat/index.js"),
+            ("iamkun__dayjs_1470","1465","0fdac93ff2531542301b76952be9b084b2e2dfa0","src/index.js"),
+        ):
+            review=swe_dayjs.REVIEWS[ident]
+            self.assertTrue(review["issue"].endswith("/issues/"+issue))
+            self.assertEqual(review["base_commit"],base)
+            self.assertIn(path,review["context_paths"])
+            self.assertEqual(review["layout"],"dayjs")
+            self.assertRegex(review["pinned_reference"],r"@sha256:[a-f0-9]{64}$")
