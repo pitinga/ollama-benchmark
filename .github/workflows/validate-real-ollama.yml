@@ -1,0 +1,118 @@
+name: Validate Real Ollama Integration
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/**']
+    paths:
+      - '.github/workflows/validate-real-ollama.yml'
+      - 'tests/Adaptive.RealOllama.Tests.ps1'
+      - 'adaptive/OwnedServer.ps1'
+      - 'adaptive/OwnedServerChild.ps1'
+      - 'adaptive/OwnedJob.cs'
+      - 'packaging/**'
+      - 'Start-Ollama-V38RC.ps1'
+      - 'Invoke-Ollama-PrivateQueue.ps1'
+      - 'quality/rc_prepare.py'
+      - 'quality/rc_preflight.py'
+  pull_request:
+    branches: [main]
+    types: [ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: real-ollama-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-cpu-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Build single-file portable release candidate
+        shell: pwsh
+        run: |
+          python -m unittest discover -s packaging -p test_build.py -v
+          if ($LASTEXITCODE) {throw 'Package unit tests failed'}
+          python packaging/build.py --output "$env:RUNNER_TEMP/package"
+          if ($LASTEXITCODE) {throw 'Portable build failed'}
+          python packaging/build.py --output "$env:RUNNER_TEMP/package-repeat"
+          if ($LASTEXITCODE) {throw 'Repeat build failed'}
+          $a=Get-FileHash "$env:RUNNER_TEMP/package/Ollama-Benchmark-V3.8.ps1"
+          $b=Get-FileHash "$env:RUNNER_TEMP/package-repeat/Ollama-Benchmark-V3.8.ps1"
+          if ($a.Hash -cne $b.Hash) {throw 'Non-deterministic portable build'}
+      - name: Download exact upstream releases and verify asset digests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          function Get-VerifiedReleaseZip($Repository,$Tag,$Asset,$Destination) {
+            $release=Invoke-RestMethod "https://api.github.com/repos/$Repository/releases/tags/$Tag" -TimeoutSec 30
+            $selected=@($release.assets|Where-Object name -ceq $Asset)
+            if ($release.tag_name -cne $Tag -or $selected.Count -ne 1 -or
+                $selected[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+                $selected[0].browser_download_url -cne "https://github.com/$Repository/releases/download/$Tag/$Asset"){
+              throw 'Exact upstream release asset/digest unavailable.'
+            }
+            $zip=Join-Path $env:RUNNER_TEMP $Asset
+            Invoke-WebRequest $selected[0].browser_download_url -OutFile $zip -TimeoutSec 180
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $selected[0].digest.Substring(7)){
+              throw 'Upstream asset digest mismatch.'
+            }
+            Expand-Archive -LiteralPath $zip -DestinationPath $Destination
+            Remove-Item -LiteralPath $zip
+          }
+          Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.7.0' 'PowerShell-7.7.0-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
+          Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.21' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-ollama')
+      - name: Validate exact generated artifact extraction and reuse
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
+          $null=New-Item -ItemType Directory -Path $dir
+          $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'package/Ollama-Benchmark-V3.8.ps1') $script
+          $runtime=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $runtime 'adaptive/OwnedServer.ps1'))) {throw 'Portable extraction failed'}
+          $second=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
+          if ($LASTEXITCODE -or $runtime -cne $second) {throw 'Portable reuse failed'}
+          $original=Join-Path $runtime 'adaptive/OwnedServer.ps1'
+          $bytes=[IO.File]::ReadAllBytes($original)
+          try {
+            [IO.File]::AppendAllText($original,'# tampered')
+            $null=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly 2>$null
+            if ($LASTEXITCODE -eq 0) {throw 'Tampered runtime accepted'}
+          }finally{[IO.File]::WriteAllBytes($original,$bytes)}
+          $third=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
+          if ($LASTEXITCODE -or $third -cne $runtime) {throw 'Restored artifact failed validation'}
+          "PORTABLE_RUNTIME=$runtime" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Run real production components with one tiny CPU model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          & $pwsh -NoProfile -NonInteractive -File (Join-Path $env:PORTABLE_RUNTIME 'tests/Adaptive.RealOllama.Tests.ps1') -OllamaExecutable $ollama
+          if ($LASTEXITCODE -ne 0) {throw "Real Ollama integration failed: $LASTEXITCODE"}
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: real-ollama-ci-receipt
+          path: |
+            ${{ runner.temp }}/real-ollama-ci-receipt.json
+            ${{ runner.temp }}/real-ollama-ci-diagnostics.json
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v5
+        if: success()
+        with:
+          name: Ollama-Benchmark-V3.8-validated-candidate
+          path: |
+            ${{ runner.temp }}/package/Ollama-Benchmark-V3.8.ps1
+            ${{ runner.temp }}/package/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
