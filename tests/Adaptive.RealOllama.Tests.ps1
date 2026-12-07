@@ -30,14 +30,11 @@ try {
     $family='smollm2';$tag='135m-instruct-q2_K'
     $discovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
         Candidates=@(@{Family=$family;Tag=$tag;Name="$($family):$tag"})}
-    # Public Ollama page independently identifies this exact manifest as
-    # a local 135M instruct completion model. The full manifest SHA-256
-    # was recomputed from the registry JSON and matches its displayed prefix.
-    # Permit legacy missing capabilities only for this exact immutable model.
-    $legacyReview=[ordered]@{Name="$($family):$tag";ManifestDigest='888e2e49aff1c1ff0c073a0c46afa26f54f4fad02f31bb5ad911b0124830852b'
-        ConfigDigest='e9b0cf58216b9dc298a403b296b0b7bdcf3606a3d2aaa1a64bc00fbc62e6348d'
-        Source="https://ollama.com/library/$($family):$tag";CompletionReviewed=$true}
-    $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' $deadline -MaximumManifests 1 -LegacyCompletionReview $legacyReview
+    # Exercise the actual automatic-input path, not a test-only bypass.
+    $legacyReview=Get-AdaptiveKnownBootstrapReview
+    $inputIdentity=[ordered]@{Schema=1;Policy='REAL_CI_AUTOMATIC_INPUTS';TotalRamBytes=$hardware.RamBytes}
+    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$discovery}
+    $catalog=Read-AdaptiveRemoteCatalog $inputRefs.Catalog.Path $inputRefs.Catalog.Sha256 '0.40.21'
     $candidate=$catalog.Candidates[0]
     $metadata=[ordered]@{Schema=1;Stage='REMOTE_METADATA';Commit=$env:GITHUB_SHA;Name=$candidate.Name
         Status=$candidate.Status;MetadataIssue=$candidate.MetadataIssue;Digest=$candidate.Digest
@@ -50,8 +47,8 @@ try {
         $candidate.Quantization -cne 'Q2_K' -or $candidate.SizeBytes -le 0 -or $candidate.SizeBytes -gt 256MB) {
         throw "REAL_CI: remote metadata rejected ($($candidate.Status); $($candidate.MetadataIssue); $($candidate.CapabilityEvidence))."
     }
-    $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
-    $reviews=New-AdaptiveAutomaticReviews $catalog $catalogHash $deadline $hardware.RamBytes -MaximumCandidates 1 -MaximumPrefixBytes 32MB
+    $catalogHash=$inputRefs.Catalog.Sha256
+    $reviews=Read-AdaptiveStageJson $inputRefs.Review.Path
     if (@($reviews.Reviews).Count -ne 1 -or $reviews.Outcomes[0].Status -cne 'AUTO_REVIEWED'){throw "REAL_CI: automatic admission $($reviews.Outcomes[0].Status)"}
     $review=$reviews.Reviews[0]
     $manifest=Get-AdaptiveRegistryManifest $family $tag $deadline -IncludeRaw

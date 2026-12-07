@@ -339,8 +339,10 @@ function New-AdaptiveAutomaticReviews {
     foreach($family in $families){$groups[$family]=@($groups[$family].ToArray()|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){1}else{0}}},{$_.Name});$max=[math]::Max($max,$groups[$family].Count)}
     for($i=0;$i -lt $max;$i++){foreach($family in $families){if($i -lt $groups[$family].Count){$ordered.Add($groups[$family][$i])}}}
     $guard={if ($Deadline -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes+64MB){throw 'REVIEW: resource or time budget.'}}
-    foreach($item in $ordered){
-        if($item.Status -cne 'REMOTE_REVIEW_REQUIRED'){continue}
+    $reviewSeed=Get-AdaptiveKnownBootstrapReview
+    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
+    foreach($item in $reviewOrder){
+        Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1} | {2:N1} MiB | {3}" -f (Get-Date),$item.Name,($item.SizeBytes/1MB),$item.Quantization)
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED'}
         $rows.Add($row)
         if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
@@ -392,7 +394,9 @@ function New-AdaptiveAutomaticReviews {
                 GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
                 Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair})
             $row.Status=if($item.Quantization -ceq 'Q5_K_M'){'AUTO_REVIEWED_WAITING_Q4_EVIDENCE'}else{'AUTO_REVIEWED'}
-        } catch {$row.Status='REMOTE_METADATA_REQUIRED'}
+        } catch {$row.Status='REMOTE_METADATA_REQUIRED'} finally {
+            Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1}: {2}" -f (Get-Date),$row.Name,$row.Status)
+        }
     }
     [ordered]@{Schema=1;CatalogSha256=$CatalogSha256;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=$reviews.ToArray()
         Outcomes=$rows.ToArray();ManifestAttempts=$attempts;PrefixBytesCharged=$charged}

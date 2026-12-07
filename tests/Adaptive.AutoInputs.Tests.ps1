@@ -23,6 +23,12 @@ try{
     Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $other $deadline -Discover $discover -Enrich $enrich -Review {throw 'interrupted review'}} 'review interrupted'
     $resumed=Get-AdaptiveAutomaticQueueInputs $root $other $deadline -Discover {throw 'unexpected discovery'} -Enrich {throw 'unexpected enrichment'} -Review $review
     Assert-Equal $script:discoveries 3 'catalog retained before review failure'
+    $emptyIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='empty-review-retry'}
+    $emptyReview={param($catalog,$sha,$until,$ram)@{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=@();Outcomes=@()}}
+    $empty=Get-AdaptiveAutomaticQueueInputs $root $emptyIdentity $deadline -Discover $discover -Enrich $enrich -Review $emptyReview
+    $retried=Get-AdaptiveAutomaticQueueInputs $root $emptyIdentity $deadline -Discover $discover -Enrich $enrich -Review $review
+    Assert-Equal ($empty.Catalog.Sha256 -cne $retried.Catalog.Sha256) $true 'empty review triggers fresh bounded discovery'
+    Assert-Equal ([IO.File]::Exists($empty.Catalog.Path)) $true 'empty historic catalog preserved'
     [IO.File]::AppendAllText($resumed.Review.Path,' ')
     Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $other $deadline -Discover $discover -Enrich $enrich -Review $review} 'tampered snapshot refused'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}

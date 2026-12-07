@@ -123,11 +123,46 @@ function ConvertFrom-AdaptiveRemoteConfig {
     }
     $row
 }
+# Exact previously reviewed legacy completion config, not a blanket exception.
+function Get-AdaptiveKnownBootstrapReview {
+    [ordered]@{Name='smollm2:135m-instruct-q2_K'
+        ManifestDigest='888e2e49aff1c1ff0c073a0c46afa26f54f4fad02f31bb5ad911b0124830852b'
+        ConfigDigest='e9b0cf58216b9dc298a403b296b0b7bdcf3606a3d2aaa1a64bc00fbc62e6348d'
+        Source='https://ollama.com/library/smollm2:135m-instruct-q2_K';CompletionReviewed=$true}
+}
+function Get-AdaptiveDiscoveryPriority {
+    param($Item,$BootstrapReview,[Collections.Generic.HashSet[string]]$PriorAttempts)
+    if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name){return -1.0}
+    $rank=100002.0
+    $sizeMatch=[regex]::Match([string]$Item.Tag,'(?i)(?:^|[-_])(?<number>[0-9]+(?:\.[0-9]+)?)(?<unit>[mb])(?:[-_]|$)')
+    $n=0.0
+    # Tag size is a scheduling hint only, never a resource or trust decision.
+    if ($sizeMatch.Success -and $Item.Tag -match '(?i)(?:^|[-_])(q4_k_m|q3_k_m|q2_k|q5_k_m)(?:[-_]|$)' -and
+        [double]::TryParse($sizeMatch.Groups['number'].Value,[Globalization.NumberStyles]::Float,[cultureinfo]::InvariantCulture,[ref]$n)){
+        $rank=[math]::Min(99999.0, $(if($sizeMatch.Groups['unit'].Value -ieq 'm'){$n/1000.0}else{$n}))
+    } elseif ($Item.Tag -ceq 'latest'){$rank=100000.0}
+    elseif($Item.Tag -match '(?i)(q4_k_m|q3_k_m|q2_k|q5_k_m)'){$rank=100001.0}
+    if ($PriorAttempts -and $PriorAttempts.Contains([string]$Item.Name)){$rank+=1000000.0}
+    $rank
+}
+function Get-AdaptiveAutomaticRemoteCatalog {
+    param($Discovery,[datetime]$Deadline,[string[]]$PriorAttemptedNames)
+    $seed=Get-AdaptiveKnownBootstrapReview
+    $inputDiscovery=[ordered]@{}
+    foreach($key in $Discovery.Keys){$inputDiscovery[$key]=$Discovery[$key]}
+    if (!@($Discovery.Candidates|Where-Object {$_.Name -ceq $seed.Name}).Count){
+        $inputDiscovery.Candidates=@($Discovery.Candidates)+@([ordered]@{Name=$seed.Name;Family='smollm2';Tag='135m-instruct-q2_K'
+            Source=$seed.Source;Status='METADATA_REQUIRED';Locality='UNVERIFIED';BootstrapSeed=$true})
+        $inputDiscovery.Coverage='OBSERVED_PAGES_PLUS_REVIEWED_BOOTSTRAP'
+        Write-Host '[METADATA] Adding independently reviewed bootstrap tag absent from observed pages.'
+    }
+    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames
+}
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,5000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
-        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview)
+        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -139,12 +174,16 @@ function Get-AdaptiveRemoteCatalog {
         if (!$byFamily.ContainsKey($family)) {$byFamily[$family]=[Collections.Generic.List[object]]::new()}
         $byFamily[$family].Add($item)
     }
+    $priorAttemptSet=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($name in @($PriorAttemptedNames)){if($name){$null=$priorAttemptSet.Add($name)}}
     $families=@($byFamily.Keys|Sort-Object)
     $roundCount=0
     foreach($family in $families) {
-        $byFamily[$family]=@($byFamily[$family].ToArray()|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){0}elseif($_.Tag -match '(?i)(q4_k_m|q3_k_m|q2_k|q5_k_m)'){1}else{2}}},@{Expression={$_.Tag}})
+        $byFamily[$family]=@($byFamily[$family].ToArray()|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $_ $LegacyCompletionReview $priorAttemptSet}},@{Expression={$_.Tag}})
         $roundCount=[math]::Max($roundCount,$byFamily[$family].Count)
     }
+    $families=@($families|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $byFamily[$_][0] $LegacyCompletionReview $priorAttemptSet}},@{Expression={$_}})
+    Write-Host ("[{0:HH:mm:ss}] [METADATA] {1} tags; manifest budget: {2}" -f (Get-Date),$Discovery.Candidates.Count,$MaximumManifests)
     # Preserve every discovered row, including metadata not attempted.
     $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{}
     for($round=0;$round -lt $roundCount;$round++) {
@@ -159,6 +198,7 @@ function Get-AdaptiveRemoteCatalog {
             if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
             if ($attempts -ge $MaximumManifests -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)) {$rows.Add($row);continue}
             $attempts++;$row.MetadataAttempted=$true
+            Write-Host ("[{0:HH:mm:ss}] [METADATA] {1}/{2}: {3}" -f (Get-Date),$attempts,$MaximumManifests,$row.Name)
             $metadataPhase='MANIFEST'
             try {
                 $manifest=& $ManifestFetcher $row.Family $row.Tag $Deadline
@@ -192,6 +232,8 @@ function Get-AdaptiveRemoteCatalog {
                 }
             } catch {
                 $row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataIssue='REGISTRY_'+$metadataPhase+'_UNAVAILABLE_OR_INVALID'
+            } finally {
+                Write-Host ("[{0:HH:mm:ss}] [METADATA] {1}: {2} {3}" -f (Get-Date),$row.Name,$row.Status,$row.MetadataIssue)
             }
             $rows.Add($row)
         }

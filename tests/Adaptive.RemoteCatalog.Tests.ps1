@@ -76,4 +76,16 @@ $bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(
 Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_MANIFEST_UNAVAILABLE_OR_INVALID' 'manifest category without raw exception'
 $bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$manifest} -BlobFetcher {throw 'private url'}
 Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_CONFIG_FETCH_UNAVAILABLE_OR_INVALID' 'config category without raw exception'
+$script:requested.Clear()
+$priority=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@(
+    @{Name='aaa:70b-q4_k_m';Family='aaa';Tag='70b-q4_k_m'},
+    @{Name='bbb:latest';Family='bbb';Tag='latest'},
+    @{Name='zzz:135m-instruct-q2_K';Family='zzz';Tag='135m-instruct-q2_K'})}
+$null=Get-AdaptiveRemoteCatalog $priority '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {param($f,$t,$u);$script:requested.Add("$($f):$t");throw 'fixture'}
+Assert-Equal $script:requested[0] 'zzz:135m-instruct-q2_K' 'small quantized candidate first'
+$script:requested.Clear()
+$null=Get-AdaptiveRemoteCatalog $priority '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -PriorAttemptedNames @('zzz:135m-instruct-q2_K') -ManifestFetcher {param($f,$t,$u);$script:requested.Add("$($f):$t");throw 'fixture'}
+Assert-Equal $script:requested[0] 'aaa:70b-q4_k_m' 'retry prioritizes unattempted'
+$seed=Get-AdaptiveKnownBootstrapReview
+Assert-Equal $seed.ManifestDigest '888e2e49aff1c1ff0c073a0c46afa26f54f4fad02f31bb5ad911b0124830852b' 'immutable bootstrap identity'
 Write-Host 'Remote metadata and merge tests passed.'
