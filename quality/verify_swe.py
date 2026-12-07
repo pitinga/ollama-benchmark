@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import tempfile
 import uuid
@@ -81,11 +82,12 @@ def reviewed_task(row,entry):
 class ControlMismatch(run.InfrastructureError):
     """Actual evaluation returned a terminal but incorrect control result."""
 
-def verify_task(task):
+def verify_task(task, idle_check=None):
     swe.validate(task,require_controls=False)
     swe.inspect_image(run.docker,task["image_id"])
+    idle_check=idle_check or run.require_idle
     for _ in (0,):
-        run.require_idle()
+        idle_check()
         run.require_memory(swe.BUDGET_GIB)
         base=run.evaluate(task,"",task["image_id"],swe.MIN_TIMEOUT)
         if base.get("status") not in ("PASS","FAIL"):
@@ -167,7 +169,13 @@ def main():
     p.add_argument("--hours",type=float,default=12)
     p.add_argument("--continue-on-control-mismatch",action="store_true")
     p.add_argument("--rejections",type=Path)
+    p.add_argument("--github-hosted",action="store_true",
+                   help="Explicit disposable GitHub-hosted control runner; no Ollama inference")
     args=p.parse_args()
+    if args.github_hosted and (os.environ.get("GITHUB_ACTIONS")!="true" or
+            os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" or not sys.platform.startswith("linux")):
+        p.error("Hosted control mode requires a disposable Linux GitHub-hosted runner")
+    idle_check=(lambda: None) if args.github_hosted else run.require_idle
     if not 0<args.hours<=12:
         p.error("Hours must be within (0,12]")
     rejections_path=args.rejections or args.output.with_name(args.output.stem+"-rejections.json")
@@ -182,7 +190,7 @@ def main():
         for name in ("ollama-benchmark-overnight","ollama-benchmark-adaptive"):
             locks.enter_context(run.exclusive_lock(root/name/"benchmark.lock"))
         locks.enter_context(run.exclusive_lock(args.output.parent/"swe-prepare.lock"))
-        run.require_idle()
+        idle_check()
         locks.enter_context(control_ownership(root/"ollama-benchmark-adaptive"))
         existing=read_existing_controls(args.output,catalog)
         rejected={}
@@ -211,7 +219,7 @@ def main():
                 print(task["suite"],task["id"],"CONTROL_MISMATCH_REUSED",flush=True)
                 continue
             try:
-                existing[ident]=verify_task(task)
+                existing[ident]=verify_task(task,idle_check=idle_check)
             except ControlMismatch as exc:
                 if not args.continue_on_control_mismatch:
                     raise
