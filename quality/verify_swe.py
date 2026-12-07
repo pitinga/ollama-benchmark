@@ -2,10 +2,13 @@
 import argparse
 import contextlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import time
+import tempfile
+import uuid
 
 import prepare
 import run
@@ -100,6 +103,62 @@ def verify_task(task):
     swe.validate(task)
     return task
 
+def durable_ownership_write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".ownership-", delete=False) as stream:
+        temporary=Path(stream.name)
+        try:
+            json.dump(value,stream,ensure_ascii=True,allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary,path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+def control_engine():
+    engine=run.docker("info","--format","{{.ID}}|{{.OSType}}")
+    if not re.fullmatch(r"[A-Za-z0-9:_-]{6,128}\|linux",engine):
+        raise run.InfrastructureError("Cannot confirm exact Linux Docker engine identity")
+    return engine
+
+@contextlib.contextmanager
+def control_ownership(adaptive_root):
+    """Called under both benchmark locks; never clear an uncertain daemon intent."""
+    for directory in adaptive_root.iterdir() if adaptive_root.exists() else ():
+        if not directory.is_dir():
+            continue
+        for filename in ("ownership.json","functional-ownership.json"):
+            record_path=directory/filename
+            if record_path.exists():
+                record=json.loads(record_path.read_text(encoding="utf-8-sig"))
+                if record.get("Campaign")!=directory.name or record.get("State")!="CLEARED":
+                    raise run.InfrastructureError("Unresolved adaptive ownership: "+str(record_path))
+    campaign="swe-preparation"
+    path=adaptive_root/campaign/"functional-ownership.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise run.InfrastructureError("Unsafe SWE ownership journal path")
+    if run._PRIVATE_SANDBOX_SESSION is not None:
+        raise run.InfrastructureError("Existing functional sandbox session")
+    engine=control_engine()
+    token=uuid.uuid4().hex
+    record={"Schema":1,"Campaign":campaign,"State":"OWNED_INTENT","Token":token,"Engine":engine}
+    durable_ownership_write(path,record)
+    run._PRIVATE_SANDBOX_SESSION=token
+    try:
+        yield
+    finally:
+        run._PRIVATE_SANDBOX_SESSION=None
+        if (control_engine()!=engine or run.docker("ps","-aq","--filter",
+                "label=ollama-benchmark.functional-session="+token)):
+            raise run.InfrastructureError("SWE Docker ownership unresolved; explicit review required")
+        durable_ownership_write(path,dict(record,State="CLEARED"))
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--catalog",type=Path,default=Path("quality-data/swe-catalog.json"))
@@ -124,8 +183,7 @@ def main():
             locks.enter_context(run.exclusive_lock(root/name/"benchmark.lock"))
         locks.enter_context(run.exclusive_lock(args.output.parent/"swe-prepare.lock"))
         run.require_idle()
-        if run.docker("info","--format","{{.OSType}}")!="linux":
-            raise run.InfrastructureError("Linux containers required")
+        locks.enter_context(control_ownership(root/"ollama-benchmark-adaptive"))
         existing=read_existing_controls(args.output,catalog)
         rejected={}
         if rejections_path.exists():
