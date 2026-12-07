@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [google__gson-2549, google__gson-2475]
+        case: [google__gson-2549, google__gson-2475, google__gson-2479]
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
