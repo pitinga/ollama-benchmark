@@ -37,6 +37,21 @@ REVIEW = {
              "-Duser.home=/tmp", "-pl", "gson", "test"],
     "report_globs": ["gson/target/surefire-reports/TEST-*.xml"],
 }
+REVIEWS = {
+    "google__gson-2549": REVIEW,
+    "google__gson-2475": {
+        **REVIEW,
+        "id": "google__gson-2475",
+        "base_commit": "7b5629bcfca156051253db7d6f6510db5862a967",
+        "pinned_reference": "ghcr.io/timesler/swe-polybench.eval.x86_64.google__gson-2475@sha256:a4417b8dfc7de7b0338809ab9a3c406c61a53087e6650d5d96f2653f002fdf2a",
+        "issue": "https://github.com/google/gson/issues/2407",
+        # The issue reproduces JsonWriter.name outside an object. At
+        # this exact base JsonTreeWriter already checks object membership.
+        "context_paths": [
+            "gson/src/main/java/com/google/gson/stream/JsonWriter.java",
+        ],
+    },
+}
 INVENTORY_SHA = "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb"
 
 def maven_ids(baseline):
@@ -59,14 +74,14 @@ def maven_ids(baseline):
         mapping[raw] = identifier
     return mapping
 
-def checked_review(inventory):
+def checked_review(inventory, review=REVIEW):
     rows = [row for row in inventory["tasks"]
-            if (row["suite"], row["id"]) == (REVIEW["suite"], REVIEW["id"])]
+            if (row["suite"], row["id"]) == (review["suite"], review["id"])]
     if len(rows) != 1:
         raise ValueError("Reviewed instance missing or duplicated in inventory")
     row = rows[0]
     for key in ("suite", "id", "repo", "base_commit", "pinned_reference"):
-        if row[key] != REVIEW[key]:
+        if row[key] != review[key]:
             raise ValueError("Reviewed immutable image or task identity changed")
     preflight.valid_pin(row)
     return row
@@ -88,15 +103,15 @@ def image_contract(ref):
         raise ValueError("Reviewed upstream checkout layout changed")
     return image["Id"]
 
-def build_recipe(row, work, checkout):
-    recipe = {"schema": 1, "argv": REVIEW["argv"], "report_format": "junit",
-              "report_globs": REVIEW["report_globs"],
+def build_recipe(row, work, checkout, review=REVIEW):
+    recipe = {"schema": 1, "argv": review["argv"], "report_format": "junit",
+              "report_globs": review["report_globs"],
               "test_ids": maven_ids(row["baseline"])}
     context = work / "build-context"
     context.mkdir()
     # Only fixed reviewed build operations; no data-supplied Dockerfile,
     # commands, gold patch, network or host bind mounts.
-    pin = REVIEW["pinned_reference"]
+    pin = review["pinned_reference"]
     (context / "Dockerfile").write_text(
         f"FROM {pin} AS upstream\n"
         "FROM upstream\n"
@@ -155,9 +170,11 @@ def fetch_catalog(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=sorted(REVIEWS), default=REVIEW["id"])
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    review = REVIEWS[args.case]
     if not verify_swe.hosted_control_environment():
         parser.error("Use only a disposable Linux GitHub-hosted runner")
     if args.inventory.resolve() == args.report.resolve() or args.report.exists():
@@ -165,10 +182,10 @@ def main():
     inventory, sha = swe_plan.read_bound(args.inventory, "UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED")
     if sha != INVENTORY_SHA:
         raise ValueError("Inventory digest differs from reviewed input")
-    checked_review(inventory)
-    report = {"schema": 1, "suite": REVIEW["suite"], "id": REVIEW["id"],
-              "base_commit": REVIEW["base_commit"], "inventory_sha256": sha,
-              "review_sha256": swe_catalog.digest(REVIEW), "controls_verified": False}
+    checked_review(inventory, review)
+    report = {"schema": 1, "suite": review["suite"], "id": review["id"],
+              "base_commit": review["base_commit"], "inventory_sha256": sha,
+              "review_sha256": swe_catalog.digest(review), "controls_verified": False}
     def record(status):
         report["status"] = status
         value = dict(report)
@@ -182,25 +199,25 @@ def main():
             catalog_file = work / "catalog.json"
             catalog = fetch_catalog(catalog_file)
             selected = [r for r in catalog["tasks"] if
-                        (r["suite"], r["id"]) == (REVIEW["suite"], REVIEW["id"])]
+                        (r["suite"], r["id"]) == (review["suite"], review["id"])]
             if len(selected) != 1:
                 raise ValueError("Reviewed task missing from pinned dataset")
             row = selected[0]
-            if row["repo"] != REVIEW["repo"] or row["base_commit"] != REVIEW["base_commit"]:
+            if row["repo"] != review["repo"] or row["base_commit"] != review["base_commit"]:
                 raise ValueError("Reviewed dataset identity changed")
             report["catalog_sha256"] = catalog["sha256"]
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + 2 * preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Insufficient disk for isolated derived image")
-            pin = REVIEW["pinned_reference"]
+            pin = review["pinned_reference"]
             checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
             report["upstream_image_id"] = image_contract(pin)
             checkout = work / "checkout"
-            fetch_reviewed_base(checkout, REVIEW["base_commit"])
-            context, report["recipe_sha256"] = build_recipe(row, work, checkout)
+            fetch_reviewed_base(checkout, review["base_commit"])
+            context, report["recipe_sha256"] = build_recipe(row, work, checkout, review)
             record("RECIPE_PREPARED")
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Disk reserve would be exceeded by derived image")
-            tag = "ollama-quality-swe-reviewed:gson-2549"
+            tag = "ollama-quality-swe-reviewed:" + review["id"].replace("google__", "")
             # Unique disposable runner; do not replace an existing tag.
             if preflight.inspect(tag) is not None:
                 raise RuntimeError("Reviewed image tag already exists")
@@ -219,7 +236,7 @@ def main():
                             "test ! -e /home/test.patch && "
                             "test \"$(git -c safe.directory=/opt/quality-repo -C /opt/quality-repo rev-list --all --count)\" = 1")
             entry = {"suite": row["suite"], "id": row["id"], "checkout": str(checkout),
-                     "context_paths": REVIEW["context_paths"], "editable_paths": REVIEW["context_paths"],
+                     "context_paths": review["context_paths"], "editable_paths": review["context_paths"],
                      "image_id": image}
             plan = work / "plan.json"
             prepare.write_json(plan, [entry])
@@ -236,9 +253,20 @@ def main():
             existing = verify_swe.read_existing_controls(output, {(row["suite"], row["id"]): row})
             verified = existing.get((row["suite"], row["id"]))
             if result.returncode or verified is None:
+                journal=output.with_name(output.stem+"-rejections.json")
+                if journal.is_file():
+                    value=json.loads(journal.read_text(encoding="utf-8"))
+                    checksum=value.pop("sha256",None)
+                    if value.get("schema")!=1 or swe_catalog.digest(value)!=checksum:
+                        raise ValueError("Invalid control rejection evidence")
+                    rejected=[r for r in value["records"] if r.get("identity")==report["task_identity"]]
+                    if len(rejected)==1:
+                        report["rejection"]=rejected[0]
                 record("CONTROL_MISMATCH_OR_INFRASTRUCTURE")
                 raise RuntimeError("Real base/gold controls not verified")
             report["control_identity"] = verified["controls"]["identity"]
+            report["control_counts"] = {k:verified["controls"][k] for k in
+                ("expected_tests","base_passed_tests","reference_passed_tests")}
             report["controls_verified"] = True
             report["base"] = "FAIL_WITH_EXACT_TRANSITIONS"
             report["gold"] = "PASS"
