@@ -14,7 +14,8 @@ SHARED={
     "suite":"multi-swe-bench-javascript",
     "repo":"iamkun/dayjs",
     "layout":"dayjs",
-    "workdir":"/home/dayjs",
+    # Actual pinned preflight: configured WorkingDir is /home; checkout /home/dayjs.
+    "workdir":"/home",
 }
 REVIEWS={
     "iamkun__dayjs_1008":{

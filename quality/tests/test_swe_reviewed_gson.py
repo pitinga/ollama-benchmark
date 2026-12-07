@@ -117,3 +117,15 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn("RUN rm -rf /home/dayjs /home/fix.patch /home/test.patch",dockerfile)
             self.assertNotIn("COPY --from=upstream /home/dayjs/.git",dockerfile)
             self.assertEqual(json.loads((context/"recipe.json").read_text())["layout"],"dayjs")
+
+    def test_dayjs_workdir_matches_observed_pinned_image_metadata(self):
+        from unittest.mock import patch
+        review=reviewed.REVIEWS["iamkun__dayjs_1008"]
+        pin=review["pinned_reference"]
+        image={"Id":"sha256:"+"c"*64,"RepoDigests":[pin],"Config":{"WorkingDir":"/home"}}
+        with patch.object(reviewed.preflight,"inspect",return_value=image), \
+                patch.object(reviewed.swe,"inspect_image"):
+            self.assertEqual(reviewed.image_contract(pin,review),image["Id"])
+            image["Config"]["WorkingDir"]="/home/dayjs"
+            with self.assertRaises(ValueError):
+                reviewed.image_contract(pin,review)
