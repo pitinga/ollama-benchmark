@@ -118,4 +118,54 @@ $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMi
 Assert-Equal $review.Reviews.Count 0 'external manifest not authorized by ordinary review'
 Assert-Equal $review.Outcomes[0].Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'diagnostic preserved'
 Assert-Equal $review.PrefixBytesCharged ($prefix.Length*2) 'both prefixes charged'
+function New-ExternalPrefix([string]$Arch,[uint32]$Type,[string]$Token,[int]$Hidden=2048,[int[]]$Layers=@(0,1,2)){
+    $stream=[IO.MemoryStream]::new();$writer=[IO.BinaryWriter]::new($stream)
+    function PutText([string]$value){$raw=[Text.Encoding]::UTF8.GetBytes($value);$writer.Write([uint64]$raw.Length);$writer.Write($raw)}
+    try{
+        $writer.Write([uint32]0x46554747);$writer.Write([uint32]3);$writer.Write([uint64]1)
+        $count=if($Arch -ceq 'eagle3'){13}else{11}
+        $writer.Write([uint64]$count)
+        PutText 'general.architecture';$writer.Write([uint32]8);PutText $Arch
+        PutText 'tokenizer.ggml.model';$writer.Write([uint32]8);PutText 'bpe'
+        PutText 'tokenizer.ggml.tokens';$writer.Write([uint32]9);$writer.Write([uint32]8);$writer.Write([uint64]2);PutText 'a';PutText $Token
+        foreach($entry in @(@('general.file_type',$Type),@("$Arch.context_length",16384),@("$Arch.block_count",4),
+            @("$Arch.embedding_length",2048),@("$Arch.attention.head_count",16),@("$Arch.attention.head_count_kv",4),
+            @("$Arch.attention.key_length",128),@("$Arch.attention.value_length",128))){
+            PutText $entry[0];$writer.Write([uint32]4);$writer.Write([uint32]$entry[1])
+        }
+        if($Arch -ceq 'eagle3'){
+            PutText 'eagle3.target_hidden_size';$writer.Write([uint32]4);$writer.Write([uint32]$Hidden)
+            PutText 'eagle3.target_layers';$writer.Write([uint32]9);$writer.Write([uint32]4);$writer.Write([uint64]$Layers.Length)
+            foreach($layer in $Layers){$writer.Write([uint32]$layer)}
+        }
+        $writer.Flush();return ,$stream.ToArray()
+    }finally{$writer.Dispose();$stream.Dispose()}
+}
+$target=New-ExternalPrefix 'qwen2' 15 'b'
+foreach($kind in @('qwen2','eagle3')){
+    $draftPrefix=New-ExternalPrefix $kind 15 'b'
+    $external.Descriptors[0].Bytes=$target.Length
+    $external.Descriptors[1].Bytes=$draftPrefix.Length
+    $external.SizeBytes=$target.Length+$draftPrefix.Length
+    $candidate.SizeBytes=$external.SizeBytes;$candidate.DraftConfig.Architecture=$kind
+    $pref=Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 16GB
+    Assert-Equal $pref.Status 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED' "$kind valid metadata"
+    Assert-Equal $pref.MaximumContext 16384 "$kind bounded context"
+    Assert-Equal $pref.EstimatedRequiredRamBytes ($external.SizeBytes+$pref.TargetContextBufferBytes+$pref.DraftContextBufferBytes+1GB) "$kind both buffers and weights charged"
+    Assert-Equal $pref.CanExecute $false "$kind no execution permission"
+    Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $draftPrefix 1GB).Status 'EXTERNAL_DRAFT_HARDWARE_INELIGIBLE' "$kind RAM gate"
+}
+$changed=New-ExternalPrefix 'eagle3' 15 'b' -Layers @(0,1,4)
+$external.Descriptors[1].Bytes=$changed.Length
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_METADATA_REQUIRED' 'invalid target layer'
+$changed=New-ExternalPrefix 'eagle3' 15 'b' -Hidden 4096
+$external.Descriptors[1].Bytes=$changed.Length
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_METADATA_REQUIRED' 'incompatible hidden width'
+$changed=New-ExternalPrefix 'eagle3' 1 'b'
+$external.Descriptors[1].Bytes=$changed.Length
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_WEIGHT_QUANTIZATION_BLOCKED' 'FP16 draft refused'
+$changed=New-ExternalPrefix 'qwen2' 15 'different'
+$external.Descriptors[1].Bytes=$changed.Length
+$candidate.DraftConfig.Architecture='qwen2'
+Assert-Equal (Get-AdaptiveExternalDraftPreflight $candidate $external $target $changed 16GB).Status 'EXTERNAL_DRAFT_TOKENIZER_UNVERIFIED' 'different tokenizer refused'
 Write-Host 'Automatic remote review controls passed.'

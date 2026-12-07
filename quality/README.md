@@ -114,7 +114,7 @@ instance):
 Maven offline argv can use mvn -o test, with report_globs set to the reviewed
 module's target/surefire-reports/TEST-*.xml. Gradle offline can use gradle --offline
 test and build/test-results/test/TEST-*.xml. Jest can invoke the preinstalled
-node_modules Jest executable with --json --outputFile=.quality-report.json
+Jest script using node node_modules/jest/bin/jest.js with --json --outputFile=.quality-report.json
 --runInBand; the raw identifier is a JSON pair of repository-relative test file
 and fullName. Each repository/commit requires its own dependency preparation,
 exact test-ID mapping and reviewed command. Do not use these examples as
