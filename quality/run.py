@@ -816,6 +816,14 @@ def run(args):
         stack.enter_context(exclusive_lock(args.output / "quality.lock"))
         require_idle()
         require_memory()
+        if adaptive and not private:
+            # Direct adaptive handoff also owns Docker containers. The
+            # imported helper receives this exact runtime module (including
+            # when this file is executed as __main__) for session labeling.
+            import verify_swe
+            stack.enter_context(verify_swe.control_ownership(
+                HERE.parent / "ollama-benchmark-adaptive",
+                runtime=sys.modules[__name__], campaign="functional-standalone"))
         if docker("info", "--format", "{{.OSType}}") != "linux":
             raise InfrastructureError("Linux containers are required.")
         images = {}
