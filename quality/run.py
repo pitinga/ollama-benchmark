@@ -449,12 +449,25 @@ def adaptive_settings(args, model_digest):
                 n = probe["DraftNumPredict"]
                 if type(n) is not int or n not in (0, 2, 4, 8) or evidence.get("DraftTokens") != n:
                     raise InfrastructureError("Private draft count not verified.")
+                external = probe.get("DraftKind")
+                expected_type = "draft-mtp"
+                if external is not None:
+                    expected_type = {"EXTERNAL_STANDARD": "draft-simple", "EXTERNAL_EAGLE3": "draft-eagle3"}.get(external)
+                    target = probe.get("TargetBlobDigest")
+                    auxiliary = probe.get("DraftBlobDigest")
+                    if (expected_type is None or not isinstance(target, str) or not isinstance(auxiliary, str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", target) or not re.fullmatch(r"[a-f0-9]{64}", auxiliary)
+                            or target == auxiliary or evidence.get("TargetBlobDigest") != target
+                            or (n > 0 and (evidence.get("DraftKind") != external or evidence.get("DraftBlobDigest") != auxiliary))):
+                        raise InfrastructureError("External draft blob identity not verified.")
+                elif any(key in probe for key in ("TargetBlobDigest", "DraftBlobDigest")):
+                    raise InfrastructureError("Incomplete external draft identity.")
                 if n == 0:
                     if evidence.get("DraftState") != "DISABLED" or evidence.get("DraftGenerated") != 0 or evidence.get("DraftObservations") != 0:
                         raise InfrastructureError("Private draft-off baseline not verified.")
                 else:
                     generated, accepted, observations = (evidence.get(k) for k in ("DraftGenerated", "DraftAccepted", "DraftObservations"))
-                    if (evidence.get("SpecType") != "draft-mtp" or evidence.get("DraftState") != "USED"
+                    if (evidence.get("SpecType") != expected_type or evidence.get("DraftState") != "USED"
                             or evidence.get("DraftCache") != replay["Cache"]
                             or any(type(v) is not int for v in (generated, accepted, observations))
                             or observations < probe["Repeats"] or generated < observations or not 0 <= accepted <= generated):
@@ -487,6 +500,8 @@ def adaptive_settings(args, model_digest):
         allowed.add("UseMMap")
     if private and "DraftNumPredict" in winner and type(winner["DraftNumPredict"]) is int and winner["DraftNumPredict"] in (0, 2, 4, 8):
         allowed.add("DraftNumPredict")
+        if winner.get("DraftKind") in ("EXTERNAL_STANDARD", "EXTERNAL_EAGLE3"):
+            allowed.update(("DraftKind", "TargetBlobDigest", "DraftBlobDigest"))
     if set(winner) != allowed:
         raise InfrastructureError("Unsupported adaptive option profile.")
     options = {"temperature": 0, "seed": 42, "num_ctx": 16384, "num_gpu": gpu, "num_predict": 1024}
@@ -502,6 +517,9 @@ def adaptive_settings(args, model_digest):
         if "DraftNumPredict" in winner:
             options["draft_num_predict"] = winner["DraftNumPredict"]
             provenance["draft_num_predict"] = winner["DraftNumPredict"]
+            if "DraftKind" in winner:
+                provenance.update({"draft_kind": winner["DraftKind"], "target_blob_digest": winner["TargetBlobDigest"],
+                                   "draft_blob_digest": winner["DraftBlobDigest"]})
         provenance.update({"transport": "PRIVATE_PARENT_STDIO_V1", "replay_sha256": data["replay_sha256"],
                            "performance_sha256": replay["PerformanceSha256"], "campaign": replay["Campaign"],
                            "queue": replay["Queue"], "effective_kv_cache": replay["Cache"], "flash_attention": True})

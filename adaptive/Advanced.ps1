@@ -186,7 +186,12 @@ function Test-AdaptiveDraftEvidence {
     param($Probe,$Evidence,[int]$RequiredObservations=0)
     if ($null -eq $Probe.DraftNumPredict){return $true}
     if ($Evidence.Status -cne 'VERIFIED' -or $Evidence.DraftTokens -ne $Probe.DraftNumPredict){return $false}
-    if ($Probe.DraftNumPredict -eq 0){return ($Evidence.DraftState -ceq 'DISABLED' -and $Evidence.DraftGenerated -eq 0 -and $Evidence.DraftObservations -eq 0)}
+    if ($Probe.DraftNumPredict -eq 0){
+        if ($Probe.DraftKind -and ($Probe.DraftKind -cnotin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3') -or
+            $Probe.TargetBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or $Probe.DraftBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or
+            $Probe.TargetBlobDigest -ceq $Probe.DraftBlobDigest -or $Evidence.TargetBlobDigest -cne $Probe.TargetBlobDigest)){return $false}
+        return ($Evidence.DraftState -ceq 'DISABLED' -and $Evidence.DraftGenerated -eq 0 -and $Evidence.DraftObservations -eq 0)
+    }
     $expected='draft-mtp'
     if ($Probe.DraftKind){
         $expected=switch -CaseSensitive ($Probe.DraftKind){'EXTERNAL_STANDARD'{'draft-simple'};'EXTERNAL_EAGLE3'{'draft-eagle3'};default{return $false}}
@@ -204,7 +209,17 @@ function Test-AdaptiveDraftEvidence {
     $true
 }
 function Get-AdaptivePrivateDraftCapability {
-    param($Candidate,[string]$Version)
+    param($Candidate,[string]$Version,$ExternalPair)
+    if ($ExternalPair){
+        $e=$ExternalPair.Evidence
+        if ($Version -cne '0.40.21' -or $Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
+            $Candidate.Digest -cne $ExternalPair.ManifestDigest -or $Candidate.SizeBytes -ne $e.ManifestBytes -or
+            $Candidate.Architecture -cne $e.TargetGeometry.Architecture -or $Candidate.Blocks -ne $e.TargetGeometry.Blocks -or
+            $ExternalPair.Method -cne 'EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1' -or
+            $e.Kind -cnotin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3') -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $ExternalPair.EvidenceSha256){return}
+        return [ordered]@{Kind=$e.Kind;LocalDraftVerified=$true;Pair=$ExternalPair;MaximumContext=$e.MaximumContext}
+    }
     # Owned server independently hashes the complete one-layer model store.
     # The local /api/show geometry is read before load. Limit support to the
     # explicit, already-accounted MTP geometry in known Qwen hybrids.
@@ -217,6 +232,15 @@ function Get-AdaptiveDraftBufferBytes {
     param($Candidate,$Probe,$Estimate)
     if (!$Estimate){return}
     if ($null -eq $Probe.DraftNumPredict -or $Probe.DraftNumPredict -eq 0){return [long]$Estimate.Bytes}
+    if ($Candidate.DraftCapability.Kind -cin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3')){
+        $pair=$Candidate.DraftCapability.Pair;$e=$pair.Evidence
+        if ($Candidate.DraftCapability.LocalDraftVerified -ne $true -or $Probe.DraftNumPredict -cnotin @(2,4,8) -or
+            $Probe.DraftKind -cne $e.Kind -or $Probe.DraftBlobDigest -cne $e.DraftDigest -or $Probe.TargetBlobDigest -cne $e.TargetDigest){return}
+        # Do not grant draft cache credit from target-only observations.
+        $dual=Get-AdaptiveExternalDraftRungEstimate $e $Probe.Context
+        if ($dual){return [long][math]::Max($dual.BufferBytes,([double]$Estimate.Bytes+$dual.DraftBufferBytes+$dual.FeatureBufferBytes))}
+        return
+    }
     if ($Probe.DraftNumPredict -cnotin @(2,4,8) -or $Candidate.DraftCapability.Kind -cne 'EMBEDDED_MTP' -or
         $Candidate.DraftCapability.LocalDraftVerified -ne $true){return}
     # Embedded MTP shares the target weights in b12973, but creates a second

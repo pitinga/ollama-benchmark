@@ -7,7 +7,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
-        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5)
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate)
     $privatePilotSession=$null
     $allowed=@('Q4_K_M','Q3_K_M','Q2_K')
     $q5Authorization=$null
@@ -28,8 +28,13 @@ function Invoke-AdaptivePrivatePilotLocked {
     if ($AutomaticReview -and $AutomaticReview.Method -ceq 'BOUNDED_AUTO_REVIEW_V1'){
         Assert-AdaptiveAutomaticReviewStore $root $digest $AutomaticReview $deadline
     }
+    $externalPair=$null
+    if ($AutomaticReview.Method -ceq 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1'){
+        $inventory=Get-AdaptivePilotHardware
+        $externalPair=Get-AdaptivePrivateExternalDraftPair $root $digest $RemoteCandidate $AutomaticReview $inventory.RamBytes $deadline
+    }
     try {
-        $privatePilotSession=Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port
+        $privatePilotSession=Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port -ExternalDraftPair $externalPair
         $privatePilotRequest={
             param($path,$body,$timeout,$until,$guard,$wallBudget=0)
             Invoke-AdaptiveOwnedServerRequest $privatePilotSession $path $body $timeout $until $guard $wallBudget
@@ -48,7 +53,8 @@ function Invoke-AdaptivePrivatePilotLocked {
             }
         }
         if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
-        $catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $privatePilotSession.Version
+        $catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $privatePilotSession.Version $externalPair
+        if ($externalPair -and !$catalog.Candidates[0].DraftCapability){throw 'EXTERNAL_DRAFT: installed metadata mismatch.'}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
         $source=@(Get-ChildItem (Join-Path $RepositoryRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
@@ -81,7 +87,12 @@ function Invoke-AdaptivePrivatePilotLocked {
         }
         $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $privatePilotStore $state $candidate $probe}
         $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $privatePilotSession}
-        $profileVerify={param($candidate,$probe,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $privatePilotSession $cursor) $Cache -Probe $probe}
+        $profileVerify={
+            param($candidate,$probe,$cursor)
+            $fresh=Read-AdaptiveFreshLog $privatePilotSession $cursor
+            if ($externalPair){Get-AdaptiveExternalRunnerEvidence $fresh $Cache $probe $externalPair (Join-Path $privatePilotSession.ModelsDirectory 'blobs')}
+            else{Get-AdaptiveRunnerLaunchEvidence $fresh $Cache -Probe $probe}
+        }
         $measure={
             param($candidate,$probe)
             Assert-AdaptiveOwnedServer $privatePilotSession

@@ -204,7 +204,13 @@ function Get-AdaptiveExternalDraftPreflight {
     $out.TargetContextBufferBytes=$target.ContextBufferBytes;$out.DraftContextBufferBytes=$draftEstimate
     $out.MaximumContext=[math]::Min(65536,[math]::Min($targetCtx,$draftCtx))
     $out.EstimatedRequiredRamBytes=$total
-    $out.Status=if($total -gt $TotalRamBytes){'EXTERNAL_DRAFT_HARDWARE_INELIGIBLE'}else{'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'}
+    $out.Status='EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'
+    $initial=Get-AdaptiveExternalDraftRungEstimate $out 2048
+    if (!$initial){$out.Status='EXTERNAL_DRAFT_METADATA_REQUIRED';return $out}
+    $out.TargetContextBufferBytes=$initial.TargetBufferBytes
+    $out.DraftContextBufferBytes=$initial.DraftBufferBytes+$initial.FeatureBufferBytes
+    $out.EstimatedRequiredRamBytes=$initial.RequiredRamBytes
+    if ($initial.RequiredRamBytes -gt $TotalRamBytes){$out.Status='EXTERNAL_DRAFT_HARDWARE_INELIGIBLE'}
     $out
 }
 function Get-AdaptiveExternalDraftRungEstimate {
@@ -286,6 +292,39 @@ function Get-AdaptiveVerifiedExternalDraftPair {
         EvidenceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $actual));Evidence=$actual;InitialEstimate=$estimate
         CanStage=$false;CanExecute=$false}
 }
+function Get-AdaptiveExternalDraftReviewEvidence {
+    param($Candidate,$Manifest,$Review)
+    $e=$Review.ExternalDraft
+    if ($Review.Method -cne 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1' -or
+        $Candidate.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K') -or
+        $Review.ManifestDigest -cne $Manifest.Digest -or $e.ManifestDigest -cne $Manifest.Digest -or
+        $Candidate.Digest -cne $Manifest.Digest -or $Candidate.SizeBytes -ne $Manifest.SizeBytes -or
+        $e.ManifestBytes -ne $Manifest.SizeBytes -or
+        $Review.ExternalDraftSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $Review.ExternalDraftSha256 -or
+        $e.Status -cne 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED' -or
+        $e.TargetPrefixSha256 -cnotmatch '^[a-f0-9]{64}$' -or $e.DraftPrefixSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $e.DraftQuantization -cnotin @('Q2_K','Q3_K_M','Q4_K_M')){return}
+    $m=@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
+    $aux=@($Manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+    if ($m.Count -ne 1 -or $aux.Count -ne 1 -or $m[0].Digest -ceq $aux[0].Digest -or
+        $m[0].Digest -cne $e.TargetDigest -or $aux[0].Digest -cne $e.DraftDigest -or
+        $m[0].Bytes -ne $e.TargetWeightBytes -or $aux[0].Bytes -ne $e.DraftWeightBytes -or
+        $e.TargetPrefixBytes -ne [math]::Min(32MB,$m[0].Bytes) -or $e.DraftPrefixBytes -ne [math]::Min(32MB,$aux[0].Bytes)){return}
+    $initial=Get-AdaptiveExternalDraftRungEstimate $e 2048
+    if (!$initial -or $initial.BufferBytes -ne $Review.ContextBufferBytes -or $initial.RequiredRamBytes -ne $e.EstimatedRequiredRamBytes){return}
+    $e
+}
+function Get-AdaptivePrivateExternalDraftPair {
+    param([string]$Root,[string]$Digest,$Candidate,$Review,[long]$TotalRamBytes,[datetime]$Deadline)
+    $stage=Assert-AdaptiveStagePath (Join-Path $Root "download-staging/$Digest")
+    $manifest=Get-AdaptiveStageOwnership $stage $Digest
+    $e=Get-AdaptiveExternalDraftReviewEvidence $Candidate $manifest $Review
+    if (!$e){throw 'EXTERNAL_DRAFT: exact review required before runtime.'}
+    $layout=Get-AdaptivePrivateStoreLayout $Root $Digest
+    $guard={if([long](Get-AdaptivePhysicalFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'EXTERNAL_DRAFT: RAM reserve.'}}
+    Get-AdaptiveVerifiedExternalDraftPair $Candidate $manifest $e $layout.Blobs $TotalRamBytes $Deadline $guard
+}
 function New-AdaptiveAutomaticReviews {
     param($Catalog,[string]$CatalogSha256,[datetime]$Deadline,[long]$TotalRamBytes,
         [ValidateRange(1,5000)][int]$MaximumCandidates=250,[long]$MaximumPrefixBytes=512MB,
@@ -328,9 +367,17 @@ function New-AdaptiveAutomaticReviews {
                 $draftPrefix=& $PrefixFetcher $item.Family $draft[0] $Deadline $guard
                 $row.ExternalDraft=Get-AdaptiveExternalDraftPreflight $item $manifest $targetPrefix $draftPrefix $TotalRamBytes
                 $row.Status=$row.ExternalDraft.Status
-                # No automatic staging authorization until both installed
-                # prefixes, runner identities, per-rung RAM and quality
-                # replay are supported end-to-end.
+                $e=$row.ExternalDraft
+                if ($e.Status -ceq 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'){
+                    if ($item.Quantization -ceq 'Q5_K_M'){$row.Status='EXTERNAL_Q5_COMPARISON_REQUIRED';continue}
+                    $initial=Get-AdaptiveExternalDraftRungEstimate $e 2048
+                    if (!$initial -or $initial.RequiredRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
+                    $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+                        GeometryVerified=$true;Context=2048;ContextBufferBytes=$initial.BufferBytes
+                        Method='BOUNDED_EXTERNAL_DRAFT_REVIEW_V1';License=$license;ExternalDraft=$e
+                        ExternalDraftSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e))})
+                    $row.Status='EXTERNAL_DRAFT_STAGING_REVIEWED'
+                }
                 continue
             }
             if ($charge -gt $MaximumPrefixBytes-$charged){$row.Status='REVIEW_BUDGET_DEFERRED';continue}

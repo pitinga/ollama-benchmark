@@ -3,7 +3,7 @@
 # enforce exact digest/options, resource admission, deadline, ownership,
 # checkpoints and cancellation. No generated code executes in this module.
 function New-AdaptiveProbe {
-    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null,$DraftNumPredict=$null)
+    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null,$DraftNumPredict=$null,$ExternalDraft=$null)
     $screen=($Context -eq 2048)
     $probe=[ordered]@{
         Id=$Id;Gpu=$Gpu;Threads=$Threads;Context=$Context;Batch=$Batch
@@ -19,6 +19,12 @@ function New-AdaptiveProbe {
     if ($null -ne $DraftNumPredict) {
         if (($DraftNumPredict -isnot [int] -and $DraftNumPredict -isnot [long]) -or $DraftNumPredict -notin @(0,2,4,8)){throw 'PROFILE: invalid draft probe option.'}
         $probe.DraftNumPredict=[int]$DraftNumPredict
+    }
+    if ($ExternalDraft){
+        if ($null -eq $DraftNumPredict -or $ExternalDraft.Kind -cnotin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3') -or
+            $ExternalDraft.TargetDigest -cnotmatch '^[a-f0-9]{64}$' -or $ExternalDraft.DraftDigest -cnotmatch '^[a-f0-9]{64}$' -or
+            $ExternalDraft.TargetDigest -ceq $ExternalDraft.DraftDigest){throw 'PROFILE: invalid external draft identity.'}
+        $probe.DraftKind=$ExternalDraft.Kind;$probe.TargetBlobDigest=$ExternalDraft.TargetDigest;$probe.DraftBlobDigest=$ExternalDraft.DraftDigest
     }
     [pscustomobject]$probe
 }
@@ -126,16 +132,23 @@ function Invoke-AdaptiveModelQualification {
     if (!$initial.Count) {return $result}
     $previous=$null
     $draftBaseline=if($EnableVerifiedDraft){0}else{$null}
-    $draftCapable=($EnableVerifiedDraft -and $Candidate.DraftCapability.Kind -ceq 'EMBEDDED_MTP' -and $Candidate.DraftCapability.LocalDraftVerified -eq $true)
-    $ordinaryLimit=$policy.RungTuningMaxAlternatives-$(if($draftCapable){3}else{0})
+    $externalDraft=$null
+    if ($EnableVerifiedDraft -and $Candidate.DraftCapability.LocalDraftVerified -eq $true -and
+        $Candidate.DraftCapability.Kind -cin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3')){
+        $externalDraft=$Candidate.DraftCapability.Pair.Evidence
+    }
+    $draftCapable=($EnableVerifiedDraft -and $Candidate.DraftCapability.LocalDraftVerified -eq $true -and
+        ($Candidate.DraftCapability.Kind -ceq 'EMBEDDED_MTP' -or $null -ne $externalDraft))
     foreach ($ctx in $policy.ContextSteps) {
         if ($ctx -gt $maxContext) {$result.StopReason='MODEL_CONTEXT_LIMIT';break}
+        $rungDraftCapable=$draftCapable -and (!$externalDraft -or $ctx -le $externalDraft.MaximumContext)
+        $ordinaryLimit=$policy.RungTuningMaxAlternatives-$(if($rungDraftCapable){3}else{0})
         $rows=[System.Collections.Generic.List[object]]::new()
         $seen=[System.Collections.Generic.HashSet[string]]::new()
         $seeds=if ($ctx -eq 2048) {$initial}else{@($previous.Probe)}
         foreach ($seed in $seeds) {
             $id=if($ctx -eq 2048){$seed.Id}else{"context-$ctx"}
-            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap $draftBaseline
+            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap $draftBaseline $externalDraft
             $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
@@ -186,7 +199,7 @@ function Invoke-AdaptiveModelQualification {
             }
             if (!$seen.Add("$g/$threads/$batch/$mmap")) {continue}
             $attempts++
-            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline
+            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline $externalDraft
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
             $observation=Get-AdaptiveMarginalObservation $best $row $group
@@ -201,13 +214,13 @@ function Invoke-AdaptiveModelQualification {
         $speculative=[Collections.Generic.List[object]]::new()
         if ($EnableVerifiedDraft) {
             $reference=Select-AdaptiveResourceAwareBest $rows.ToArray()
-            if (!$draftCapable) {$skipped.Add(@{Lever='draft';Reason='NO_VERIFIED_EMBEDDED_MTP';Reference=$reference.Probe.Id})}
+            if (!$rungDraftCapable) {$skipped.Add(@{Lever='draft';Reason=if($externalDraft){'DRAFT_CONTEXT_LIMIT'}else{'NO_VERIFIED_EMBEDDED_MTP'};Reference=$reference.Probe.Id})}
             elseif (!$reference.Decision.RateEvidenceValid -or $reference.Decision.MaximumRate -lt $policy.PruneBelowTokensPerSecond){
                 $skipped.Add(@{Lever='draft';Reason='BASELINE_UNCONFIRMED_OR_BELOW_FLOOR';Reference=$reference.Probe.Id})
             } else {
                 foreach($draftCount in @(2,4,8)){
                     if ($attempts -ge $policy.RungTuningMaxAlternatives){break}
-                    $draftProbe=New-AdaptiveProbe "draft-$ctx-$draftCount" $reference.Probe.Gpu $reference.Probe.Threads $ctx $reference.Probe.Batch $reference.Probe.UseMMap $draftCount
+                    $draftProbe=New-AdaptiveProbe "draft-$ctx-$draftCount" $reference.Probe.Gpu $reference.Probe.Threads $ctx $reference.Probe.Batch $reference.Probe.UseMMap $draftCount $externalDraft
                     $attempts++
                     $draftRow=Invoke-AdaptiveRungProbe $Candidate $draftProbe $Measure
                     $rows.Add($draftRow);$all.Add($draftRow)

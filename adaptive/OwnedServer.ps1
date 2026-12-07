@@ -71,7 +71,7 @@ function Start-AdaptiveOwnedServer {
         [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
-        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair)
     Initialize-AdaptiveOwnedJob
     $digest=ConvertTo-AdaptiveDigest $ManifestDigest
     if (!$digest) {throw 'SERVER: invalid manifest digest.'}
@@ -91,6 +91,16 @@ function Start-AdaptiveOwnedServer {
         $stage=Join-Path $root "download-staging/$digest"
         $manifest=Get-AdaptiveStageOwnership $stage $digest
         if (!$manifest) {throw 'SERVER: missing stage ownership.'}
+        $aux=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+        if ($aux.Count){
+            $m=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
+            if ($aux.Count -ne 1 -or $m.Count -ne 1 -or $ExternalDraftPair.Method -cne 'EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1' -or
+                $ExternalDraftPair.ManifestDigest -cne $digest -or $ExternalDraftPair.Evidence.DraftDigest -cne $aux[0].Digest -or
+                $ExternalDraftPair.Evidence.TargetDigest -cne $m[0].Digest -or
+                (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $ExternalDraftPair.Evidence)) -cne $ExternalDraftPair.EvidenceSha256){
+                throw 'SERVER: verified external draft pair required.'
+            }
+        }elseif ($ExternalDraftPair){throw 'SERVER: unexpected external draft evidence.'}
         $promotion=Read-AdaptiveStageJson (Join-Path $stage 'promotion.json')
         $owner=Read-AdaptiveStageJson $layout.Owner
         $receipt=Read-AdaptiveStageJson (Join-Path $stage 'staged.json')

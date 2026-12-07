@@ -23,6 +23,13 @@ function New-AdaptiveStagingPlan {
         'application/vnd.ollama.image.license','application/vnd.ollama.image.template',
         'application/vnd.ollama.image.params','application/vnd.ollama.image.system',
         'application/vnd.ollama.image.messages')
+    $external=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+    if ($external.Count){
+        if ($external.Count -ne 1 -or !(Get-AdaptiveExternalDraftReviewEvidence $Candidate $manifest $Reviewed)){
+            $result.Status='UNSUPPORTED_STAGING_MANIFEST';return $result
+        }
+        $types+=@('application/vnd.ollama.image.draft')
+    }elseif ($Reviewed.Method -ceq 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1'){return $result}
     if (@($manifest.Descriptors|Where-Object {$_.MediaType -cnotin $types -or $_.Bytes -le 0}).Count -or
         @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'}).Count -ne 1) {
         $result.Status='UNSUPPORTED_STAGING_MANIFEST';return $result

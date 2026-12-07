@@ -119,9 +119,14 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
     Assert-AdaptiveNoOutstandingOwnership $Root
     $offline={param($models) Test-AdaptivePrivatePilotOffline $Root $Port}
     if (!(& $offline $null)) {throw 'QUALITY: prior private server unresolved.'}
+    $externalPair=$null
+    if ($Node.Review.Method -ceq 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1'){
+        $inventory=Get-AdaptivePilotHardware
+        $externalPair=Get-AdaptivePrivateExternalDraftPair $Root $Node.Digest $Node.Candidate $Node.Review $inventory.RamBytes $DeadlineUtc
+    }
     $session=$null
     try {
-        $session=Start-AdaptiveOwnedServer $Root $Node.Digest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $plan.Replay.Cache -Port $Port
+        $session=Start-AdaptiveOwnedServer $Root $Node.Digest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $plan.Replay.Cache -Port $Port -ExternalDraftPair $externalPair
         $hardware=Get-AdaptivePilotHardware
         if ($session.Version -cne $plan.Identity.OllamaVersion -or $session.ExecutableSha256 -cne $plan.Identity.RuntimeProfile.ExecutableSha256 -or
             (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $hardware)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $plan.Identity.Hardware))) {
@@ -130,7 +135,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         $privateQualityRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0) Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
         $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest
         if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
-        if (@($catalog.Candidates).Count -eq 1){$catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $session.Version}
+        if (@($catalog.Candidates).Count -eq 1){$catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $session.Version $externalPair}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)) -cne $plan.Identity.CatalogSha256 -or
             @($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Digest -cne $Node.Digest) {throw 'QUALITY: local catalog changed.'}
@@ -149,7 +154,12 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         }
         $qualityJournal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $qualityStore $state $candidate $probe}
         $qualityProfileStart={param($candidate,$probe) New-AdaptiveLogCursor $session}
-        $qualityProfileVerify={param($candidate,$probe,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $session $cursor) $plan.Replay.Cache -Probe $probe}
+        $qualityProfileVerify={
+            param($candidate,$probe,$cursor)
+            $fresh=Read-AdaptiveFreshLog $session $cursor
+            if ($externalPair){Get-AdaptiveExternalRunnerEvidence $fresh $plan.Replay.Cache $probe $externalPair (Join-Path $session.ModelsDirectory 'blobs')}
+            else{Get-AdaptiveRunnerLaunchEvidence $fresh $plan.Replay.Cache -Probe $probe}
+        }
         # Fresh 2K check establishes quantized KV evidence for this launch.
         # No credit from old log files or cached performance checkpoints.
         foreach($probe in @($plan.Qualification.ContextResults[0].BestSettings,$plan.Replay.Probe)){
