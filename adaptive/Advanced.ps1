@@ -102,12 +102,99 @@ function Get-AdaptiveRunnerLaunchEvidence {
     }
     $out
 }
+function Get-AdaptiveRunnerCommand {
+    param([string]$FreshLog)
+    $lines=@($FreshLog -split '\r?\n'|Where-Object {$_ -match 'msg="starting llama-server"'})
+    if ($lines.Count -ne 1){return}
+    $m=[regex]::Match($lines[0],'\bcmd=("(?:\\.|[^"\\])*")(?=\s|$)')
+    if (!$m.Success){return}
+    try{$cmd=ConvertFrom-Json -InputObject $m.Groups[1].Value -ErrorAction Stop}catch{return}
+    if ($cmd -isnot [string] -or $cmd -match '[\x00-\x1f]'){return}
+    $cmd
+}
+function Test-AdaptiveRunnerBlobArgument {
+    param([string]$Command,[string]$Flag,[string]$ExpectedPath)
+    if (!$Command -or $Flag -cnotin @('--model','--spec-draft-model') -or
+        !$ExpectedPath -or $ExpectedPath -match '[\x00-\x1f"]'){return $false}
+    $pattern='(?:^|\s)'+[regex]::Escape($Flag)+'\s+(.+?)(?=\s+--[a-z][a-z0-9-]*(?:\s|$)|$)'
+    $hits=[regex]::Matches($Command,$pattern)
+    if ($hits.Count -ne 1){return $false}
+    $actual=$hits[0].Groups[1].Value
+    if ($actual.StartsWith('"') -and $actual.EndsWith('"')){$actual=$actual.Substring(1,$actual.Length-2)}
+    [string]::Equals($actual,$ExpectedPath,[StringComparison]::OrdinalIgnoreCase)
+}
+function Get-AdaptiveExternalRunnerEvidence {
+    param([string]$FreshLog,[ValidateSet('q8_0','q4_0')][string]$RequestedCache,$Probe,$Pair,[string]$BlobsDirectory)
+    $base=@{}
+    if ($null -ne $Probe.UseMMap){$base.UseMMap=$Probe.UseMMap}
+    $out=Get-AdaptiveRunnerLaunchEvidence $FreshLog $RequestedCache -Probe $base
+    if ($out.Status -cne 'VERIFIED'){return $out}
+    $out.Status='REQUEST_NOT_HONORED'
+    $e=$Pair.Evidence
+    if ($Pair.Method -cne 'EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1' -or
+        $Pair.ManifestDigest -cne $e.ManifestDigest -or $Pair.EvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $e.TargetDigest -cnotmatch '^[a-f0-9]{64}$' -or $e.DraftDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        $e.TargetDigest -ceq $e.DraftDigest -or $e.Kind -cnotin @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3') -or
+        $null -eq $Probe.DraftNumPredict){return $out}
+    $command=Get-AdaptiveRunnerCommand $FreshLog
+    if (!(Test-AdaptiveRunnerBlobArgument $command '--model' (Join-Path $BlobsDirectory "sha256-$($e.TargetDigest)"))){return $out}
+    $out.TargetBlobDigest=$e.TargetDigest
+    $counts=@([regex]::Matches($FreshLog,'(?m)\bdraft acceptance(?: rate)?\s*=\s*[0-9.]+\s*\(\s*(\d+)\s+accepted\s*/\s*(\d+)\s+generated\s*\)'))
+    $initialized=($FreshLog -match '(?m)\bspeculative decoding context initialized\b')
+    if ($Probe.DraftNumPredict -eq 0){
+        if ($command -match '(?:^|\s)--spec-(?:type|draft-model|draft-n-max)(?:\s|$)' -or $initialized -or $counts.Count){return $out}
+        $out.DraftTokens=0;$out.DraftState='DISABLED';$out.Status='VERIFIED';return $out
+    }
+    if ($Probe.DraftNumPredict -cnotin @(2,4,8) -or $Probe.DraftKind -cne $e.Kind -or
+        $Probe.DraftBlobDigest -cne $e.DraftDigest -or $Probe.TargetBlobDigest -cne $e.TargetDigest -or
+        !(Test-AdaptiveRunnerBlobArgument $command '--spec-draft-model' (Join-Path $BlobsDirectory "sha256-$($e.DraftDigest)"))){return $out}
+    $draft=[regex]::Matches($command,'(?:^|\s)--spec-draft-n-max\s+(\d+)(?=\s|$)')
+    if ($draft.Count -ne 1 -or $draft[0].Groups[1].Value -cne [string]$Probe.DraftNumPredict){return $out}
+    $type=[regex]::Matches($command,'(?:^|\s)--spec-type\s+([a-z0-9-]+)(?=\s|$)')
+    $expected=if($e.Kind -ceq 'EXTERNAL_EAGLE3'){'draft-eagle3'}else{'draft-simple'}
+    if ($type.Count -gt 1 -or ($type.Count -eq 1 -and $type[0].Groups[1].Value -cne $expected) -or
+        ($expected -ceq 'draft-eagle3' -and $type.Count -ne 1) -or
+        $FreshLog -match '(?im)failed to (initialize speculative decoding context|load draft model|create MTP context)|speculative decoding not supported by this context'){return $out}
+    $constructors=[regex]::Matches($FreshLog,"(?m)\badding speculative implementation '([^']+)'")
+    if ($constructors.Count -ne 1 -or $constructors[0].Groups[1].Value -cne $expected){$out.Status='UNVERIFIED';return $out}
+    $init=[regex]::Match($FreshLog,"(?m)\badding speculative implementation '$expected'\s*\r?\n[^\r\n]*\bn_max=(\d+)\b")
+    if (!$init.Success -or !$initialized){$out.Status='UNVERIFIED';return $out}
+    if ($init.Groups[1].Value -cne [string]$Probe.DraftNumPredict){return $out}
+    $kvLines=@($FreshLog -split '\r?\n'|Where-Object {$_ -match '(?i)llama_kv_cache' -and
+        ($_ -match "type_k\s*=\s*['""]?$RequestedCache['""]?.*type_v\s*=\s*['""]?$RequestedCache" -or
+         $_ -match "\bK\s*\($RequestedCache\).*?\bV\s*\($RequestedCache\)")})
+    if ($kvLines.Count -lt 2){$out.Status='UNVERIFIED';return $out}
+    if ($expected -ceq 'draft-simple'){
+        $c=[regex]::Match($FreshLog,"(?m)\badding speculative implementation 'draft-simple'\s*\r?\n[^\r\n]*\bn_max=\d+[^\r\n]*\r?\n[^\r\n]*\bcache_k=(q8_0|q4_0|f16),\s*cache_v=(q8_0|q4_0|f16),\s*ctx_tgt=yes,\s*ctx_dft=yes\b")
+        if (!$c.Success){$out.Status='UNVERIFIED';return $out}
+        if ($c.Groups[1].Value -cne $RequestedCache -or $c.Groups[2].Value -cne $RequestedCache){return $out}
+    } else {
+        if ($FreshLog -notmatch '(?m)\bEAGLE3 extract_layers\s*=' -or $FreshLog -notmatch '(?m)\bEAGLE3 n_embd_tgt\s*='){$out.Status='UNVERIFIED';return $out}
+    }
+    $out.SpecType=$expected;$out.DraftKind=$e.Kind;$out.DraftBlobDigest=$e.DraftDigest
+    $out.DraftTokens=[int]$Probe.DraftNumPredict;$out.DraftCache=$RequestedCache;$out.DraftState='INITIALIZED';$out.Status='VERIFIED'
+    foreach($count in $counts){
+        $accepted=0L;$generated=0L
+        if (![long]::TryParse($count.Groups[1].Value,[ref]$accepted) -or ![long]::TryParse($count.Groups[2].Value,[ref]$generated) -or
+            $generated -le 0 -or $accepted -gt $generated -or $generated -gt 1000000000){$out.Status='UNVERIFIED';return $out}
+        $out.DraftObservations++;$out.DraftGenerated+=$generated;$out.DraftAccepted+=$accepted
+    }
+    if ($out.DraftObservations -gt 0){$out.DraftState='USED'}
+    $out
+}
 function Test-AdaptiveDraftEvidence {
     param($Probe,$Evidence,[int]$RequiredObservations=0)
     if ($null -eq $Probe.DraftNumPredict){return $true}
     if ($Evidence.Status -cne 'VERIFIED' -or $Evidence.DraftTokens -ne $Probe.DraftNumPredict){return $false}
     if ($Probe.DraftNumPredict -eq 0){return ($Evidence.DraftState -ceq 'DISABLED' -and $Evidence.DraftGenerated -eq 0 -and $Evidence.DraftObservations -eq 0)}
-    if ($Probe.DraftNumPredict -cnotin @(2,4,8) -or $Evidence.SpecType -cne 'draft-mtp' -or
+    $expected='draft-mtp'
+    if ($Probe.DraftKind){
+        $expected=switch -CaseSensitive ($Probe.DraftKind){'EXTERNAL_STANDARD'{'draft-simple'};'EXTERNAL_EAGLE3'{'draft-eagle3'};default{return $false}}
+        if ($Probe.DraftBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or $Probe.TargetBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or
+            $Probe.DraftBlobDigest -ceq $Probe.TargetBlobDigest -or $Evidence.DraftKind -cne $Probe.DraftKind -or
+            $Evidence.DraftBlobDigest -cne $Probe.DraftBlobDigest -or $Evidence.TargetBlobDigest -cne $Probe.TargetBlobDigest){return $false}
+    }elseif ($Evidence.DraftKind -or $Evidence.DraftBlobDigest){return $false}
+    if ($Probe.DraftNumPredict -cnotin @(2,4,8) -or $Evidence.SpecType -cne $expected -or
         $Evidence.DraftCache -cnotin @('q8_0','q4_0') -or $Evidence.DraftCache -cne $Evidence.EffectiveKvCache -or
         $Evidence.DraftState -cnotin @('INITIALIZED','USED')){return $false}
     if ($RequiredObservations -gt 0){

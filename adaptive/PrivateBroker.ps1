@@ -116,9 +116,32 @@ function Invoke-AdaptivePrivateBrokerFrame {
         }
         & $runner
         & $reserve
+        $draftBefore=$null
+        if ($Probe.DraftNumPredict -gt 0){
+            $draftBefore=& $ProfileVerify $Candidate $Probe $State.Cursor
+            if (!(Test-AdaptiveDraftEvidence $Probe $draftBefore)){throw 'BROKER: draft configuration unverified.'}
+        }
         $result=(& $Request '/api/generate' $body $Frame.timeout $DeadlineUtc $guard).Data
         & $runner
         & $reserve
+        if ($draftBefore){
+            $logUntil=[datetime]::UtcNow.AddSeconds(2)
+            if ($logUntil -gt $DeadlineUtc){$logUntil=$DeadlineUtc}
+            $observed=$false
+            do{
+                & $reserve
+                $draftAfter=& $ProfileVerify $Candidate $Probe $State.Cursor
+                if (!(Test-AdaptiveDraftEvidence $Probe $draftAfter)){throw 'BROKER: draft configuration changed.'}
+                $events=$draftAfter.DraftObservations-$draftBefore.DraftObservations
+                $generated=$draftAfter.DraftGenerated-$draftBefore.DraftGenerated
+                $accepted=$draftAfter.DraftAccepted-$draftBefore.DraftAccepted
+                if ($events -lt 0 -or $generated -lt 0 -or $accepted -lt 0 -or $accepted -gt $generated){throw 'BROKER: draft counters regressed.'}
+                if ($events -gt 0 -and $generated -ge $events){$observed=$true;break}
+                if ([datetime]::UtcNow -ge $logUntil){break}
+                Start-Sleep -Milliseconds 100
+            }while([datetime]::UtcNow -lt $logUntil)
+            if (!$observed){throw 'BROKER: no fresh speculative activity for generation.'}
+        }
         if ($result.done -ne $true -or $result.done_reason -cnotin @('stop','length') -or $result.response -isnot [string] -or $result.thinking -or
             !(Test-AdaptivePrivateBrokerInteger $result.prompt_eval_count) -or $result.prompt_eval_count -lt 1 -or
             !(Test-AdaptivePrivateBrokerInteger $result.eval_count) -or $result.eval_count -lt 0 -or $result.eval_count -gt 1024 -or

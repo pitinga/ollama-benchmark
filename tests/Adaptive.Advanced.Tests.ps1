@@ -84,3 +84,46 @@ Assert-Equal $envPlan.LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K 'q4_0' 'quantized draft 
 Assert-Equal $envPlan.LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V 'q4_0' 'quantized draft V'
 Assert-Equal (Get-AdaptiveDraftBufferBytes @{DraftCapability=@{Kind='EMBEDDED_MTP';LocalDraftVerified=$true}} @{DraftNumPredict=4} @{Bytes=1GB}) (2GB+256MB) 'additional draft context budget'
 Assert-Equal ($null -eq (Get-AdaptiveDraftBufferBytes @{} @{DraftNumPredict=4} @{Bytes=1GB})) $true 'unknown draft cannot admit'
+
+
+# Synthetic logs match the pinned upstream constructor formats.
+$targetDigest='a'*64;$draftDigest='b'*64
+$blobs=Join-Path ([IO.Path]::GetTempPath()) 'benchmark private blobs'
+$targetPath=Join-Path $blobs "sha256-$targetDigest";$draftPath=Join-Path $blobs "sha256-$draftDigest"
+$pair=@{Method='EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1';ManifestDigest=('c'*64);EvidenceSha256=('d'*64)
+    Evidence=@{ManifestDigest=('c'*64);Kind='EXTERNAL_STANDARD';TargetDigest=$targetDigest;DraftDigest=$draftDigest}}
+function New-ExternalLog([string]$Type,[string]$Target=$targetPath,[string]$Draft=$draftPath,[switch]$Off){
+    $cmd="llama-server --model $Target --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on"
+    if (!$Off){
+        $cmd+=" --spec-draft-n-max 4 --spec-draft-model $Draft"
+        if($Type -ceq 'draft-eagle3'){$cmd+=' --spec-type draft-eagle3'}
+    }
+    $lines=@('time=x level=INFO msg="starting llama-server" cmd='+(ConvertTo-Json -InputObject $cmd -Compress))
+    $lines+=@("llama_kv_cache: type_k = 'q8_0', type_v = 'q8_0'",'llama_context: flash_attn = 1')
+    if (!$Off){
+        $lines+=@("llama_kv_cache: type_k = 'q8_0', type_v = 'q8_0'","adding speculative implementation '$Type'",'- n_max=4, n_min=0, p_min=0.00')
+        if ($Type -ceq 'draft-simple'){$lines+=@('- gpu_layers=0, cache_k=q8_0, cache_v=q8_0, ctx_tgt=yes, ctx_dft=yes, devices=[default]')}
+        else{$lines+=@('EAGLE3 extract_layers = [0, 1, 2]','EAGLE3 n_embd_tgt = 2048 (draft n_embd = 2048)')}
+        $lines+=@('speculative decoding context initialized','draft acceptance = 0.5 (10 accepted / 20 generated)','draft acceptance = 0.0 (0 accepted / 10 generated)')
+    }
+    $lines -join [Environment]::NewLine
+}
+foreach($mode in @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3')){
+    $pair.Evidence.Kind=$mode
+    $kind=if($mode -ceq 'EXTERNAL_STANDARD'){'draft-simple'}else{'draft-eagle3'}
+    $p=@{DraftNumPredict=4;DraftKind=$mode;DraftBlobDigest=$draftDigest;TargetBlobDigest=$targetDigest}
+    $log=New-ExternalLog $kind
+    $ev=Get-AdaptiveExternalRunnerEvidence $log q8_0 $p $pair $blobs
+    Assert-Equal $ev.Status 'VERIFIED' "$mode exact paths and constructor"
+    Assert-Equal (Test-AdaptiveDraftEvidence $p $ev 2) $true "$mode actual usage"
+    Assert-Equal $ev.DraftGenerated 30 "$mode generated count"
+    Assert-Equal (Get-AdaptiveExternalRunnerEvidence (New-ExternalLog $kind -Draft ($draftPath+'x')) q8_0 $p $pair $blobs).Status 'REQUEST_NOT_HONORED' "$mode wrong draft path"
+    Assert-Equal (Get-AdaptiveExternalRunnerEvidence (New-ExternalLog $kind -Target ($targetPath+'x')) q8_0 $p $pair $blobs).Status 'REQUEST_NOT_HONORED' "$mode wrong target path"
+    Assert-Equal (Get-AdaptiveExternalRunnerEvidence ($log -replace 'q8_0','f16') q8_0 $p $pair $blobs).Status 'REQUEST_NOT_HONORED' "$mode cache fallback"
+    Assert-Equal (Get-AdaptiveExternalRunnerEvidence ($log -replace 'draft acceptance =.*','') q8_0 $p $pair $blobs).DraftState 'INITIALIZED' "$mode initialization not usage"
+    Assert-Equal (Get-AdaptiveExternalRunnerEvidence (New-ExternalLog $kind -Off) q8_0 @{DraftNumPredict=0} $pair $blobs).Status 'VERIFIED' "$mode exact off baseline"
+    Assert-Equal (Get-AdaptiveExternalRunnerEvidence $log q8_0 @{DraftNumPredict=0} $pair $blobs).Status 'REQUEST_NOT_HONORED' "$mode unexpected draft on"
+    $p.DraftBlobDigest='e'*64
+    Assert-Equal (Test-AdaptiveDraftEvidence $p $ev 2) $false "$mode evidence tied to exact draft"
+}
+Write-Host 'External runner evidence controls passed.'
