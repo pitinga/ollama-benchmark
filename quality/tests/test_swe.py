@@ -242,7 +242,12 @@ with verify_swe.control_ownership(root):
         "--pids-limit=16","--log-driver=none","--entrypoint","/bin/sh",
         sys.argv[3],"-c","sleep 120")
     run.docker("start",container)
-    (root/"ready").write_text(container,encoding="ascii")
+    if len(container)!=64:
+        raise RuntimeError("Invalid created container identity")
+    ready=root/"ready"
+    pending=root/"ready.tmp"
+    pending.write_text(container,encoding="ascii")
+    pending.replace(ready)
     time.sleep(120)
 """
             child=subprocess.Popen([sys.executable,"-c",child_code,
@@ -254,6 +259,7 @@ with verify_swe.control_ownership(root):
                     time.sleep(0.1)
                 self.assertTrue((root/"ready").is_file(),"Child did not start its Docker workload")
                 container=(root/"ready").read_text().strip()
+                self.assertRegex(container,r"^[a-f0-9]{64}$")
                 child.kill()
                 child.wait(timeout=10)
                 record=json.loads(journal.read_text(encoding="utf-8"))
