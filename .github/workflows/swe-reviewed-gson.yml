@@ -1,0 +1,40 @@
+name: Verify reviewed real SWE Gson instance
+on:
+  push:
+    branches: ['feature/**']
+    paths: ['quality/swe_reviewed_gson.py', '.github/workflows/swe-reviewed-gson.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: swe-reviewed-gson-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install huggingface-hub==0.36.0
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47733714186
+          name: swe-image-inventory
+          path: ${{ runner.temp }}/swe-inputs
+      - name: Run actual reviewed base and reference controls offline
+        run: |
+          python quality/swe_reviewed_gson.py --inventory "${RUNNER_TEMP}/swe-inputs/swe-image-inventory.json" --report "${RUNNER_TEMP}/swe-gson-control-receipt.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swe-gson-control-receipt
+          path: ${{ runner.temp }}/swe-gson-control-receipt.json
+          retention-days: 7
+          if-no-files-found: error
