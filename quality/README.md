@@ -133,3 +133,8 @@ controls separately and continues to the next reviewed candidate. Infrastructure
 failures still stop, and only actual successful controls enter the verified
 bundle. The --rejections path defaults alongside the output; it is not a score
 file. No actual SWE instance or complete 105-task corpus is claimed here.
+
+
+### Deterministic SWE preparation queue
+
+After downloading the pinned catalog, run `python quality/swe_plan.py --require-complete`. It selects only the remaining number needed to reach 15 verified instances per cohort, in deterministic digest order, without using reference solutions or test outcomes. The local queue contains issue text, repository/commit identity and an image-reuse key, but no gold/test patch, expected test names or scores. A partial existing verified bundle is checked and excluded from the next shortlist. Explicitly reviewed exclusions may be supplied with `--exclude` (JSON array of suite/id/reason). A candidate rejected for an old recipe is not automatically excluded: a revised recipe may succeed. No repository is cloned, image built or inference run by the queue builder. Review the source context and dependency environment, construct exact image IDs and use the existing `verify_swe.py --plan` to run base/reference controls. The CI validates selection from real pinned datasets but does not publish their contents or claim controls passed.
