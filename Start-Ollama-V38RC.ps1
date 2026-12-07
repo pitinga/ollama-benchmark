@@ -28,7 +28,7 @@ if (!$protected){$protected=Join-Path $HOME '.ollama/models'}
 $protected=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($protected))
 $null=Assert-AdaptiveSeparateStorePath $stateRoot $protected
 Assert-AdaptiveNoOutstandingOwnership $stateRoot
-if ([IO.Directory]::Exists((Join-Path $stateRoot 'owned-server-logs'))){
+if (!$CheckOnly -and [IO.Directory]::Exists((Join-Path $stateRoot 'owned-server-logs'))){
     $recoveryLocks=Enter-AdaptiveCampaignLocks $StateParent
     try {Repair-AdaptiveOfflineServerReceipts $stateRoot} finally {foreach($recoveryLock in $recoveryLocks){$recoveryLock.Dispose()}}
 }

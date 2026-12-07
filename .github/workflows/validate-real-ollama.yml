@@ -10,6 +10,10 @@ on:
       - 'adaptive/Advanced.ps1'
       - 'adaptive/RemoteCatalog.ps1'
       - 'adaptive/Download.ps1'
+      - 'adaptive/PrivatePilot.ps1'
+      - 'adaptive/PrivateQueue.ps1'
+      - 'adaptive/AutoInputs.ps1'
+      - 'adaptive/Runtime.ps1'
       - 'adaptive/OwnedServerChild.ps1'
       - 'adaptive/OwnedJob.cs'
       - 'packaging/**'
@@ -28,7 +32,7 @@ concurrency:
 jobs:
   real-cpu-smoke:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
         with:
@@ -130,6 +134,42 @@ jobs:
           $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
           & $pwsh -NoProfile -NonInteractive -File (Join-Path $env:PORTABLE_RUNTIME 'tests/Adaptive.RealOllama.Tests.ps1') -OllamaExecutable $ollama
           if ($LASTEXITCODE -ne 0) {throw "Real Ollama integration failed: $LASTEXITCODE"}
+      - name: Run distributed PS1 through actual automatic queue
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
+          $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
+          $root=Join-Path $dir 'ollama-benchmark-adaptive/state/ollama-benchmark-adaptive'
+          $savedPath=$env:PATH
+          try {
+            $env:PATH="$([IO.Path]::GetDirectoryName($pwsh));$env:SystemRoot\System32;$env:SystemRoot"
+            & $pwsh -NoProfile -NonInteractive -File $script -Hours 0.2 -OllamaExecutable $ollama
+            if ($LASTEXITCODE -ne 0){throw 'E2E: distributed benchmark failed.'}
+          } finally {$env:PATH=$savedPath}
+          $queues=@(Get-ChildItem (Join-Path $root 'private-queues') -Recurse -Filter queue-summary.json -File)
+          if ($queues.Count -ne 1){throw 'E2E: expected one actual queue receipt.'}
+          $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
+          $profiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
+          if (!$profiles.Count){throw 'E2E: zero recorded profiles.'}
+          $validSamples=0
+          foreach($profile in $profiles){
+            $summary=Join-Path $root "$($profile.Campaign)/performance-summary.json"
+            if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
+            foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
+              $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
+              if ($record.Measurement.EffectiveProfile.Status -cne 'VERIFIED'){continue}
+              $validSamples+=@($record.Measurement.Samples|Where-Object {$_.Status -ceq 'OK' -and $_.OutputTokens -gt 0 -and $_.Rate -gt 0}).Count
+            }
+          }
+          if (!$validSamples){throw 'E2E: zero valid measured samples.'}
+          foreach($receipt in Get-ChildItem (Join-Path $root 'owned-server-logs') -Recurse -Filter session.json -File){
+            if ((Get-Content -LiteralPath $receipt.FullName -Raw|ConvertFrom-Json).State -cne 'STOPPED'){throw 'E2E: unresolved server receipt.'}
+          }
+          if (@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object LocalPort -eq 11435).Count){throw 'E2E: private listener survived.'}
+          [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;Profiles=$profiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY'}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
       - uses: actions/upload-artifact@v5
         if: always()
         with:
@@ -137,12 +177,13 @@ jobs:
           path: |
             ${{ runner.temp }}/real-ollama-ci-receipt.json
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
+            ${{ runner.temp }}/portable-e2e-receipt.json
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v5
         if: success()
         with:
-          name: Ollama-Benchmark-V3.8-validated-candidate
+          name: Ollama-Benchmark-V3.8-hosted-e2e-candidate
           path: |
             ${{ runner.temp }}/package/Ollama-Benchmark-V3.8.ps1
             ${{ runner.temp }}/package/SHA256SUMS.txt

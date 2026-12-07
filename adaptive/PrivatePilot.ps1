@@ -9,6 +9,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
         [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate)
     $privatePilotSession=$null
+    $privatePilotError=$null
     $allowed=@('Q4_K_M','Q3_K_M','Q2_K')
     $q5Authorization=$null
     if ($ExpectedQuantization -ceq 'Q5_K_M'){
@@ -102,8 +103,16 @@ function Invoke-AdaptivePrivatePilotLocked {
             $measurement
         }
         $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft
+    } catch {
+        $privatePilotError=$_
+        throw
     } finally {
-        if ($privatePilotSession) {Stop-AdaptiveOwnedServer $privatePilotSession}
+        if ($privatePilotSession) {
+            try {Stop-AdaptiveOwnedServer $privatePilotSession} catch {
+                if ($privatePilotError){throw "PILOT: inference failed: $($privatePilotError.Exception.Message); cleanup failed: $($_.Exception.Message)"}
+                throw
+            }
+        }
     }
     # Explicit development pilot only. Do not mark a model complete merely
     # because performance finished; quality and comparisons may remain.
