@@ -1,0 +1,61 @@
+name: Validate Real Ollama Integration
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/**']
+    paths:
+      - '.github/workflows/validate-real-ollama.yml'
+      - 'tests/Adaptive.RealOllama.Tests.ps1'
+  pull_request:
+    branches: [main]
+    types: [ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: real-ollama-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-cpu-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Download exact upstream releases and verify asset digests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          function Get-VerifiedReleaseZip($Repository,$Tag,$Asset,$Destination) {
+            $release=Invoke-RestMethod "https://api.github.com/repos/$Repository/releases/tags/$Tag" -TimeoutSec 30
+            $selected=@($release.assets|Where-Object name -ceq $Asset)
+            if ($release.tag_name -cne $Tag -or $selected.Count -ne 1 -or
+                $selected[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+                $selected[0].browser_download_url -cne "https://github.com/$Repository/releases/download/$Tag/$Asset"){
+              throw 'Exact upstream release asset/digest unavailable.'
+            }
+            $zip=Join-Path $env:RUNNER_TEMP $Asset
+            Invoke-WebRequest $selected[0].browser_download_url -OutFile $zip -TimeoutSec 180
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $selected[0].digest.Substring(7)){
+              throw 'Upstream asset digest mismatch.'
+            }
+            Expand-Archive -LiteralPath $zip -DestinationPath $Destination
+            Remove-Item -LiteralPath $zip
+          }
+          Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.7.0' 'PowerShell-7.7.0-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
+          Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.21' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-ollama')
+      - name: Run real production components with one tiny CPU model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          & $pwsh -NoProfile -NonInteractive -File tests/Adaptive.RealOllama.Tests.ps1 -OllamaExecutable $ollama
+          if ($LASTEXITCODE -ne 0) {throw "Real Ollama integration failed: $LASTEXITCODE"}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-ollama-ci-receipt
+          path: ${{ runner.temp }}/real-ollama-ci-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
