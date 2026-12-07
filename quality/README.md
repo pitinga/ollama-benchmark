@@ -146,3 +146,16 @@ Run `python quality/swe_images.py --queue quality-data/swe-preparation-queue.jso
 If the private evaluator is forcibly stopped, a `functional-ownership.json` journal may remain `OWNED_INTENT`. Do not clear it automatically: on the same Linux Docker engine inspect `docker ps -a --no-trunc --filter label=ollama-benchmark.functional-session=<Token>` and verify that the parent and child are stopped. Review/remove only confirmed benchmark-owned containers and preserve the journal for explicit recovery. A Windows process job alone cannot prove Docker daemon cleanup.
 
 The separate `swe-real-images.yml` workflow consumes the pinned inventory artifact and inspects real upstream images on disposable GitHub-hosted runners. It tests exact base identity and tool availability without running repository code. It is not the final 105-case verification workflow; reviewed recipes and base/reference controls are still mandatory. The pinned inventory artifact expires after seven days; generate and explicitly bind a replacement before reuse.
+
+
+### Explicit functional ownership recovery
+
+Inspect the pending journal from the repository root (no changes are made):
+
+    python quality/recover_functional.py --campaign swe-preparation
+
+For direct adaptive functional evaluation, use campaign `functional-standalone`; for a private campaign, use its exact 64-character campaign identity. Stop the original parent and child, review the exact labeled containers, and manually remove only confirmed owned containers if necessary. Once the same Docker engine reports zero containers, repeat with the exact JournalSha256 printed by inspection:
+
+    python quality/recover_functional.py --campaign swe-preparation --clear-sha256 <JournalSha256> --confirm-stopped
+
+Both benchmark locks, the same engine, zero session containers, and exact journal identity are mandatory. The original bytes are archived under their SHA-256 before the active record is cleared. This tool does not stop Ollama, remove containers, or clear performance runner ownership. Physical Windows/Docker Desktop recovery still requires homologation.
