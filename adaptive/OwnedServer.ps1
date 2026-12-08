@@ -345,7 +345,11 @@ function Start-AdaptiveOwnedServerAttempt {
         }
         $child=Read-AdaptiveStageJson $childPath
         if ($child.Nonce -cne $nonce -or $child.Pid -le 0) {throw 'SERVER: invalid child receipt.'}
-        $session.Process=Get-Process -Id $child.Pid -ErrorAction Stop
+        # A bind collision can make the child exit before its receipt is
+        # consumed. Missing/exited child is a startup failure only; never
+        # retry a live PID with mismatched creation/executable/job identity.
+        $session.Process=Get-Process -Id $child.Pid -ErrorAction SilentlyContinue
+        if (!$session.Process -or $session.Process.HasExited){throw 'SERVER: child startup failed.'}
         Assert-AdaptiveOwnedChildIdentity $session.Job $session.Process $child $exe $hash
         $session.StartedUtc=$session.Process.StartTime.ToUniversalTime().ToString('o')
         if ($StartupObserver){$null=& $StartupObserver 'CHILD_IDENTIFIED' $session}
@@ -436,7 +440,7 @@ function Test-AdaptiveOwnedRestartFailure {
         return $false
     } catch {
         if ($_.Exception.Message -ceq 'HTTP_TIMEOUT: bounded request timed out.'){
-            Assert-AdaptiveOwnedServer $Session
+            try {Assert-AdaptiveOwnedServer $Session} catch {return (Test-AdaptiveOwnedExitFailure $Session $_.Exception.Message)}
             return ([long](& $FreeBytes) -ge (Get-AdaptivePolicy).ReserveRamBytes)
         }
         return (Test-AdaptiveOwnedExitFailure $Session $_.Exception.Message)

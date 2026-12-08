@@ -137,7 +137,7 @@ jobs:
               if (Test-Path -LiteralPath (Join-Path $root $unexpected)){throw "No-Docker mode unexpectedly prepared $unexpected"}
             }
           } finally {$env:PATH=$savedPath}
-      - name: Run real CPU cache transition and abrupt owned-process recovery
+      - name: Run real CPU cache transition and owned-server resilience scenarios
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'

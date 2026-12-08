@@ -401,6 +401,41 @@ public static class AdaptiveHostedFault {
         Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
         Write-Host "REAL_CI: startup crash $startupPhase recovered, exact receipt preserved."
     }
+    # Real port race: a foreign fixture binds the selected port after
+    # selection, before the production wrapper is even launched.
+    $raceState=@{Listener=$null;Port=0;Attempts=0}
+    $raceServer=$null
+    try {
+        $raceObserver={param($phase,$owned)
+            if ($phase -cne 'START_INTENT'){return}
+            $raceState.Attempts++
+            if ($raceState.Attempts -ne 1){return}
+            $raceState.Port=$owned.Port
+            $raceState.Listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$owned.Port)
+            $raceState.Listener.ExclusiveAddressUse=$true
+            $raceState.Listener.Start()
+        }
+        $raceServer=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe ([datetime]::UtcNow.AddMinutes(4)) -Cache $cache -Port 11435 -StartupObserver $raceObserver
+        if ($raceState.Attempts -ne 2 -or !$raceState.Listener -or $raceServer.Port -eq $raceState.Port){throw 'REAL_CI: actual bind race did not retry on a fresh port.'}
+        $raceForeign=@(Get-AdaptivePrivatePortListeners $raceState.Port)
+        if ($raceForeign.Count -ne 1 -or $raceForeign[0].OwningProcess -ne $PID){throw 'REAL_CI: race fixture was not preserved.'}
+        Assert-AdaptiveOwnedServer $raceServer
+        $recoveryResults.BindRace=@{Attempts=$raceState.Attempts;ForeignPort=$raceState.Port;RecoveredPort=$raceServer.Port;ForeignPreserved=$true}
+    } finally {
+        try {if ($raceServer){Stop-AdaptiveOwnedServer $raceServer}}
+        finally {if ($raceState.Listener){$raceState.Listener.Stop()}}
+    }
+    if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: bind race recovery not offline.'}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
+    Write-Host 'REAL_CI: real bind race recovered on another port, foreign fixture preserved.'
+    $beforeMissing=@(Get-ChildItem -LiteralPath (Join-Path $root 'owned-server-logs') -Directory).Count
+    $missingRejected=$false
+    try {
+        $unexpected=Start-AdaptiveOwnedServer $root $manifest.Digest $protected (Join-Path $root 'missing-ollama/ollama.exe') ([datetime]::UtcNow.AddMinutes(2)) -Cache $cache
+        Stop-AdaptiveOwnedServer $unexpected
+    } catch {$missingRejected=$true}
+    if (!$missingRejected -or @(Get-ChildItem -LiteralPath (Join-Path $root 'owned-server-logs') -Directory).Count -ne $beforeMissing){throw 'REAL_CI: missing executable not rejected before launch.'}
+    $recoveryResults.MissingExecutableRejected=$true
     $faultResults=[Collections.Generic.List[object]]::new()
     foreach($faultKind in @('MID_STREAM_EXIT','HUNG_SERVER')){
         $faultState=@{Session=$null;Restarts=0;Injected=$false;ObservedFirstText=$false}

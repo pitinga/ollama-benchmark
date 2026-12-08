@@ -80,7 +80,7 @@ try {
         # live Ollama must not authorize clearing ambiguous older journals.
         $proofRoot=Join-Path $root 'stopped-proof'
         $proofLayout=Get-AdaptivePrivateStoreLayout $proofRoot $digest
-        $proofIdentity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';ManifestDigest=$digest;ModelsDirectory=$proofLayout.ModelsDirectory
+        $proofIdentity=[ordered]@{Protocol='3.8';Hardware=@{CPU='fixture'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};Mode='PRIVATE_STAGED_MODEL_PILOT';ManifestDigest=$digest;ModelsDirectory=$proofLayout.ModelsDirectory
             RuntimeProfile=@{Mode='PRIVATE_STAGED_MODEL_PILOT';RequestedKvCache='q8_0';ExecutableSha256=('a'*64)}}
         $proofStore=New-AdaptiveCampaignStore $proofRoot $proofIdentity
         $proofDir=Join-Path $proofRoot "owned-server-logs/$nonce"
