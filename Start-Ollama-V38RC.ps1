@@ -27,18 +27,14 @@ if (!$protected){$protected=[Environment]::GetEnvironmentVariable('OLLAMA_MODELS
 if (!$protected){$protected=Join-Path $HOME '.ollama/models'}
 $protected=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($protected))
 $null=Assert-AdaptiveSeparateStorePath $stateRoot $protected
-Assert-AdaptiveNoOutstandingOwnership $stateRoot
-if (!$CheckOnly -and [IO.Directory]::Exists((Join-Path $stateRoot 'owned-server-logs'))){
-    $recoveryLocks=Enter-AdaptiveCampaignLocks $StateParent
-    try {Repair-AdaptiveOfflineServerReceipts $stateRoot} finally {foreach($recoveryLock in $recoveryLocks){$recoveryLock.Dispose()}}
-}
-if (@(Get-AdaptivePrivatePortListeners 11435).Count){throw 'RC: private port 11435 is already in use; no process will be stopped.'}
+if ($CheckOnly){Assert-AdaptiveNoOutstandingOwnership $stateRoot}
+if (@(Get-AdaptivePrivatePortListeners 11435).Count){Write-Host '[SERVER] Preferred private port occupied; execution will select an alternative without stopping the listener.'}
 $policy=Get-AdaptivePolicy
 $freeRam=Get-AdaptivePhysicalFreeBytes
 $freeDisk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($stateRoot)).AvailableFreeSpace
 if ($freeRam -lt $policy.ReserveRamBytes){throw 'RC: physical RAM reserve not available.'}
 if ($freeDisk -lt [math]::Max($policy.ModelDiskReserveBytes,$policy.ReportDiskReserveBytes)){throw 'RC: disk reserve not available.'}
-if ([IO.Directory]::Exists($stateRoot)){
+if ($CheckOnly -and [IO.Directory]::Exists($stateRoot)){
     # Inspect existing session receipts without attempting to clear them.
     $logs=Assert-AdaptiveStagePath (Join-Path $stateRoot 'owned-server-logs') -MayNotExist
     if ([IO.Directory]::Exists($logs)){

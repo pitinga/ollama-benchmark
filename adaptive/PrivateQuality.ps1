@@ -117,7 +117,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false;FunctionalAdmission=$functionalAdmission}
     }
     Assert-AdaptiveNoOutstandingOwnership $Root
-    $offline={param($models) Test-AdaptivePrivatePilotOffline $Root $Port}
+    $offline={param($models) Test-AdaptivePrivatePilotOffline $Root $Port -IgnorePreferredListener}
     if (!(& $offline $null)) {throw 'QUALITY: prior private server unresolved.'}
     $externalPair=$null
     if ($Node.Review.Method -ceq 'BOUNDED_EXTERNAL_DRAFT_REVIEW_V1'){
@@ -152,7 +152,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
                 ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
             Get-AdaptiveHardwareAdmission $candidate $inventory $buffer
         }
-        $qualityJournal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $qualityStore $state $candidate $probe}
+        $qualityJournal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $qualityStore $state $candidate $probe -SessionNonce $session.Nonce}
         $qualityProfileStart={param($candidate,$probe) New-AdaptiveLogCursor $session}
         $qualityProfileVerify={
             param($candidate,$probe,$cursor)

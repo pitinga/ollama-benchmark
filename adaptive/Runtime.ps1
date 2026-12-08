@@ -71,7 +71,7 @@ function Invoke-AdaptiveRuntimeProbe {
     if ($Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or
         $Candidate.TextGeneration -ne $true -or !(ConvertTo-AdaptiveDigest $Candidate.Digest) -or
         $Candidate.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {throw 'ADMISSION: exact local installed model required.'}
-    if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60)) {throw 'TIME_BUDGET: reserve cleanup time.'}
+    if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60)) {return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='TIME_DEFERRED';Samples=@();Stable=$false;RetrievalPassed=$false}}
     $stats=@{Minimum=[long]::MaxValue}
     $guard={
         $free=[long](& $FreeBytes)
@@ -98,7 +98,7 @@ function Invoke-AdaptiveRuntimeProbe {
     if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
     $samples=[Collections.Generic.List[object]]::new()
     $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
-    $profileCursor=$null;$effectiveProfile=$null
+    $profileCursor=$null;$effectiveProfile=$null;$placementRejected=$false
     try {
         & $reserve
         if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
@@ -232,10 +232,14 @@ function Invoke-AdaptiveRuntimeProbe {
             $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
             if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during retrieval.'}
         }
-    } catch {$failure=$_} finally {
+    } catch {
+        $failure=$_
+        $placementRejected=($owned -and $failure.Exception.Message -ceq 'PROFILE: requested CPU/GPU placement not respected.')
+    } finally {
         if ($owned) {
-            # Cleanup outside the work deadline; transport failure always
-            # stops this session even if the running inventory becomes empty.
+            # Only the exact recoverable placement mismatch may continue.
+            # All other errors retain the unresolved ownership safety gate.
+            try {
             $cleanupDeadline=[datetime]::UtcNow.AddSeconds(30)
             $running=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 10 $cleanupDeadline $null) $Candidate
             if ($running) {$null=& $Request '/api/generate' @{model=$Candidate.Name;prompt='';keep_alive=0;stream=$false} 15 $cleanupDeadline $null}
@@ -245,9 +249,17 @@ function Invoke-AdaptiveRuntimeProbe {
                 Start-Sleep -Milliseconds 250
             } while ([datetime]::UtcNow -lt $cleanupDeadline)
             if ($running -or [long](& $FreeBytes) -lt $policy.ReserveRamBytes) {throw 'CLEANUP: unload or RAM recovery unverified; preserve ownership journal.'}
-            if (!$failure) {$null=& $Journal 'CLEARED' $Candidate $Probe}
+            if (!$failure -or $placementRejected) {$null=& $Journal 'CLEARED' $Candidate $Probe}
             else {$null=& $Journal 'REVIEW_REQUIRED' $Candidate $Probe}
+            } catch {
+                if ($failure){throw "RUNTIME: $($failure.Exception.Message); cleanup failed: $($_.Exception.Message)"}
+                throw
+            }
         }
+    }
+    if ($placementRejected){
+        Write-Warning "[PROFILE] $($Probe.Id): requested CPU/GPU placement not respected; verified idle, skipping configuration."
+        return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Reason='PLACEMENT_NOT_HONORED';Samples=@();Stable=$false;RetrievalPassed=$false;RuntimeGpuBytes=$allocation.size_vram;RuntimeBytes=$allocation.size}
     }
     if ($failure) {throw $failure}
     if (@($samples|Where-Object Status -ne 'OK').Count) {$status='INVALID_SAMPLE'}

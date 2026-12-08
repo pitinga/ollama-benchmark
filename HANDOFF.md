@@ -27,6 +27,10 @@ Hosted real workflow now runs the exact built portable PS1 with -Hours 0.2, live
 
 [Comparative audit and regression ledger](docs/V3.8-STABILIZATION-PHASE1-AUDIT.md) and [ADR-0001](docs/adr/adr-0001-operational-orchestrator.md) delivered. Latest code CI 900a81c: PowerShell PASS, actual portable E2E FAIL on hybrid placement mismatch after six valid samples; root causal path mapped. E01/E02 analysis complete, no runtime changes or homologation; E03/E04 next with narrow E05/E08 placement regression as blocking dependency. E03–E15 open; all test/release gates remain pending. No new CI or soak dispatched. Branch-protection API inaccessible (403).
 
+## Phase 2 E03/E04 initial implementation
+
+Implemented bounded preferred-port search, owned-server startup retry after confirmed cleanup, recovery under queue locks and nonce-bound private probe recovery (legacy ambiguous journals and live foreign processes fail closed), exact placement-only error isolation after verified unload, no forced hybrid after confirmed auto CPU allocation, deadline deferral. Added targeted regression tests and broadened real CI dependency filters. Keep existing model and data safety; no global kill. No Windows/PowerShell runtime available locally; CI required. Still pending: real forced interruption/restart, port bind race handling, restart during inference, recovery with unrelated active desktop, full lifecycle and E12 aggregate proof. E03/E04 not homologated. No soak or release.
+
 ## Mandatory development cycle and CI policy — 2026-12-07
 
 The owner approved the global policy in `pitinga/pitinga-development` (docs/CI-DEVELOPMENT-CYCLES.md). **Do not write each intermediate edit to the integration PR.** Work on `work/v3.8-adaptive` (no automatic push workflows, no PR), from the current PR head; prefer an atomic multi-file commit or batch intermediate commits there, run available local checks, review the full diff, and publish exactly once by fast-forward to `feature/v3.8-adaptive` (draft PR #3). Never force-push or overwrite another agent's changes. Recheck heads and workflow definitions before every cycle.

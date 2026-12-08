@@ -72,16 +72,18 @@ function New-AdaptiveCampaignStore {
     [pscustomobject]@{Directory=$directory;IdentityHash=$hash;Journal=$journal}
 }
 function Set-AdaptiveOwnershipJournal {
-    param($Store,[ValidateSet('OWNED_INTENT','CLEARED','REVIEW_REQUIRED')][string]$State,$Candidate,$Probe)
+    param($Store,[ValidateSet('OWNED_INTENT','CLEARED','REVIEW_REQUIRED')][string]$State,$Candidate,$Probe,[string]$SessionNonce)
     $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
     if (!$digest) {throw 'OWNERSHIP: invalid candidate digest.'}
+    if ($SessionNonce -and $SessionNonce -cnotmatch '^[a-f0-9]{32}$'){throw 'OWNERSHIP: invalid server session nonce.'}
     if ([IO.File]::Exists($Store.Journal)) {
         $previous=ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $Store.Journal -Raw)
         if ($previous.Campaign -cne $Store.IdentityHash -or $previous.State -cnotin @('CLEARED','OWNED_INTENT')) {throw 'OWNERSHIP: journal requires review.'}
         if ($State -eq 'OWNED_INTENT' -and $previous.State -ne 'CLEARED') {throw 'OWNERSHIP: outstanding prior intent.'}
-        if ($State -ne 'OWNED_INTENT' -and ($previous.State -ne 'OWNED_INTENT' -or $previous.Model -cne $Candidate.Name -or $previous.Digest -cne $digest -or $previous.Probe -cne $Probe.Id)) {throw 'OWNERSHIP: journal identity mismatch.'}
+        if ($State -ne 'OWNED_INTENT' -and ($previous.State -ne 'OWNED_INTENT' -or $previous.Model -cne $Candidate.Name -or $previous.Digest -cne $digest -or $previous.Probe -cne $Probe.Id -or ([string]$previous.SessionNonce -cne [string]$SessionNonce))) {throw 'OWNERSHIP: journal identity mismatch.'}
     } elseif ($State -ne 'OWNED_INTENT') {throw 'OWNERSHIP: missing intent.'}
     $record=[ordered]@{Campaign=$Store.IdentityHash;State=$State;Model=$Candidate.Name;Digest=$digest;Probe=$Probe.Id;Utc=[datetime]::UtcNow.ToString('o')}
+    if ($SessionNonce){$record.SessionNonce=$SessionNonce}
     Write-AdaptiveAtomicBytes $Store.Journal (Get-AdaptiveJsonBytes $record) -Replace
 }
 function Get-AdaptiveProbeCheckpointIdentity {

@@ -152,6 +152,8 @@ function Invoke-AdaptiveModelQualification {
             $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
+            if ($probe.Gpu -eq -1 -and $row.Decision.RateEvidenceValid -and $null -ne $row.Measurement.RuntimeGpuBytes -and
+                $row.Measurement.RuntimeGpuBytes -eq 0){$GpuAvailable=$false}
         }
         $attempts=0
         $stagnation=@{}
@@ -163,6 +165,8 @@ function Invoke-AdaptiveModelQualification {
         $levers=@('threads-auto','gpu-hybrid-mid','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')
         if ($EnableVerifiedMMap) {$levers=@('threads-auto','gpu-hybrid-mid','mmap-toggle','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')}
         foreach ($lever in $levers) {
+            if (@($rows|Where-Object {$_.Measurement.Status -ceq 'TIME_DEFERRED'}).Count){break}
+            if (!$GpuAvailable -and $lever -in @('gpu-hybrid-mid','gpu-hybrid-high','gpu-auto')){continue}
             $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
             $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
             $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $policy.PruneBelowTokensPerSecond)
@@ -202,6 +206,7 @@ function Invoke-AdaptiveModelQualification {
             $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline $externalDraft
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
+            if ($probe.Gpu -gt 0 -and $row.Measurement.Reason -ceq 'PLACEMENT_NOT_HONORED'){$GpuAvailable=$false}
             $observation=Get-AdaptiveMarginalObservation $best $row $group
             if ($null -ne $observation) {
                 if ($observation.Stagnant) {$stagnation[$observation.Key]=1+[int]$stagnation[$observation.Key]}
@@ -212,7 +217,7 @@ function Invoke-AdaptiveModelQualification {
         # Keep the original tuning budget (three slots reserved for MTP).
         # Reset to explicit 0 at the next rung; re-evaluate independently.
         $speculative=[Collections.Generic.List[object]]::new()
-        if ($EnableVerifiedDraft) {
+        if ($EnableVerifiedDraft -and !@($rows|Where-Object {$_.Measurement.Status -ceq 'TIME_DEFERRED'}).Count) {
             $reference=Select-AdaptiveResourceAwareBest $rows.ToArray()
             if (!$rungDraftCapable) {$skipped.Add(@{Lever='draft';Reason=if($externalDraft){'DRAFT_CONTEXT_LIMIT'}else{'NO_VERIFIED_EMBEDDED_MTP'};Reference=$reference.Probe.Id})}
             elseif (!$reference.Decision.RateEvidenceValid -or $reference.Decision.MaximumRate -lt $policy.PruneBelowTokensPerSecond){
@@ -261,6 +266,7 @@ function Invoke-AdaptiveModelQualification {
             $result.QualitySettings=$best.Probe
         }
         $previous=$best
+        if (@($rows|Where-Object {$_.Measurement.Status -ceq 'TIME_DEFERRED'}).Count){$result.StopReason='TIME_DEFERRED';break}
     }
     $result.Probes=@($all.ToArray()|ForEach-Object {$_.Probe})
     $result.Measurements=@($all.ToArray()|ForEach-Object {$_.Measurement})

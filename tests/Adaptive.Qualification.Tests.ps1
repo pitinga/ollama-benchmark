@@ -78,6 +78,16 @@ $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
 }
 Assert-Equal $d.MaximumQualifiedContext 2048 'short actual workload invalid'
 Assert-Equal $d.QualityEligible $false 'no short input quality'
+# A display adapter hint does not establish actual GPU allocation.
+$d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {
+    param($candidate,$probe)
+    if($probe.Gpu -gt 0){throw 'forced GPU must not be scheduled after auto CPU evidence'}
+    $m=New-TestMeasurement $probe 12
+    $m.RuntimeGpuBytes=0L
+    $m
+}
+Assert-Equal $d.MaximumQualifiedContext 65536 'CPU path progresses after auto GPU allocates zero'
+Assert-Equal (@($d.Probes|Where-Object {$_.Gpu -gt 0}).Count) 0 'no forced hybrid without observed GPU allocation'
 # Explicit comparable measurements allow skipping only stagnant lever groups.
 $c.MaxContext=2048
 $d=Invoke-AdaptiveModelQualification $c 12 -GpuAvailable -Measure {

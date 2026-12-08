@@ -29,8 +29,10 @@ if ($AutoReview -and ($ReviewPath -or $ReviewSha256)){throw 'QUEUE: choose autom
 if (!$AutoReview -and (!$ReviewPath -or !$ReviewSha256)){throw 'QUEUE: explicit review or -AutoReview required.'}
 $locks=Enter-AdaptiveCampaignLocks $StateParent
 try {
+    Repair-AdaptiveOfflineServerReceipts $root
+    Repair-AdaptiveOfflineProbeJournals $root
     Assert-AdaptiveNoOutstandingOwnership $root
-    $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}
+    $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port -IgnorePreferredListener}
     if (!(& $offline $null)) {throw 'QUEUE: prior server or listener requires review.'}
     $exe=Assert-AdaptiveStagePath $OllamaExecutable
     if ([IO.Path]::GetFileName($exe) -ine 'ollama.exe') {throw 'QUEUE: exact Ollama executable required.'}
@@ -67,7 +69,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $sources+=@([ordered]@{Name='license-references';Hash=(Get-AdaptiveLicenseReferenceIdentity)})
     $identity=[ordered]@{Schema=1;Protocol='3.8';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
         ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');Port=$Port
+        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
         ProtectedModelsDirectory=$ProtectedModelsDirectory;Workload=(Get-AdaptivePolicy)}
     $identityBytes=Get-AdaptiveJsonBytes $identity
     $queueId=Get-AdaptiveSha256 $identityBytes

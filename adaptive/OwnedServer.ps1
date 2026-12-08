@@ -11,6 +11,24 @@ function Get-AdaptivePrivatePortListeners {
     # Get-NetTCPConnection failure.
     @(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object LocalPort -eq $Port)
 }
+# Choose a preferred free port without ever connecting to or stopping another
+# service. The probe is not a reservation: recheck at actual process launch.
+function Select-AdaptivePrivatePort {
+    param([ValidateRange(11435,65535)][int]$Preferred=11435,
+        [scriptblock]$CanBind={
+            param($candidatePort)
+            if (@(Get-AdaptivePrivatePortListeners $candidatePort).Count){return $false}
+            $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$candidatePort)
+            try {$listener.ExclusiveAddressUse=$true;$listener.Start();return $true}
+            catch [Net.Sockets.SocketException] {return $false}
+            finally {$listener.Stop()}
+        })
+    for($offset=0;$offset -lt 32;$offset++){
+        $candidatePort=11435+(($Preferred-11435+$offset)%(65536-11435))
+        if (& $CanBind $candidatePort){return $candidatePort}
+    }
+    throw 'SERVER: no available private port in bounded search; no foreign process stopped.'
+}
 function Assert-AdaptiveOwnedChildIdentity {
     param($Job,[Diagnostics.Process]$Process,$Receipt,[string]$Executable,[string]$ExecutableSha256)
     if (!$Process -or $Process.HasExited -or !$Job.Contains($Process)) {throw 'SERVER: child job membership mismatch.'}
@@ -104,6 +122,7 @@ function Repair-AdaptiveOfflineServerReceipts {
                 }
             }
             if ($record.Pid -and @($processes|Where-Object ProcessId -eq $record.Pid).Count){throw 'RECOVERY: recorded PID still exists.'}
+            if ($record.WrapperPid -and @($processes|Where-Object ProcessId -eq $record.WrapperPid).Count){throw 'RECOVERY: recorded wrapper PID still exists.'}
             if (@(Get-AdaptivePrivatePortListeners $record.Port).Count){throw 'RECOVERY: listener appeared; retry safely.'}
             $archive=Assert-AdaptiveStagePath (Join-Path $BenchmarkRoot 'recovered-server-logs') -MayNotExist
             $null=[IO.Directory]::CreateDirectory($archive)
@@ -112,6 +131,69 @@ function Repair-AdaptiveOfflineServerReceipts {
             Write-Host "[RECOVERY] Archived offline private session $nonce; original evidence preserved."
         }
     } finally {$lease.Dispose()}
+}
+# Caller holds both campaign locks. Only private digest-bound inference
+# journals can be reconciled here; Docker journals require independent proof.
+function Repair-AdaptiveOfflineProbeJournals {
+    param([Parameter(Mandatory)][string]$BenchmarkRoot)
+    if (![IO.Directory]::Exists($BenchmarkRoot)){return}
+    $pending=@(foreach($dir in Get-ChildItem -LiteralPath $BenchmarkRoot -Directory){
+        $functional=Join-Path $dir.FullName 'functional-ownership.json'
+        if ([IO.File]::Exists($functional)){
+            $record=Read-AdaptiveStageJson (Assert-AdaptiveStagePath $functional)
+            if ($record.Campaign -cne $dir.Name -or $record.State -cne 'CLEARED'){throw 'RECOVERY: unresolved functional ownership; explicit review required.'}
+        }
+        $path=Join-Path $dir.FullName 'ownership.json'
+        if ([IO.File]::Exists($path)){
+            $record=Read-AdaptiveStageJson (Assert-AdaptiveStagePath $path)
+            if ($record.Campaign -cne $dir.Name){throw 'RECOVERY: probe journal identity mismatch.'}
+            if ($record.State -cne 'CLEARED'){@{Directory=$dir.FullName;Campaign=$dir.Name;Path=$path;Record=$record}}
+        }
+    })
+    if (!$pending.Count){return}
+    if (!(Test-AdaptivePrivatePilotOffline $BenchmarkRoot 11435 -IgnorePreferredListener)){throw 'RECOVERY: server not proven offline.'}
+    $processes=@(Get-CimInstance Win32_Process -ErrorAction Stop)
+    if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
+        throw 'RECOVERY: cannot prove prior private runner offline while Ollama/wrapper processes exist; no process stopped.'
+    }
+    foreach($item in $pending){
+        $record=$item.Record
+        if ($item.Campaign -cnotmatch '^[a-f0-9]{64}$' -or $record.State -cnotin @('OWNED_INTENT','REVIEW_REQUIRED') -or
+            $record.Model -cne 'benchmark-model:latest' -or !$record.Probe -or !(ConvertTo-AdaptiveDigest $record.Digest)){
+            throw 'RECOVERY: unsupported probe journal; explicit review required.'
+        }
+        $identityPath=Assert-AdaptiveStagePath (Join-Path $item.Directory 'identity.json')
+        if ((Get-FileHash -LiteralPath $identityPath -Algorithm SHA256).Hash -ine $item.Campaign){throw 'RECOVERY: campaign identity hash mismatch.'}
+        $identity=Read-AdaptiveStageJson $identityPath
+        $layout=Get-AdaptivePrivateStoreLayout $BenchmarkRoot $record.Digest
+        if ($identity.Protocol -cne '3.8' -or $identity.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT' -or
+            $identity.RuntimeProfile.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT' -or $identity.ManifestDigest -cne $record.Digest -or
+            $identity.ModelsDirectory -ine $layout.ModelsDirectory -or $identity.RuntimeProfile.RequestedKvCache -cnotin @('q8_0','q4_0')){
+            throw 'RECOVERY: journal is not a verified private campaign.'
+        }
+        # New journals carry the exact session nonce. Legacy receipts are
+        # intentionally not auto-cleared without this binding.
+        if ($record.SessionNonce -cnotmatch '^[a-f0-9]{32}$'){throw 'RECOVERY: legacy probe journal has no exact session binding; explicit review required.'}
+        $matches=@(foreach($folder in @('owned-server-logs','recovered-server-logs')){
+            $receiptPath=Join-Path $BenchmarkRoot "$folder/$($record.SessionNonce)/session.json"
+            if ([IO.File]::Exists($receiptPath)){
+                $receipt=Read-AdaptiveStageJson (Assert-AdaptiveStagePath $receiptPath)
+                if ($receipt.Schema -eq 1 -and $receipt.ManifestDigest -ceq $record.Digest -and
+                    $receipt.Cache -ceq $identity.RuntimeProfile.RequestedKvCache -and
+                    $receipt.State -cin @('STOPPED','START_INTENT','RUNNING_VERIFIED_INVENTORY') -and
+                    ($folder -ceq 'recovered-server-logs' -or $receipt.State -ceq 'STOPPED') -and
+                    $receipt.Port -ge 11435 -and $receipt.Port -le 65535 -and !@(Get-AdaptivePrivatePortListeners $receipt.Port).Count){$receiptPath}
+            }
+        })
+        if ($matches.Count -ne 1){throw 'RECOVERY: exact offline server evidence missing.'}
+        $raw=[IO.File]::ReadAllBytes($item.Path)
+        $archive=Join-Path $item.Directory "recovered-ownership-$(Get-AdaptiveSha256 $raw).json"
+        if (![IO.File]::Exists($archive)){Write-AdaptiveAtomicBytes $archive $raw}
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine (Get-AdaptiveSha256 $raw)){throw 'RECOVERY: archived evidence changed.'}
+        $record.State='CLEARED';$record.RecoveredUtc=[datetime]::UtcNow.ToString('o');$record.RecoveryEvidenceSha256=(Get-FileHash -LiteralPath $matches[0] -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-AdaptiveAtomicBytes $item.Path (Get-AdaptiveJsonBytes $record) -Replace
+        Write-Host "[RECOVERY] Reconciled offline private probe $($record.Probe); original journal preserved."
+    }
 }
 function Stop-AdaptiveOwnedServer {
     param([Parameter(Mandatory)]$Session)
@@ -138,7 +220,7 @@ function Stop-AdaptiveOwnedServer {
         if ($Session.Lease) {$Session.Lease.Dispose()}
     }
 }
-function Start-AdaptiveOwnedServer {
+function Start-AdaptiveOwnedServerAttempt {
     param([Parameter(Mandatory)][string]$BenchmarkRoot,[Parameter(Mandatory)][string]$ManifestDigest,
         [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
@@ -159,7 +241,8 @@ function Start-AdaptiveOwnedServer {
     $assigned=$false
     try {
         if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes) {throw 'SERVER: startup resource/deadline gate.'}
-        if (@(Get-AdaptivePrivatePortListeners $Port).Count) {throw 'SERVER: requested port already occupied; no existing server will be stopped.'}
+        $Port=Select-AdaptivePrivatePort $Port
+        Write-Host "[SERVER] Starting owned Ollama on loopback port $Port | KV $Cache"
         $stage=Join-Path $root "download-staging/$digest"
         $manifest=Get-AdaptiveStageOwnership $stage $digest
         if (!$manifest) {throw 'SERVER: missing stage ownership.'}
@@ -209,6 +292,9 @@ function Start-AdaptiveOwnedServer {
         # Wrapper is gated; if job assignment fails it never starts Ollama.
         $session.Job.Assign($session.Wrapper);$assigned=$true
         $session.Port=$Port
+        $session.Nonce=$nonce
+        # Record the gated wrapper identity before granting permission to launch.
+        Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='START_INTENT';ManifestDigest=$digest;Cache=$Cache;Port=$Port;ExecutableSha256=$hash;WrapperPid=$session.Wrapper.Id;WrapperStartedUtcTicks=$session.Wrapper.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture)}) -Replace
         Write-AdaptiveAtomicBytes (Join-Path $directory 'launch.gate') ([Text.Encoding]::UTF8.GetBytes($nonce))
         $until=[datetime]::UtcNow.AddSeconds(45)
         $childPath=Join-Path $directory 'child.json'
@@ -240,14 +326,17 @@ function Start-AdaptiveOwnedServer {
         $running=(Invoke-AdaptiveOwnedServerRequest $session '/api/ps' $null 15 $DeadlineUtc $startupGuard).Data.models
         if (($running -isnot [array] -and $running -isnot [Collections.IList]) -or $running.Count) {throw 'SERVER: private server not idle.'}
         $session.Version=$version;$session.ExecutableSha256=$hash;$session.ModelsDirectory=$layout.ModelsDirectory
+        Write-Host "[SERVER] Verified Ollama $version, private inventory and idle state on port $Port"
         $session.ModelName=$layout.ModelName;$session.Show=$show;$session.RequestedKvCache=$Cache
-        Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='RUNNING_VERIFIED_INVENTORY';ManifestDigest=$digest;Cache=$Cache;Port=$Port;Pid=$session.Process.Id;StartedUtc=$session.StartedUtc;ExecutableSha256=$hash;OllamaVersion=$version}) -Replace
+        Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='RUNNING_VERIFIED_INVENTORY';ManifestDigest=$digest;Cache=$Cache;Port=$Port;Pid=$session.Process.Id;StartedUtc=$session.StartedUtc;WrapperPid=$session.Wrapper.Id;WrapperStartedUtcTicks=$session.Wrapper.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture);ExecutableSha256=$hash;OllamaVersion=$version}) -Replace
         $session
     } catch {
         # If assignment failed, the gate has not been written. Only this
         # exact wrapper may be stopped; never touch a foreign listener.
-        if (!$assigned -and $session.Wrapper -and !$session.Wrapper.HasExited) {$session.Wrapper.Kill()}
         $startupError=$_
+        if (!$assigned -and $session.Wrapper -and !$session.Wrapper.HasExited) {
+            try {$session.Wrapper.Kill()} catch {throw "SERVER: startup failed: $($startupError.Exception.Message); gated wrapper cleanup failed: $($_.Exception.Message)"}
+        }
         try {Stop-AdaptiveOwnedServer $session} catch {
             throw "SERVER: startup failed: $($startupError.Exception.Message); cleanup failed: $($_.Exception.Message)"
         }
@@ -256,12 +345,31 @@ function Start-AdaptiveOwnedServer {
 }
 
 
+# Retry only exact startup failures after the attempt has verified its own
+# cleanup. Identity, resource and integrity errors never enter this retry.
+function Start-AdaptiveOwnedServer {
+    param([Parameter(Mandatory)][string]$BenchmarkRoot,[Parameter(Mandatory)][string]$ManifestDigest,
+        [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
+        [Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair)
+    for($attempt=1;$attempt -le 2;$attempt++){
+        try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair)}
+        catch {
+            if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.') -or
+                $DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or
+                !(Test-AdaptivePrivatePilotOffline $BenchmarkRoot $Port -IgnorePreferredListener)){throw}
+            Write-Warning "[SERVER] Startup attempt $attempt failed after verified cleanup; retrying once."
+            Start-Sleep -Seconds 2
+        }
+    }
+}
 # A conservative offline assertion for the explicit single-model pilot.
 # The caller holds both outer campaign locks. An unresolved server receipt
 # requires review; do not infer that the store is safe from a free port alone.
 function Test-AdaptivePrivatePilotOffline {
-    param([string]$BenchmarkRoot,[int]$Port)
-    if (@(Get-AdaptivePrivatePortListeners $Port).Count) {return $false}
+    param([string]$BenchmarkRoot,[int]$Port,[switch]$IgnorePreferredListener)
+    if (!$IgnorePreferredListener -and @(Get-AdaptivePrivatePortListeners $Port).Count) {return $false}
     $leasePath=Assert-AdaptiveStagePath (Join-Path $BenchmarkRoot 'owned-server.lock') -MayNotExist
     $lease=$null
     try {

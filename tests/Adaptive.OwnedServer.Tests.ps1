@@ -13,6 +13,9 @@ try {
     Assert-Equal $profile.OLLAMA_NO_CLOUD '1' 'cloud disabled'
     Assert-Equal $profile.OLLAMA_IGPU_ENABLE '1' 'integrated GPU explicitly enabled'
     Assert-Equal $profile.OLLAMA_VULKAN '1' 'Vulkan explicitly enabled'
+    Assert-Equal (Select-AdaptivePrivatePort 11435 -CanBind {param($p);$p -eq 11436}) 11436 'foreign preferred listener selects alternative'
+    Assert-Equal (Select-AdaptivePrivatePort 65535 -CanBind {param($p);$p -eq 11435}) 11435 'bounded port search wraps'
+    Assert-Throws {Select-AdaptivePrivatePort 11435 -CanBind {$false}} 'no port never stops another service'
     & {
         $script:releasePolls=0
         function Get-AdaptivePrivatePortListeners {param($Port);$script:releasePolls++;if($script:releasePolls -le 2){@{OwningProcess=123}}}
@@ -35,6 +38,17 @@ try {
         function Get-CimInstance {param($ClassName);@{Name='ollama.exe';ProcessId=123}}
         Assert-Throws {Repair-AdaptiveOfflineServerReceipts $root} 'active Ollama blocks recovery'
         Assert-Equal (Test-Path $receipt) $true 'unresolved receipt preserved'
+    }
+    & {
+        $script:attempts=0
+        function Start-AdaptiveOwnedServerAttempt { $script:attempts++;if($script:attempts -eq 1){throw 'SERVER: listener startup failed.'};@{Version='fixture'} }
+        function Test-AdaptivePrivatePilotOffline {param($BenchmarkRoot,$Port,[switch]$IgnorePreferredListener);$true}
+        $started=Start-AdaptiveOwnedServer $root ('b'*64) $root 'ollama.exe' ([datetime]::UtcNow.AddMinutes(3)) -FreeBytes {3GB}
+        Assert-Equal $started.Version 'fixture' 'bounded retry after clean startup failure'
+        Assert-Equal $script:attempts 2 'exactly one startup retry'
+        function Start-AdaptiveOwnedServerAttempt {$script:attempts++;throw 'SERVER: private blob changed.'}
+        Assert-Throws {Start-AdaptiveOwnedServer $root ('b'*64) $root 'ollama.exe' ([datetime]::UtcNow.AddMinutes(3)) -FreeBytes {3GB}} 'integrity error is fatal'
+        Assert-Equal $script:attempts 3 'no retry on integrity failure'
     }
     Assert-Equal $env:OLLAMA_HOST $envBefore 'parent environment unchanged'
     $digest='a'*64

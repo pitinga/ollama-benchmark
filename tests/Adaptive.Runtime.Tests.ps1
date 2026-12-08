@@ -56,6 +56,21 @@ try {Get-AdaptiveOwnedRunner @{Data=@{models=@(@{name='other';digest=('b'*64)})}
 Assert-Equal $failed $true 'foreign runner rejected'
 Assert-Equal ((Get-AdaptivePhysicalFreeBytes) -gt 0) $true 'real host RAM API'
 $script:fail=$false;$script:events.Clear()
+$p=New-AdaptiveProbe 'forced-hybrid' 12 8 4096
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'unsupported placement is isolated'
+Assert-Equal $d.Reason 'PLACEMENT_NOT_HONORED' 'specific placement reason'
+Assert-Equal $d.Samples.Count 0 'no fabricated GPU sample'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'verified unload clears placement-only failure'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).Prune $false 'unsupported placement cannot prune'
+$p=New-AdaptiveProbe 'probe' 0 8 4096
+$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'OK' 'CPU still measures after incompatible hybrid'
+$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddSeconds(15)) $admit $journal -Request {throw 'must not request'} -FreeBytes $free
+Assert-Equal $d.Status 'TIME_DEFERRED' 'deadline prevents new probe without fatal exception'
+Assert-Equal $script:events.Count 0 'deadline opens no ownership intent'
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {return 'cursor'} -ProfileVerify {return @{Status='UNVERIFIED'}}
 Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'unverified profile cannot qualify'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'unverified profile unloads without inference'

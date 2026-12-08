@@ -22,6 +22,8 @@ $digest=ConvertTo-AdaptiveDigest $ManifestDigest
 if (!$digest) {throw 'STORE: exact manifest digest required.'}
 $locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
 try {
+    Repair-AdaptiveOfflineServerReceipts $root
+    Repair-AdaptiveOfflineProbeJournals $root
     . (Join-Path $PSScriptRoot 'adaptive/PrivatePilot.ps1')
     $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $digest $ProtectedModelsDirectory $OllamaExecutable $started $deadline -Cache $Cache -Port $Port -ExportSanitized:$ExportSanitized -EvictConfirmedRejected:$EvictConfirmedRejected
     if ($out.Status -cne 'PERFORMANCE_RECORDED') {throw "PILOT: $($out.Status)"}

@@ -21,7 +21,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         $allowed+=@('Q5_K_M')
     }
     Assert-AdaptiveNoOutstandingOwnership $root
-    $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port}
+    $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port -IgnorePreferredListener}
     if (!(& $offline $null)) {throw 'SERVER: previous private server or listener requires review.'}
     $prepared=Invoke-AdaptivePrivateStorePromotion $root $digest $ProtectedModelsDirectory $deadline $offline
     if ($prepared.Status -ceq 'DISK_ADMISSION_DEFERRED') {return @{Status=$prepared.Status;ManifestDigest=$digest}}
@@ -86,7 +86,7 @@ function Invoke-AdaptivePrivatePilotLocked {
                 ModelDiskFreeBytes=$disk;ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
             Get-AdaptiveHardwareAdmission $candidate $observed $buffer
         }
-        $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $privatePilotStore $state $candidate $probe}
+        $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $privatePilotStore $state $candidate $probe -SessionNonce $privatePilotSession.Nonce}
         $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $privatePilotSession}
         $profileVerify={
             param($candidate,$probe,$cursor)
