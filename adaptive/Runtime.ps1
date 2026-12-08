@@ -128,7 +128,7 @@ function Invoke-AdaptiveRuntimeProbe {
     if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
     $samples=[Collections.Generic.List[object]]::new()
     $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
-    $profileCursor=$null;$effectiveProfile=$null;$placementRejected=$false
+    $profileCursor=$null;$effectiveProfile=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
     try {
         & $reserve
         if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
@@ -279,10 +279,12 @@ function Invoke-AdaptiveRuntimeProbe {
     } catch {
         $failure=$_
         $placementRejected=($owned -and $failure.Exception.Message -ceq 'PROFILE: requested CPU/GPU placement not respected.')
+        $generationDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=(0|[45][0-9]{2}) sha256=[a-f0-9]{64}$')
+        $timeDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cin @('TIME_BUDGET: no request time remaining.','TIME_BUDGET: campaign deadline reached.') -and [datetime]::UtcNow -ge $DeadlineUtc)
     } finally {
         if ($owned) {
-            # Only the exact recoverable placement mismatch may continue.
-            # All other errors retain the unresolved ownership safety gate.
+            # Only precisely classified recoverable errors may continue
+            # after exact identity, unload and RAM recovery are proved.
             try {
             $cleanupDeadline=[datetime]::UtcNow.AddSeconds(30)
             $running=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 10 $cleanupDeadline $null) $Candidate
@@ -293,7 +295,7 @@ function Invoke-AdaptiveRuntimeProbe {
                 Start-Sleep -Milliseconds 250
             } while ([datetime]::UtcNow -lt $cleanupDeadline)
             if ($running -or [long](& $FreeBytes) -lt $policy.ReserveRamBytes) {throw 'CLEANUP: unload or RAM recovery unverified; preserve ownership journal.'}
-            if (!$failure -or $placementRejected) {$null=& $Journal 'CLEARED' $Candidate $Probe}
+            if (!$failure -or $placementRejected -or $generationDeferred -or $timeDeferred) {$null=& $Journal 'CLEARED' $Candidate $Probe}
             else {$null=& $Journal 'REVIEW_REQUIRED' $Candidate $Probe}
             } catch {
                 if ($failure){throw "RUNTIME: $($failure.Exception.Message); cleanup failed: $($_.Exception.Message)"}
@@ -304,6 +306,13 @@ function Invoke-AdaptiveRuntimeProbe {
     if ($placementRejected){
         Write-Warning "[PROFILE] $($Probe.Id): requested CPU/GPU placement not respected; verified idle, skipping configuration."
         return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Reason='PLACEMENT_NOT_HONORED';Samples=@();Stable=$false;RetrievalPassed=$false;RuntimeGpuBytes=$allocation.size_vram;RuntimeBytes=$allocation.size}
+    }
+    if ($generationDeferred -or $timeDeferred){
+        $deferredStatus=if($timeDeferred){'TIME_DEFERRED'}else{'GENERATION_ERROR_DEFERRED'}
+        Write-Warning "[PROBE] $($Probe.Id): $($failure.Exception.Message); verified idle, deferring configuration."
+        # No incomplete probe counts as qualification or reusable checkpoint.
+        return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$deferredStatus;Reason=$failure.Exception.Message
+            Samples=@();Stable=$false;RetrievalPassed=$false;MinFreeRamBytes=$stats.Minimum;EffectiveProfile=$effectiveProfile}
     }
     if ($failure) {throw $failure}
     if (@($samples|Where-Object Status -ne 'OK').Count) {$status='INVALID_SAMPLE'}

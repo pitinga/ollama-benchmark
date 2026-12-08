@@ -213,3 +213,13 @@ Assert-Equal $d.QualitySettings.DraftNumPredict 0 '16K target-only winner replay
 Assert-Equal $d.QualitySettings.TargetBlobDigest $external.TargetDigest 'baseline retains exact target identity'
 Assert-Equal @($d.ContextResults[2].SkippedAlternatives|Where-Object Reason -eq 'DRAFT_CONTEXT_LIMIT').Count 1 'explicit context deferral'
 Write-Host 'External adaptive ladder controls passed.'
+$c=@{Name='example:deferred';Digest=('a'*64);MaxContext=16384;Blocks=24}
+$d=Invoke-AdaptiveModelQualification $c 8 -Measure {
+    param($candidate,$probe)
+    if ($probe.Context -ge 4096){return @{Id=$probe.Id;Context=$probe.Context;Status='GENERATION_ERROR_DEFERRED';Samples=@();Stable=$false;RetrievalPassed=$false}}
+    New-TestMeasurement $probe 12
+}
+Assert-Equal $d.StopReason 'GENERATION_ERROR_DEFERRED' 'stop ladder at server error'
+Assert-Equal $d.MaximumQualifiedContext 2048 'preserve earlier complete rung'
+Assert-Equal $d.Prune $false 'no inherited prune from error'
+Assert-Equal @($d.Probes|Where-Object Context -eq 4096).Count 1 'no repeated error tuning'

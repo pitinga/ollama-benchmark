@@ -210,6 +210,7 @@ function Invoke-AdaptiveStagedDownload {
         $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
         $inventory.SharedDiskVolume=$true
+        $inventory.AvailableRamBytes=[long](& $FreeBytes)
         # First validate identity, license, RAM, and current disk floors.
         # Calculate additional bytes only after verifying existing blobs.
         $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0 -ConditionalQ5 $ConditionalQ5
@@ -257,11 +258,13 @@ function Invoke-AdaptiveStagedDownload {
         $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
         $needed=$charge+[long]$RawManifest.Length+1MB
+        $inventory.AvailableRamBytes=[long](& $FreeBytes)
         $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed -ConditionalQ5 $ConditionalQ5
         if ($admission.Status -ceq 'DISK_ADMISSION_DEFERRED') {
             $null=Invoke-AdaptiveStageReclamationLocked $root $needed $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
             $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
             $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+            $inventory.AvailableRamBytes=[long](& $FreeBytes)
             $admission=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes $needed -ConditionalQ5 $ConditionalQ5
         }
         if ($admission.Status -cne 'STAGING_ADMITTED') {return $admission}

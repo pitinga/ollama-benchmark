@@ -80,7 +80,38 @@ $failed=$false
 try {Get-AdaptiveOwnedRunner @{Data=@{models=@(@{name='other';digest=('b'*64)})}} $c|Out-Null}catch{$failed=$true}
 Assert-Equal $failed $true 'foreign runner rejected'
 Assert-Equal ((Get-AdaptivePhysicalFreeBytes) -gt 0) $true 'real host RAM API'
+# Explicit Ollama error frame cannot score; malformed protocol stays fatal.
+$typedError=$null
+try {Assert-AdaptiveGenerationEvent ([ordered]@{error='context canceled';status=500})}catch{$typedError=$_.Exception.Message}
+Assert-Equal ($typedError -cmatch '^GENERATION_EVENT_ERROR: CANCELLED status=500 sha256=[a-f0-9]{64}$') $true 'typed server error frame'
+foreach($badEvent in @(@{response='incomplete'},@{error='failure';done=$true},@{error=@('bad')},@{error='bad';status=200})){
+    $message=$null
+    try {Assert-AdaptiveGenerationEvent $badEvent}catch{$message=$_.Exception.Message}
+    Assert-Equal ($message -like 'HTTP_ERROR:*') $true 'malformed protocol stays fatal'
+}
+Assert-AdaptiveGenerationEvent @{done=$false;response='normal'}
+Assert-AdaptiveGenerationEvent @{done=$true} -FinalLine
 $script:fail=$false;$script:events.Clear()
+$generationErrorRequest={param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
+    if ($path -ceq '/api/generate' -and $body.prompt){throw $typedError}
+    & $request $path $body $timeout $deadline $guard $wallBudget
+}
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $generationErrorRequest -FreeBytes $free
+Assert-Equal $d.Status 'GENERATION_ERROR_DEFERRED' 'typed server error deferred'
+Assert-Equal $d.Samples.Count 0 'no invented sample'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).Prune $false 'error never prunes'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'server error only deferred after cleanup'
+$script:events.Clear()
+$failed=$false
+try {
+    Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -FreeBytes $free -Request {
+        param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
+        if ($path -ceq '/api/generate' -and $body.keep_alive -eq 0){throw 'fixture unload failure'}
+        & $generationErrorRequest $path $body $timeout $deadline $guard $wallBudget
+    }|Out-Null
+}catch{$failed=$true}
+Assert-Equal $failed $true 'server error with failed cleanup stays fatal'
+$script:loaded=$false;$script:events.Clear()
 $p=New-AdaptiveProbe 'forced-hybrid' 12 8 4096
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
 Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'unsupported placement is isolated'

@@ -152,6 +152,7 @@ function Invoke-AdaptiveModelQualification {
             $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
+            if ($row.Measurement.Status -ceq 'GENERATION_ERROR_DEFERRED'){break}
             if ($probe.Gpu -eq -1 -and $row.Decision.RateEvidenceValid -and $null -ne $row.Measurement.RuntimeGpuBytes -and
                 $row.Measurement.RuntimeGpuBytes -eq 0){$GpuAvailable=$false}
         }
@@ -165,7 +166,7 @@ function Invoke-AdaptiveModelQualification {
         $levers=@('threads-auto','gpu-hybrid-mid','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')
         if ($EnableVerifiedMMap) {$levers=@('threads-auto','gpu-hybrid-mid','mmap-toggle','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')}
         foreach ($lever in $levers) {
-            if (@($rows|Where-Object {$_.Measurement.Status -ceq 'TIME_DEFERRED'}).Count){break}
+            if (@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count){break}
             if (!$GpuAvailable -and $lever -in @('gpu-hybrid-mid','gpu-hybrid-high','gpu-auto')){continue}
             $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
             $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
@@ -217,7 +218,7 @@ function Invoke-AdaptiveModelQualification {
         # Keep the original tuning budget (three slots reserved for MTP).
         # Reset to explicit 0 at the next rung; re-evaluate independently.
         $speculative=[Collections.Generic.List[object]]::new()
-        if ($EnableVerifiedDraft -and !@($rows|Where-Object {$_.Measurement.Status -ceq 'TIME_DEFERRED'}).Count) {
+        if ($EnableVerifiedDraft -and !@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count) {
             $reference=Select-AdaptiveResourceAwareBest $rows.ToArray()
             if (!$rungDraftCapable) {$skipped.Add(@{Lever='draft';Reason=if($externalDraft){'DRAFT_CONTEXT_LIMIT'}else{'NO_VERIFIED_EMBEDDED_MTP'};Reference=$reference.Probe.Id})}
             elseif (!$reference.Decision.RateEvidenceValid -or $reference.Decision.MaximumRate -lt $policy.PruneBelowTokensPerSecond){
@@ -229,6 +230,7 @@ function Invoke-AdaptiveModelQualification {
                     $attempts++
                     $draftRow=Invoke-AdaptiveRungProbe $Candidate $draftProbe $Measure
                     $rows.Add($draftRow);$all.Add($draftRow)
+                    if ($draftRow.Measurement.Status -ceq 'GENERATION_ERROR_DEFERRED'){break}
                     $speculative.Add([ordered]@{DraftTokens=$draftCount;Reference=$reference.Probe.Id;Probe=$draftProbe.Id
                         Status=$draftRow.Measurement.Status;RateEvidenceValid=$draftRow.Decision.RateEvidenceValid
                         MinimumRate=if($draftRow.Decision.RateEvidenceValid){$draftRow.Decision.MinimumRate}else{$null}
@@ -250,6 +252,11 @@ function Invoke-AdaptiveModelQualification {
             $result.MinimumRate=if($best.Decision.RateEvidenceValid){$best.Decision.MinimumRate}else{$null}
             $result.MaximumRate=$highest
         }
+        if (@($rows|Where-Object {$_.Measurement.Status -ceq 'GENERATION_ERROR_DEFERRED'}).Count){
+            $result.Prune=$false;$result.StopReason='GENERATION_ERROR_DEFERRED'
+            if (!$result.MaximumQualifiedContext){$result.Status='UNCONFIRMED'}
+            break
+        }
         if (!$best.Decision.ContextQualified) {
             $result.StopReason=$outcome
             $result.Status=if($result.QualityEligible){'QUALIFIED'}elseif($outcome -eq 'NOT_QUALIFIED'){'REDUCED_TUNING_EXHAUSTED'}else{$outcome}
@@ -266,7 +273,7 @@ function Invoke-AdaptiveModelQualification {
             $result.QualitySettings=$best.Probe
         }
         $previous=$best
-        if (@($rows|Where-Object {$_.Measurement.Status -ceq 'TIME_DEFERRED'}).Count){$result.StopReason='TIME_DEFERRED';break}
+        if (@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count){$result.StopReason='TIME_DEFERRED';break}
     }
     $result.Probes=@($all.ToArray()|ForEach-Object {$_.Probe})
     $result.Measurements=@($all.ToArray()|ForEach-Object {$_.Measurement})

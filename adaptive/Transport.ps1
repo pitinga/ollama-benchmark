@@ -5,6 +5,31 @@ function Test-AdaptiveGenerationWallBudgetExceeded {
     if (![double]::IsFinite([double]$FirstTextSec) -or ![double]::IsFinite($ElapsedSec) -or ![double]::IsFinite($BudgetSec)) {return $false}
     ($ElapsedSec-$FirstTextSec -gt $BudgetSec)
 }
+# Ollama sends explicit error objects (optionally with status) in NDJSON.
+# Keep these distinct from malformed protocol. Never log raw server text.
+function Assert-AdaptiveGenerationEvent {
+    param($Event,[switch]$FinalLine)
+    if ($Event -isnot [Collections.IDictionary]){throw 'HTTP_ERROR: generation event not an object.'}
+    if ($Event.Contains('error')){
+        if ($Event.error -isnot [string] -or [string]::IsNullOrWhiteSpace($Event.error) -or
+            $Event.error.Length -gt 16384 -or @($Event.Keys|Where-Object {$_ -cnotin @('error','status')}).Count -or
+            ($Event.Contains('status') -and ($Event.status -isnot [ValueType] -or $Event.status -is [bool] -or
+                $Event.status -lt 400 -or $Event.status -gt 599 -or [math]::Floor([double]$Event.status) -ne $Event.status))){
+            throw 'HTTP_ERROR: malformed generation error event.'
+        }
+        $errorHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Event.error))).ToLowerInvariant()
+        $errorStatus=if($Event.Contains('status')){[int]$Event.status}else{0}
+        $errorKind=switch -Regex ($Event.error){
+            '^(?:context canceled|context deadline exceeded)$' {'CANCELLED';break}
+            '(?i)out of memory|not enough memory|insufficient memory' {'RESOURCE';break}
+            '(?i)context length|context window|prompt too long' {'CONTEXT';break}
+            default {'UNCLASSIFIED'}
+        }
+        throw "GENERATION_EVENT_ERROR: $errorKind status=$errorStatus sha256=$errorHash"
+    }
+    if ($Event.done -isnot [bool]){throw 'HTTP_ERROR: generation event missing Boolean done.'}
+    if ($FinalLine -and !$Event.done){throw 'HTTP_ERROR: incomplete stream.'}
+}
 # Bounded local-only transport, with no proxy or redirects.
 function Wait-AdaptiveHttpTask {
     param([System.Threading.Tasks.Task]$Task,[System.Threading.CancellationTokenSource]$Cancellation,
@@ -74,7 +99,7 @@ function Invoke-AdaptiveLocalRequest {
                 if (!$text) {continue}
                 if ($null -ne $final) {throw 'HTTP_ERROR: unexpected data after final event.'}
                 $part=ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop
-                if ($part.error -or $part.done -isnot [bool]) {throw 'HTTP_ERROR: invalid generation event.'}
+                Assert-AdaptiveGenerationEvent $part
                 if ($part.thinking) {$thinking=$true}
                 if ($part.response) {
                     if ($null -eq $first) {
@@ -93,7 +118,7 @@ function Invoke-AdaptiveLocalRequest {
         } elseif ($line.ToString().Trim()) {
             if ($null -ne $final) {throw 'HTTP_ERROR: unexpected trailing data.'}
             $part=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop
-            if ($part.error -or $part.done -ne $true) {throw 'HTTP_ERROR: incomplete stream.'}
+            Assert-AdaptiveGenerationEvent $part -FinalLine
             if ($part.thinking) {$thinking=$true}
             if ($part.response) {if ($null -eq $first) {$first=$watch.Elapsed.TotalSeconds};$null=$answer.Append([string]$part.response)}
             $final=$part
