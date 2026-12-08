@@ -75,6 +75,26 @@ try {
         Set-AdaptiveOwnershipJournal $store OWNED_INTENT $candidate $probe
         Assert-Throws {Repair-AdaptiveOfflineProbeJournals $recoveryRoot} 'legacy unbound intent remains blocked'
         Assert-Equal (Read-AdaptiveStageJson $store.Journal).State 'OWNED_INTENT' 'legacy original untouched'
+        # A completed owned job is a narrower proof than process-name absence.
+        # Test the exact nonce/cache/digest/executable binding; an unrelated
+        # live Ollama must not authorize clearing ambiguous older journals.
+        $proofRoot=Join-Path $root 'stopped-proof'
+        $proofLayout=Get-AdaptivePrivateStoreLayout $proofRoot $digest
+        $proofIdentity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';ManifestDigest=$digest;ModelsDirectory=$proofLayout.ModelsDirectory
+            RuntimeProfile=@{Mode='PRIVATE_STAGED_MODEL_PILOT';RequestedKvCache='q8_0';ExecutableSha256=('a'*64)}}
+        $proofStore=New-AdaptiveCampaignStore $proofRoot $proofIdentity
+        $proofDir=Join-Path $proofRoot "owned-server-logs/$nonce"
+        $null=[IO.Directory]::CreateDirectory($proofDir)
+        $proofReceipt=Join-Path $proofDir 'session.json'
+        Write-AdaptiveAtomicBytes $proofReceipt (Get-AdaptiveJsonBytes @{Schema=1;State='STOPPED';ManifestDigest=$digest;Cache='q8_0';Port=11436;ExecutableSha256=('a'*64);JobEmptyVerified=$true})
+        Set-AdaptiveOwnershipJournal $proofStore OWNED_INTENT $candidate $probe -SessionNonce $nonce
+        function Get-CimInstance {param($ClassName);@{Name='ollama.exe';ProcessId=999}}
+        Assert-Throws {Repair-AdaptiveOfflineProbeJournals $proofRoot} 'foreign server blocks unproven recovery'
+        $proof=@{Stopped=$true;JobEmptyVerified=$true;Nonce=$nonce;Receipt=$proofReceipt;ManifestDigest=$digest;Cache='q8_0';Port=11436;ExecutableSha256=('a'*64)}
+        $wrongProof=@{}+$proof;$wrongProof.Nonce='f'*32
+        Assert-Throws {Repair-AdaptiveOfflineProbeJournals $proofRoot -VerifiedStoppedSession $wrongProof} 'different session proof rejected'
+        Repair-AdaptiveOfflineProbeJournals $proofRoot -VerifiedStoppedSession $proof
+        Assert-Equal (Read-AdaptiveStageJson $proofStore.Journal).State 'CLEARED' 'exact job proof permits safe independent server coexistence'
     }
     & {
         $dead=@{Process=@{HasExited=$true};Wrapper=@{HasExited=$false};Stopped=$false}

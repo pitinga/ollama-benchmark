@@ -1,6 +1,6 @@
 #requires -Version 7.7
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OllamaExecutable,[string]$CrashRoot,[string]$CrashCampaign)
+param([Parameter(Mandatory)][string]$OllamaExecutable,[string]$CrashRoot,[string]$CrashCampaign,[ValidateSet('START_INTENT','WRAPPER_ASSIGNED','CHILD_IDENTIFIED')][string]$CrashStage)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $PSVersionTable.PSVersion.ToString() -cne '7.7.0') {throw 'REAL_CI: dedicated hosted Windows validation only.'}
@@ -24,6 +24,22 @@ if ($CrashRoot -or $CrashCampaign){
         $workerProtected=if($env:OLLAMA_MODELS){$env:OLLAMA_MODELS}else{Join-Path $HOME '.ollama/models'}
         $workerProtected=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($workerProtected))
         $workerDeadline=[datetime]::UtcNow.AddMinutes(3)
+        if ($CrashStage){
+            $startupMarker=Join-Path $workerRoot 'startup-crash-ready.json'
+            $startupFault={param($phase,$owned)
+                if ($phase -cne $CrashStage){return}
+                $observedProcesses=@(foreach($proc in @($owned.Wrapper,$owned.Process)){
+                    if (!$proc){continue}
+                    if (!$owned.Job.Contains($proc)){throw 'REAL_CI: startup process outside private job.'}
+                    @{Pid=$proc.Id;StartedUtcTicks=$proc.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture)}
+                })
+                Write-AdaptiveAtomicBytes $startupMarker (Get-AdaptiveJsonBytes @{Phase=$phase;ParentPid=$PID;Nonce=$owned.Nonce;Port=$owned.Port;Processes=$observedProcesses})
+                Start-Sleep -Seconds 45
+                throw 'REAL_CI: startup crash controller did not terminate worker.'
+            }
+            $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -Cache $workerIdentity.RuntimeProfile.RequestedKvCache -StartupObserver $startupFault
+            throw 'REAL_CI: startup crash marker not reached.'
+        }
         $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -Cache $workerIdentity.RuntimeProfile.RequestedKvCache
         $workerCandidate=@{Name=$workerSession.ModelName;Digest=$workerIdentity.ManifestDigest}
         $workerProbe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$workerIdentity.Hardware.LogicalCpus)) 2048 64
@@ -316,12 +332,106 @@ public static class AdaptiveHostedFault {
 }
 '@
     }
+    # Exercise abrupt parent termination at each durable startup transition.
+    # The same promoted digest is reused, and a healthy new server is required
+    # after each archived receipt. No test changes a real user model store.
+    $startupResults=[Collections.Generic.List[object]]::new()
+    $startupMarker=Join-Path $root 'startup-crash-ready.json'
+    foreach($startupPhase in @('START_INTENT','WRAPPER_ASSIGNED','CHILD_IDENTIFIED')){
+        if ([IO.File]::Exists($startupMarker)){[IO.File]::Delete($startupMarker)}
+        foreach($lock in $locks){$lock.Dispose()}
+        $locks=@()
+        $startupInfo=[Diagnostics.ProcessStartInfo]::new()
+        $startupInfo.FileName=Join-Path $PSHOME 'pwsh.exe'
+        $startupInfo.UseShellExecute=$false
+        foreach($arg in @('-NoProfile','-NonInteractive','-File',$PSCommandPath,'-OllamaExecutable',$exe,'-CrashRoot',$root,'-CrashCampaign',$crashCampaign,'-CrashStage',$startupPhase)){$startupInfo.ArgumentList.Add($arg)}
+        $startupParent=[Diagnostics.Process]::Start($startupInfo)
+        $startupHandles=[Collections.Generic.List[object]]::new()
+        try {
+            $startupUntil=[datetime]::UtcNow.AddSeconds(90)
+            while (![IO.File]::Exists($startupMarker)){
+                if ($startupParent.HasExited -or [datetime]::UtcNow -ge $startupUntil){throw "REAL_CI: startup stage $startupPhase not reached."}
+                Start-Sleep -Milliseconds 200
+            }
+            $startupEvidence=Read-AdaptiveStageJson $startupMarker
+            if ($startupEvidence.ParentPid -ne $startupParent.Id -or $startupEvidence.Phase -cne $startupPhase -or
+                $startupEvidence.Nonce -cnotmatch '^[a-f0-9]{32}$'){throw 'REAL_CI: invalid startup crash marker.'}
+            $startupReceipt=Join-Path $root "owned-server-logs/$($startupEvidence.Nonce)/session.json"
+            $startupRecord=Read-AdaptiveStageJson $startupReceipt
+            if ($startupRecord.State -cne 'START_INTENT' -or $startupRecord.Port -ne $startupEvidence.Port -or
+                $startupRecord.ManifestDigest -cne $manifest.Digest){throw 'REAL_CI: startup crash receipt mismatch.'}
+            $expectedProcesses=switch($startupPhase){'START_INTENT'{0};'WRAPPER_ASSIGNED'{1};'CHILD_IDENTIFIED'{2}}
+            if (@($startupEvidence.Processes).Count -ne $expectedProcesses){throw 'REAL_CI: unexpected startup process count.'}
+            foreach($processIdentity in $startupEvidence.Processes){
+                $ownedHandle=Get-Process -Id $processIdentity.Pid -ErrorAction Stop
+                $startupHandles.Add($ownedHandle)
+                if ($ownedHandle.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture) -cne $processIdentity.StartedUtcTicks){throw 'REAL_CI: startup process identity changed.'}
+            }
+            $startupReceiptHash=(Get-FileHash -LiteralPath $startupReceipt -Algorithm SHA256).Hash
+            $startupParent.Kill()
+            if (!$startupParent.WaitForExit(10000)){throw 'REAL_CI: startup parent did not exit.'}
+            foreach($ownedHandle in $startupHandles){if (!$ownedHandle.WaitForExit(15000)){throw 'REAL_CI: startup descendant survived.'}}
+            if (!(Wait-AdaptivePrivatePortRelease $startupRecord.Port 15)){throw 'REAL_CI: startup listener survived.'}
+        } finally {
+            if (!$startupParent.HasExited){$startupParent.Kill();$null=$startupParent.WaitForExit(10000)}
+            foreach($ownedHandle in $startupHandles){$ownedHandle.Dispose()}
+            $startupParent.Dispose()
+        }
+        $locks=Enter-AdaptiveCampaignLocks (Join-Path $root 'locks')
+        $startupUntil=[datetime]::UtcNow.AddSeconds(20)
+        do {
+            $startupRemaining=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {$_.Name -like 'ollama*' -or $_.Name -like 'llama-server*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'})
+            if (!$startupRemaining.Count){break}
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $startupUntil)
+        if ($startupRemaining.Count){throw 'REAL_CI: startup descendant still active.'}
+        Repair-AdaptiveOfflineServerReceipts $root
+        Repair-AdaptiveOfflineProbeJournals $root
+        Assert-AdaptiveNoOutstandingOwnership $root
+        $startupArchive=Join-Path $root "recovered-server-logs/$($startupEvidence.Nonce)/session.json"
+        if ((Get-FileHash -LiteralPath $startupArchive -Algorithm SHA256).Hash -cne $startupReceiptHash){throw 'REAL_CI: startup receipt not preserved.'}
+        $startupRecovered=$null
+        try {
+            $startupRecovered=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe ([datetime]::UtcNow.AddMinutes(2)) -Cache $cache
+            Assert-AdaptiveOwnedServer $startupRecovered
+        } finally {if ($startupRecovered){Stop-AdaptiveOwnedServer $startupRecovered}}
+        if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: startup recovery not offline.'}
+        $startupResults.Add([ordered]@{Phase=$startupPhase;ProcessesExited=$expectedProcesses;ReceiptSha256=$startupReceiptHash;RestartHealthy=$true})
+        $recoveryResults.StartupCrashes=$startupResults.ToArray()
+        Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
+        Write-Host "REAL_CI: startup crash $startupPhase recovered, exact receipt preserved."
+    }
     $faultResults=[Collections.Generic.List[object]]::new()
     foreach($faultKind in @('MID_STREAM_EXIT','HUNG_SERVER')){
         $faultState=@{Session=$null;Restarts=0;Injected=$false;ObservedFirstText=$false}
         $faultDeadline=[datetime]::UtcNow.AddMinutes(4)
-        $faultState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -Cache $cache
+        $foreignJob=$null;$foreignProcess=$null;$foreignPort=0
         try {
+            if ($faultKind -ceq 'HUNG_SERVER'){
+                $foreignModels=Join-Path $root 'ci-foreign-models'
+                $null=[IO.Directory]::CreateDirectory($foreignModels)
+                $foreignPort=Select-AdaptivePrivatePort 11500
+                $foreignInfo=[Diagnostics.ProcessStartInfo]::new()
+                $foreignInfo.FileName=$exe;$foreignInfo.UseShellExecute=$false;$foreignInfo.CreateNoWindow=$true
+                foreach($key in @($foreignInfo.Environment.Keys)){
+                    if ($key -match '(?i)^(OLLAMA_|LLAMA_ARG_)' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$'){$null=$foreignInfo.Environment.Remove($key)}
+                }
+                $foreignEnvironment=Get-AdaptiveControlledServerEnvironment q8_0 $foreignModels -Port $foreignPort
+                foreach($key in $foreignEnvironment.Keys){$foreignInfo.Environment[$key]=$foreignEnvironment[$key]}
+                $foreignInfo.ArgumentList.Add('serve')
+                $foreignJob=[AdaptiveBenchmark.OwnedJob]::new()
+                $foreignProcess=[Diagnostics.Process]::Start($foreignInfo)
+                $foreignJob.Assign($foreignProcess)
+                $foreignUntil=[datetime]::UtcNow.AddSeconds(45)
+                while (!@(Get-AdaptivePrivatePortListeners $foreignPort).Count){
+                    if ($foreignProcess.HasExited -or [datetime]::UtcNow -ge $foreignUntil){throw 'REAL_CI: independent Ollama startup failed.'}
+                    Start-Sleep -Milliseconds 200
+                }
+                $foreignListeners=@(Get-AdaptivePrivatePortListeners $foreignPort)
+                if (@($foreignListeners|Where-Object {$_.OwningProcess -ne $foreignProcess.Id -or $_.LocalAddress -cne '127.0.0.1'}).Count){throw 'REAL_CI: independent listener ownership mismatch.'}
+                if ((Invoke-AdaptiveLocalRequest '/api/version' $null 5 ([datetime]::UtcNow.AddSeconds(8)) -Port $foreignPort).Data.version -cne '0.40.21'){throw 'REAL_CI: independent server not healthy.'}
+            }
+            $faultState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -Cache $cache
             $faultProbe=New-AdaptiveProbe "real-ci-$faultKind-2k" 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
             $faultObserver={
                 Assert-AdaptiveOwnedServer $faultState.Session
@@ -356,10 +466,33 @@ public static class AdaptiveHostedFault {
                 ($faultKind -ceq 'MID_STREAM_EXIT' -and !$faultState.ObservedFirstText) -or
                 $faultResult.EffectiveProfile.Status -cne 'VERIFIED' -or !@($faultResult.Samples|Where-Object Status -ceq 'OK').Count -or
                 (Read-AdaptiveStageJson $store.Journal).State -cne 'CLEARED'){throw "REAL_CI: $faultKind recovery failed."}
+            $foreignPreserved=$false
+            if ($foreignProcess){
+                $foreignListeners=@(Get-AdaptivePrivatePortListeners $foreignPort)
+                if ($foreignProcess.HasExited -or !$foreignJob.Contains($foreignProcess) -or !$foreignListeners.Count -or
+                    @($foreignListeners|Where-Object {$_.OwningProcess -ne $foreignProcess.Id -or $_.LocalAddress -cne '127.0.0.1'}).Count -or
+                    (Invoke-AdaptiveLocalRequest '/api/version' $null 5 ([datetime]::UtcNow.AddSeconds(8)) -Port $foreignPort).Data.version -cne '0.40.21'){
+                    throw 'REAL_CI: independent Ollama not preserved.'
+                }
+                $foreignPreserved=$true
+            }
             $faultResults.Add([ordered]@{Scenario=$faultKind;ObservedFirstText=$faultState.ObservedFirstText;Restarts=$faultState.Restarts
-                ValidSamples=@($faultResult.Samples|Where-Object Status -ceq 'OK').Count})
+                ValidSamples=@($faultResult.Samples|Where-Object Status -ceq 'OK').Count;IndependentOllamaPreserved=$foreignPreserved})
         } finally {
-            if ($faultState.Session){Stop-AdaptiveOwnedServer $faultState.Session;$faultState.Session=$null}
+            try {if ($faultState.Session){Stop-AdaptiveOwnedServer $faultState.Session;$faultState.Session=$null}}
+            finally {
+                if ($foreignJob){
+                    try {$foreignJob.Terminate()}finally{$foreignJob.Dispose()}
+                }
+                if ($foreignProcess){
+                    try {
+                        # The test created this exact process. If assignment
+                        # failed, stop only that original process handle.
+                        if (!$foreignProcess.HasExited){$foreignProcess.Kill()}
+                        if (!$foreignProcess.WaitForExit(10000)){throw 'REAL_CI: independent fixture did not stop.'}
+                    }finally{$foreignProcess.Dispose()}
+                }
+            }
         }
         if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw "REAL_CI: $faultKind leaked private server."}
         $recoveryResults.AdditionalFaults=$faultResults.ToArray()
