@@ -45,6 +45,46 @@ try{
     Assert-Equal (@($advancedCatalog.Candidates|Where-Object MetadataAttempted)[0].Name) 'fixture:c' 'cumulative attempts survive empty and settled batches'
     Assert-Equal ([IO.File]::Exists($retried.Review.Path)) $true 'previous approved review preserved'
     Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $advanced @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $false 'no unvisited tags means no redundant rotation'
+    # The next batch can be prepared without finishing or changing the
+    # current queue. No new crawl and no repeated metadata/review on resume.
+    $lookIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='lookahead'}
+    $active=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -Discover $discover -Enrich $enrich -Review $review -PrefetchNext -LookaheadFreeBytes {8GB}
+    $beforeDiscover=$script:discoveries;$beforeEnrich=$script:enrichments;$beforeReview=$script:reviews
+    $short=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity ([datetime]::UtcNow.AddSeconds(120)) -PrefetchNext -LookaheadFreeBytes {throw 'too late to sample'} -Discover {throw 'unexpected crawl'} -Enrich {throw 'too late to enrich'} -Review {throw 'too late to review'}
+    Assert-Equal $short.Catalog.Sha256 $active.Catalog.Sha256 'short session preserves active batch'
+    $pressure=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -PrefetchNext -LookaheadFreeBytes {400MB} -Discover {throw 'unexpected crawl'} -Enrich {throw 'low RAM must not enrich'} -Review {throw 'low RAM must not review'}
+    Assert-Equal $pressure.Review.Sha256 $active.Review.Sha256 'RAM pressure preserves active batch'
+    $lookPointer=Join-Path $root "automatic-inputs/$($active.Selection).json"
+    $beforePointerHash=(Get-FileHash -LiteralPath $lookPointer -Algorithm SHA256).Hash
+    Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -PrefetchNext -LookaheadFreeBytes {8GB} -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review {throw 'interrupted lookahead review'}} 'interrupted lookahead review'
+    Assert-Equal (Get-FileHash -LiteralPath $lookPointer -Algorithm SHA256).Hash $beforePointerHash 'interrupted preparation leaves original pointer intact'
+    $beforeEnrich=$script:enrichments
+    $preparedActive=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -PrefetchNext -LookaheadFreeBytes {8GB} -Discover {throw 'must use cached discovery'} -Enrich $enrich -Review $review
+    Assert-Equal $preparedActive.Catalog.Sha256 $active.Catalog.Sha256 'lookahead does not rotate active catalog'
+    Assert-Equal $preparedActive.Review.Sha256 $active.Review.Sha256 'lookahead does not rotate active review'
+    Assert-Equal $script:discoveries $beforeDiscover 'no fresh discovery'
+    Assert-Equal $script:enrichments ($beforeEnrich+1) 'one next metadata batch'
+    Assert-Equal $script:reviews ($beforeReview+1) 'one next review'
+    $lookPointer=Join-Path $root "automatic-inputs/$($active.Selection).json"
+    $lookRecord=Read-AdaptiveStageJson $lookPointer
+    Assert-Equal ($lookRecord.NextBatch.CatalogSha256 -cne $active.Catalog.Sha256) $true 'separate next snapshot'
+    $stillActive=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -PrefetchNext -LookaheadFreeBytes {8GB} -Discover {throw 'unexpected crawl'} -Enrich {throw 'already prepared'} -Review {throw 'already reviewed'}
+    Assert-Equal $stillActive.Catalog.Sha256 $active.Catalog.Sha256 'next snapshot stays bounded to one'
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $stillActive @(@{InitialStatus='PENDING';Status='PROFILE_PENDING'})) $false 'pending profile still blocks activation'
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $stillActive @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'settled batch enables prepared activation'
+    $next=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -PrefetchNext -LookaheadFreeBytes {8GB} -Discover {throw 'unexpected crawl'} -Enrich {throw 'prepared metadata must be reused'} -Review {throw 'prepared review must be reused'}
+    Assert-Equal $next.Catalog.Sha256 $lookRecord.NextBatch.CatalogSha256 'exact prepared catalog activated'
+    Assert-Equal $next.Review.Sha256 $lookRecord.NextBatch.ReviewSha256 'exact prepared review activated'
+    Assert-Equal ((Read-AdaptiveStageJson $lookPointer).AttemptedNames -join ',') 'fixture:a,fixture:b' 'attempt history committed at activation'
+    Assert-Equal ([IO.File]::Exists($active.Review.Path)) $true 'active historical review preserved'
+    # Corrupt prepared bytes cannot replace an approved active snapshot.
+    $tamperedNext=Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -PrefetchNext -LookaheadFreeBytes {8GB} -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review $review
+    $lookRecord=Read-AdaptiveStageJson $lookPointer
+    $preparedReviewPath=Join-Path $root "automatic-reviews/$($lookRecord.NextBatch.ReviewSha256).json"
+    [IO.File]::AppendAllText($preparedReviewPath,' ')
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $tamperedNext @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'activation requested'
+    Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -Discover {throw 'no fallback crawl'} -Enrich {throw 'no fallback enrichment'} -Review {throw 'no fallback review'}} 'tampered prepared review refused'
+    Assert-Equal (Read-AdaptiveStageJson $lookPointer).CatalogSha256 $next.Catalog.Sha256 'failed activation preserves active pointer'
     $tamperIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='tampered-discovery'}
     $tamper=Get-AdaptiveAutomaticQueueInputs $root $tamperIdentity $deadline -Discover $discover -Enrich $enrich -Review $review
     Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $tamper @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'tamper fixture can rotate'
