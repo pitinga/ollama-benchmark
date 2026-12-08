@@ -85,6 +85,39 @@ try{
     Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $tamperedNext @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'activation requested'
     Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $lookIdentity $deadline -Discover {throw 'no fallback crawl'} -Enrich {throw 'no fallback enrichment'} -Review {throw 'no fallback review'}} 'tampered prepared review refused'
     Assert-Equal (Read-AdaptiveStageJson $lookPointer).CatalogSha256 $next.Catalog.Sha256 'failed activation preserves active pointer'
+    $alternatingIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='alternate'}
+    $digestReview={param($catalog,$sha,$until,$ram)
+        $name=($catalog.Candidates|Where-Object MetadataAttempted|Select-Object -First 1).Name
+        $digest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($name))
+        @{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=@(@{ManifestDigest=$digest})}
+    }
+    $primary=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -Discover $discover -Enrich $enrich -Review $digestReview -PrefetchNext -AlternateBatches -LookaheadFreeBytes {8GB}
+    Assert-Equal $primary.BatchRole 'PRIMARY' 'cold session stays primary'
+    $secondary=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review $digestReview -PrefetchNext -AlternateBatches -LookaheadFreeBytes {8GB}
+    Assert-Equal $secondary.BatchRole 'NEXT' 'unfinished primary can yield one session'
+    Assert-Equal ($secondary.Catalog.Sha256 -cne $primary.Catalog.Sha256) $true 'independent catalog identity'
+    Assert-Equal ($secondary.Review.Sha256 -cne $primary.Review.Sha256) $true 'independent review identity'
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $secondary @(@{InitialStatus='PENDING';Status='PROFILE_PENDING'})) $false 'unfinished next remains resumable'
+    $back=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -AlternateBatches
+    Assert-Equal $back.BatchRole 'PRIMARY' 'next session returns to primary even without completion'
+    Assert-Equal $back.Catalog.Sha256 $primary.Catalog.Sha256 'primary exact identity preserved'
+    $again=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -AlternateBatches
+    Assert-Equal $again.BatchRole 'NEXT' 'second queue dispatched again'
+    Assert-Equal $again.Review.Sha256 $secondary.Review.Sha256 'next exact review reused'
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $again @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'next completion saved separately'
+    $primaryAgain=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -AlternateBatches
+    Assert-Equal $primaryAgain.Catalog.Sha256 $primary.Catalog.Sha256 'completed next does not starve primary'
+    $primaryAgain=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -AlternateBatches
+    Assert-Equal $primaryAgain.BatchRole 'PRIMARY' 'settled next not repeatedly dispatched'
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $primaryAgain @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'primary can settle independently'
+    $promoted=Get-AdaptiveAutomaticQueueInputs $root $alternatingIdentity $deadline -AlternateBatches
+    Assert-Equal $promoted.Catalog.Sha256 $secondary.Catalog.Sha256 'promotion retains existing second queue identity'
+    $overlapIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='overlap'}
+    $sameDigestReview={param($catalog,$sha,$until,$ram)@{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=@(@{ManifestDigest=('a'*64)})}}
+    $overlapPrimary=Get-AdaptiveAutomaticQueueInputs $root $overlapIdentity $deadline -Discover $discover -Enrich $enrich -Review $sameDigestReview -PrefetchNext -AlternateBatches -LookaheadFreeBytes {8GB}
+    $overlap=Get-AdaptiveAutomaticQueueInputs $root $overlapIdentity $deadline -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review $sameDigestReview -PrefetchNext -AlternateBatches -LookaheadFreeBytes {8GB}
+    Assert-Equal $overlap.Catalog.Sha256 $overlapPrimary.Catalog.Sha256 'shared digest blocks alternation'
+    Assert-Equal $overlap.BatchRole 'PRIMARY' 'shared retention ownership remains exclusive'
     $tamperIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='tampered-discovery'}
     $tamper=Get-AdaptiveAutomaticQueueInputs $root $tamperIdentity $deadline -Discover $discover -Enrich $enrich -Review $review
     Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $tamper @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'tamper fixture can rotate'

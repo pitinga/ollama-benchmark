@@ -22,8 +22,21 @@ function Set-AdaptiveAutomaticBatchAdvance {
     if ($Inputs.Selection -cnotmatch '^[a-f0-9]{64}$'){throw 'INPUT: invalid selection identity.'}
     $pointer=Assert-AdaptiveStagePath (Join-Path $Root "automatic-inputs/$($Inputs.Selection).json")
     $record=Read-AdaptiveStageJson $pointer
-    if ($record.Schema -ne 1 -or $record.Selection -cne $Inputs.Selection -or
-        $record.CatalogSha256 -cne $Inputs.Catalog.Sha256 -or $record.ReviewSha256 -cne $Inputs.Review.Sha256){throw 'INPUT: current batch binding changed.'}
+    if ($record.Schema -ne 1 -or $record.Selection -cne $Inputs.Selection){throw 'INPUT: current selection binding changed.'}
+    if ($Inputs.BatchRole -ceq 'NEXT'){
+        $prepared=Get-AdaptivePreparedBatch $Root $record
+        if (!$prepared -or $prepared.Catalog.Sha256 -cne $Inputs.Catalog.Sha256 -or
+            $prepared.Review.Sha256 -cne $Inputs.Review.Sha256 -or $record.LastDispatchedBatch -cne 'NEXT'){
+            throw 'INPUT: dispatched next batch binding changed.'
+        }
+        # Record scheduling completion only, never a measurement or eviction
+        # authorization. The normal queue resume revalidates its receipts.
+        $record.NextBatch.Settled=$true
+        Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes $record) -Replace
+        Write-Host '[INPUT] Next batch settled; returning to primary batch on resume.'
+        return $true
+    }
+    if ($record.CatalogSha256 -cne $Inputs.Catalog.Sha256 -or $record.ReviewSha256 -cne $Inputs.Review.Sha256){throw 'INPUT: current batch binding changed.'}
     if ($record.DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$'){return $false}
     $discoveryPath=Assert-AdaptiveStagePath (Join-Path $Root "discovery-snapshots/$($record.DiscoverySha256).json")
     if ([IO.FileInfo]::new($discoveryPath).Length -gt 64MB){throw 'INPUT: discovery snapshot exceeds metadata budget.'}
@@ -43,7 +56,7 @@ function Get-AdaptivePreparedBatch {
     param([string]$Root,$Record)
     $next=$Record.NextBatch
     if (!$next){return}
-    if ($next.Schema -ne 1 -or $next.ParentCatalogSha256 -cne $Record.CatalogSha256 -or
+    if (($null -ne $next.Settled -and $next.Settled -isnot [bool]) -or $next.Schema -ne 1 -or $next.ParentCatalogSha256 -cne $Record.CatalogSha256 -or
         $next.ParentReviewSha256 -cne $Record.ReviewSha256 -or $next.DiscoverySha256 -cne $Record.DiscoverySha256 -or
         $next.CatalogSha256 -cnotmatch '^[a-f0-9]{64}$' -or $next.ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         $next.CatalogSha256 -ceq $Record.CatalogSha256){throw 'INPUT: invalid prepared batch binding.'}
@@ -73,7 +86,7 @@ function Get-AdaptivePreparedBatch {
         throw 'INPUT: prepared batch repeated or invalid metadata attempts.'
     }
     if ($oldNames.Count -gt 100000){throw 'INPUT: prepared attempt history exceeds bound.'}
-    [ordered]@{Catalog=$catalogRef;Review=$reviewRef;ReviewCount=$review.Reviews.Count;AttemptedNames=@($oldNames|Sort-Object -CaseSensitive)}
+    [ordered]@{Catalog=$catalogRef;Review=$reviewRef;ReviewCount=$review.Reviews.Count;ReviewDocument=$review;AttemptedNames=@($oldNames|Sort-Object -CaseSensitive)}
 }
 function Set-AdaptiveAutomaticBatchLookahead {
     param([string]$Root,[string]$Pointer,$Record,[datetime]$Deadline,[long]$TotalRamBytes,
@@ -109,9 +122,26 @@ function Set-AdaptiveAutomaticBatchLookahead {
     Write-AdaptiveAtomicBytes $Pointer (Get-AdaptiveJsonBytes $Record) -Replace
     Write-Host ("[INPUT] Next batch prepared; {0} approved manifests; active queue unchanged." -f $reviewData.Reviews.Count)
 }
+# Both batches own independent queue identities. A shared reviewed digest
+# could conflict with global per-digest retention decisions, so do not
+# alternate overlapping batches until cross-queue ownership is reconciled.
+function Test-AdaptiveDisjointBatchReviews {
+    param($PrimaryReview,$NextReview)
+    $primary=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($item in $PrimaryReview.Reviews){
+        $digest=ConvertTo-AdaptiveDigest $item.ManifestDigest
+        if (!$digest -or !$primary.Add($digest)){throw 'INPUT: invalid primary review digest.'}
+    }
+    $next=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($item in $NextReview.Reviews){
+        $digest=ConvertTo-AdaptiveDigest $item.ManifestDigest
+        if (!$digest -or !$next.Add($digest)){throw 'INPUT: invalid next review digest.'}
+    }
+    return !$primary.Overlaps($next)
+}
 function Get-AdaptiveAutomaticQueueInputs {
     param([string]$Root,$Identity,[datetime]$Deadline,[switch]$Refresh,
-        [string]$PinnedCatalogPath,[string]$PinnedCatalogSha256,[switch]$PrefetchNext,
+        [string]$PinnedCatalogPath,[string]$PinnedCatalogSha256,[switch]$PrefetchNext,[switch]$AlternateBatches,
         [scriptblock]$LookaheadFreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$Discover={param($until) Get-OfficialLibraryDiscovery -Deadline $until},
         [scriptblock]$Enrich={param($discovery,$until,$priorNames) Get-AdaptiveAutomaticRemoteCatalog $discovery $until $priorNames},
@@ -131,6 +161,7 @@ function Get-AdaptiveAutomaticQueueInputs {
             ($record.DiscoverySha256 -and $record.DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$') -or
             ($null -ne $record.AttemptedNames -and ($record.AttemptedNames -isnot [Collections.IList] -or @($record.AttemptedNames).Count -gt 100000 -or
                 @($record.AttemptedNames|Where-Object {$_ -isnot [string] -or $_ -cnotmatch '^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*$'}).Count))){throw 'INPUT: invalid saved selection.'}
+        if ($null -ne $record.LastDispatchedBatch -and $record.LastDispatchedBatch -cnotin @('PRIMARY','NEXT')){throw 'INPUT: invalid batch scheduling cursor.'}
         if ($PinnedCatalogSha256 -and $record.CatalogSha256 -cne $PinnedCatalogSha256){throw 'INPUT: pinned catalog changed.'}
         $catalogRef=@{Path=(Join-Path $catalogDir "$($record.CatalogSha256).json");Sha256=$record.CatalogSha256}
         if ($record.ReviewSha256){$reviewRef=@{Path=(Join-Path $reviewDir "$($record.ReviewSha256).json");Sha256=$record.ReviewSha256}}
@@ -234,5 +265,25 @@ function Get-AdaptiveAutomaticQueueInputs {
     if ($PrefetchNext -and $reusedActive -and !$PinnedCatalogPath -and !$PinnedCatalogSha256 -and !$Refresh){
         Set-AdaptiveAutomaticBatchLookahead $Root $pointer $record $Deadline $Identity.TotalRamBytes $Enrich $Review -FreeBytes $LookaheadFreeBytes
     }
-    [ordered]@{Catalog=$catalogRef;Review=$reviewRef;Selection=$selection}
+    # One exclusive queue per session; persist the cursor before dispatch.
+    # No new queue identity is synthesized and no receipt is transplanted.
+    if ($AlternateBatches -and $reusedActive -and !$PinnedCatalogPath -and !$PinnedCatalogSha256 -and !$Refresh -and
+        $record.NextBatch -and $record.NextBatch.Settled -ne $true -and !$record.AdvanceDiscovery -and
+        $Deadline -gt [datetime]::UtcNow.AddSeconds(180)){
+        $prepared=Get-AdaptivePreparedBatch $Root $record
+        if ($prepared.ReviewCount -gt 0 -and (Test-AdaptiveDisjointBatchReviews $data $prepared.ReviewDocument)){
+            if ($record.LastDispatchedBatch -cne 'NEXT'){
+                $record.LastDispatchedBatch='NEXT'
+                Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes $record) -Replace
+                Write-Host '[INPUT] Dispatching next batch for this session; primary remains resumable.'
+                return [ordered]@{Catalog=$prepared.Catalog;Review=$prepared.Review;Selection=$selection;BatchRole='NEXT'}
+            }
+            $record.LastDispatchedBatch='PRIMARY'
+            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes $record) -Replace
+            Write-Host '[INPUT] Returning to primary batch for this session.'
+        }elseif($prepared.ReviewCount -gt 0){
+            Write-Host '[INPUT] Shared reviewed digest; keeping primary batch exclusive.'
+        }
+    }
+    [ordered]@{Catalog=$catalogRef;Review=$reviewRef;Selection=$selection;BatchRole='PRIMARY'}
 }

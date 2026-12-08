@@ -45,10 +45,10 @@ try {
             SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $inputSources));LicenseReferenceSha256=(Get-AdaptiveLicenseReferenceIdentity)
             ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
             PinnedCatalogSha256=$CatalogSha256;OllamaVersion='0.40.21'}
-        $inputs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Refresh:$RefreshInputs -PinnedCatalogPath $CatalogPath -PinnedCatalogSha256 $CatalogSha256 -PrefetchNext:$Discover
+        $inputs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Refresh:$RefreshInputs -PinnedCatalogPath $CatalogPath -PinnedCatalogSha256 $CatalogSha256 -PrefetchNext:$Discover -AlternateBatches:$Discover
         $CatalogPath=$inputs.Catalog.Path;$CatalogSha256=$inputs.Catalog.Sha256
         $ReviewPath=$inputs.Review.Path;$ReviewSha256=$inputs.Review.Sha256
-        Write-Host "Automatic catalog: $CatalogSha256 | Review: $ReviewSha256"
+        Write-Host "Automatic batch: $($inputs.BatchRole) | Catalog: $CatalogSha256 | Review: $ReviewSha256"
     }
     $catalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $CatalogPath) $CatalogSha256 '0.40.21'
 $null=Assert-AdaptiveStagePath $ReviewPath
