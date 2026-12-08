@@ -61,6 +61,7 @@ try {
     Assert-AdaptiveAutomaticReviewStore $root $manifest.Digest $review $deadline
     Write-Host 'REAL_CI: staging, promotion and automatic review verified; starting owned server.'
     $cacheResults=[Collections.Generic.List[object]]::new()
+    $sampleDiagnostics=[Collections.Generic.List[object]]::new()
     $layout=Get-AdaptivePrivateStoreLayout $root $manifest.Digest
     foreach($cache in @('q8_0','q4_0')){
     # Use the same on-disk store for both launches, including actual cache
@@ -103,6 +104,10 @@ try {
     [ordered]@{Stage='RUNTIME_PROBE';Status=$result.Status;ProfileStatus=$result.EffectiveProfile.Status;
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention;
         SampleCount=@($result.Samples).Count;Admission=$result.Admission.Status}|ConvertTo-Json -Compress
+    $sampleDiagnostics.Add([ordered]@{Cache=$cache;Status=$result.Status;Profile=$result.EffectiveProfile;Samples=@($result.Samples)
+        ExpectedInputTokens=$probe.InputTarget;ExpectedOutputTokens=$probe.OutputTarget;Workload=(Get-AdaptivePolicy).PerformanceWorkload})
+    # Always publish the actual failed sample diagnostics as well as success.
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-sample-diagnostics.json') (Get-AdaptiveJsonBytes $sampleDiagnostics.ToArray()) -Replace
     # A tiny model may stop before 64 tokens. Preserve actual sample status;
     # do not loosen the qualification policy or count invalid samples as OK.
     if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or $result.EffectiveProfile.EffectiveKvCache -cne $cache -or

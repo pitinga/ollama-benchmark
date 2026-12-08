@@ -23,6 +23,36 @@ function New-AdaptiveRuntimePrompt {
     }
     $builder.ToString()
 }
+# Fixed code-continuation workload, independent of candidate/cache/thread
+# settings. Distinct repeat prefixes prevent warm-prefix reuse within a
+# probe; the exact same input is used to compare equivalent configurations.
+# No EOS suppression, stop-token overrides, or synthetic metrics.
+function New-AdaptivePerformancePrompt {
+    param([ValidateRange(1,65536)][int]$Target,[ValidateRange(0,100)][int]$RepeatIndex)
+    $identity="RAW_CODE_CONTINUATION_V1|$Target|$RepeatIndex"
+    $nonce=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).ToLowerInvariant()
+    $lines=[Collections.Generic.List[string]]::new()
+    $lines.Add("// Synthetic repository reference $nonce")
+    $count=[math]::Max(1,[int][math]::Floor(($Target-100)/105))
+    for($i=0;$i -lt $count;$i++){
+        $lines.Add("// File src/main/java/example/Service$i.java")
+        $lines.Add(('package example; public class Service{0} {{ private final String tenant = "tenant-{0}"; public String normalize(String value) {{ if(value == null) throw new IllegalArgumentException("missing value"); return value.trim().toLowerCase(java.util.Locale.ROOT); }} }}' -f $i))
+        $lines.Add("// File pipelines/module-$i.yml")
+        $lines.Add('// steps:')
+        $lines.Add("// - script: echo module-$i")
+        $lines.Add("//   displayName: Validate module $i")
+    }
+    $lines.Add('// File src/test/java/example/GeneratedValidationCases.java')
+    $lines.Add('// Generated table of 10000 validation methods, numbered consecutively.')
+    $lines.Add('public class GeneratedValidationCases {')
+    for($i=1;$i -le 10;$i++){
+        $lines.Add(('    public static int case{0:D4}(int value) {{ return value + {0}; }}' -f $i))
+    }
+    # End inside the next method so the model continues code, rather than
+    # asking a tiny instruction model to decide how much prose to write.
+    $lines.Add('    public static int case0011(int value) { return value +')
+    $lines -join "`n"
+}
 function Get-AdaptiveRuntimeOptions {
     param($Probe,[int]$OutputTokens)
     $o=@{num_gpu=[int]$Probe.Gpu;num_ctx=[int]$Probe.Context;num_predict=$OutputTokens;temperature=0;seed=42}
@@ -148,8 +178,11 @@ function Invoke-AdaptiveRuntimeProbe {
         $timeout=[int][math]::Min(1800,[math]::Max(420,420*[math]::Ceiling($Probe.InputTarget/4000.0)))
         for ($i=0;$i -lt $Probe.Repeats;$i++) {
             & $reserve
-            $nonce=[guid]::NewGuid().ToString('N')
-            $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce
+            $payload.prompt=New-AdaptivePerformancePrompt $Probe.InputTarget $i
+            $promptHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($payload.prompt))).ToLowerInvariant()
+            # Raw code completion is only the performance workload. Retrieval
+            # and heuristic/functional tasks retain normal chat formatting.
+            $payload.raw=$true
             $payload.stream=$true
             $wallBudget=Get-AdaptiveGenerationWallBudget $Probe.OutputTarget
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard $wallBudget
@@ -170,11 +203,18 @@ function Invoke-AdaptiveRuntimeProbe {
             Assert-AdaptiveRunnerProfile $current $Probe $allocation
             $rate=if($m.eval_count -gt 0 -and $m.eval_duration -gt 0){[double]$m.eval_count/($m.eval_duration/1e9)}else{0}
             $promptRate=if($m.prompt_eval_count -gt 0 -and $m.prompt_eval_duration -gt 0){[double]$m.prompt_eval_count/($m.prompt_eval_duration/1e9)}else{0}
-            $valid=($m.done -eq $true -and $m.done_reason -cin @('stop','length') -and $m.eval_count -ge $Probe.OutputTarget -and
-                $m.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
-                $m.prompt_eval_count+$m.eval_count -le $Probe.Context -and $rate -gt 0 -and $promptRate -gt 0 -and
-                $r.FirstTextSec -gt 0 -and $r.Answer -and !$r.ThinkingObserved)
-            $sample=[ordered]@{Status=if($valid){'OK'}else{'INVALID_SAMPLE'};InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;Rate=$rate;DoneReason=$m.done_reason;PromptRate=$promptRate;TtftSec=$r.FirstTextSec;WallSec=$r.WallSec;CachedInputTokens=$m.prompt_eval_cached_count}
+            $invalidReasons=[Collections.Generic.List[string]]::new()
+            if ($m.done -ne $true){$invalidReasons.Add('INCOMPLETE_RESPONSE')}
+            if ($m.done_reason -cnotin @('stop','length')){$invalidReasons.Add('UNEXPECTED_DONE_REASON')}
+            if (!($m.eval_count -ge $Probe.OutputTarget)){$invalidReasons.Add('OUTPUT_TOO_SHORT')}
+            if (!($m.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8))){$invalidReasons.Add('INPUT_TOO_SHORT')}
+            if (!($m.prompt_eval_count+$m.eval_count -le $Probe.Context)){$invalidReasons.Add('CONTEXT_OVERFLOW')}
+            if (!($rate -gt 0 -and $promptRate -gt 0 -and $r.FirstTextSec -gt 0)){$invalidReasons.Add('INVALID_TIMING')}
+            if (!$r.Answer){$invalidReasons.Add('EMPTY_TEXT')}
+            if ($r.ThinkingObserved){$invalidReasons.Add('THINKING_OBSERVED')}
+            $valid=($invalidReasons.Count -eq 0)
+            $sample=[ordered]@{Status=if($valid){'OK'}else{'INVALID_SAMPLE'};InputTokens=$m.prompt_eval_count;OutputTokens=$m.eval_count;Rate=$rate;DoneReason=$m.done_reason;PromptRate=$promptRate;TtftSec=$r.FirstTextSec;WallSec=$r.WallSec;CachedInputTokens=$m.prompt_eval_cached_count
+                Workload=$policy.PerformanceWorkload;PromptSha256=$promptHash;InvalidReasons=$invalidReasons.ToArray()}
             if ($null -ne $Probe.DraftNumPredict -and $Probe.DraftNumPredict -gt 0) {
                 # A generation must add its own fresh runner counter event.
                 # Allow a short bounded log-flush interval, not a second
@@ -204,6 +244,9 @@ function Invoke-AdaptiveRuntimeProbe {
             }
             $samples.Add([pscustomobject]$sample)
             Write-Host ("[{0:HH:mm:ss}] [SAMPLE] {1}/{2} | {3:N2} tokens/s | {4} tokens | {5} | free RAM {6:N2} GiB" -f (Get-Date),($i+1),$Probe.Repeats,$sample.Rate,$sample.OutputTokens,$sample.Status,($stats.Minimum/1GB))
+            if (!$valid){
+                Write-Warning ("[SAMPLE] Invalid: {0} | input {1}/{2} | output {3}/{4} | done_reason={5}" -f ($sample.InvalidReasons -join ','),$sample.InputTokens,$Probe.InputTarget,$sample.OutputTokens,$Probe.OutputTarget,$sample.DoneReason)
+            }
             & $reserve
         }
         if ($ProfileVerify) {
@@ -219,6 +262,7 @@ function Invoke-AdaptiveRuntimeProbe {
             & $reserve
             $nonce=[guid]::NewGuid().ToString('N')
             $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce -Retrieval
+            $payload.raw=$false
             $payload.options=Get-AdaptiveRuntimeOptions $Probe 96
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate

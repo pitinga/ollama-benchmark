@@ -11,6 +11,7 @@ function Get-AdaptivePolicy {
         QualityMinTokensPerSecond = 10.0
         MinimumConfirmationSamples = 2
         QuickOutputTokens = 64
+        PerformanceWorkload = 'RAW_CODE_CONTINUATION_V1'
         GenerationWallBudgetMultiplier = 2.0
         GenerationWallBudgetGraceSec = 15.0
         ContextSteps = @(2048,4096,8192,16384,32768,65536)

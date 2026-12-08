@@ -10,7 +10,7 @@ $script:Checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
 $c=@{Name='example:2b';Digest=('a'*64);Installed=$true;Locality='LOCAL_VERIFIED';TextGeneration=$true}
 $p=New-AdaptiveProbe 'probe' 0 8 4096
-$script:loaded=$false;$script:events=[Collections.Generic.List[string]]::new();$script:fail=$false;$script:cancelGeneration=$false
+$script:loaded=$false;$script:events=[Collections.Generic.List[string]]::new();$script:fail=$false;$script:cancelGeneration=$false;$script:shortGeneration=$false;$script:performancePrompts=[Collections.Generic.List[string]]::new()
 $request={
     param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
     if ($guard) {& $guard}
@@ -27,6 +27,14 @@ $request={
                 return @{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=1;WallSec=2+$wallBudget;GenerationWallBudgetSec=$wallBudget}
             }
             $answer='valid output';$output=$p.OutputTarget
+            if ($p.Kind -ne 'HeuristicReview' -and $body.prompt -notmatch 'policyCode: POLICY-'){
+                Assert-Equal $body.raw $true 'performance uses raw continuation'
+                Assert-Equal $body.options.num_predict $p.OutputTarget 'production output target preserved'
+                $script:performancePrompts.Add($body.prompt)
+                if ($script:shortGeneration){$output=16}
+            } else {
+                Assert-Equal ([bool]$body.raw) $false 'retrieval and heuristic retain normal formatting'
+            }
             if ($p.Kind -eq 'HeuristicReview') {$answer='{"issues":["one"],"patch":"Write-Host 1","tests":["verify"]}'}
             if ($body.prompt -match 'policyCode: POLICY-([a-f0-9]+)') {$answer="POLICY-$($Matches[1]) LAST-$($Matches[1])";$output=24}
             @{Data=@{done=$true;done_reason='stop';eval_count=$output;eval_duration=$output*1e9/12;prompt_eval_count=$p.InputTarget;prompt_eval_duration=$p.InputTarget*1e9/100};Answer=$answer;FirstTextSec=1.0;ThinkingObserved=$false;WallSec=2}
@@ -44,6 +52,23 @@ Assert-Equal $d.Samples[0].Rate 12 'API token counter rate'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,generate,unload,CLEARED' 'ownership and reuse'
 Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'runtime feeds ladder'
 Assert-Equal $d.MinFreeRamBytes 3GB 'sampled memory'
+Assert-Equal $d.Samples[0].Workload 'RAW_CODE_CONTINUATION_V1' 'workload recorded'
+Assert-Equal ($d.Samples[0].PromptSha256 -cne $d.Samples[1].PromptSha256) $true 'repeat identities distinct'
+Assert-Equal $script:performancePrompts[0] (New-AdaptivePerformancePrompt $p.InputTarget 0) 'fixed prompt across equivalent settings'
+Assert-Equal $script:performancePrompts[1] (New-AdaptivePerformancePrompt $p.InputTarget 1) 'second fixed prompt'
+Assert-Equal ((New-AdaptivePerformancePrompt 512 0) -cne (New-AdaptivePerformancePrompt 512 1)) $true 'repeat prefixes differ'
+Assert-Equal ((New-AdaptivePerformancePrompt 512 0).EndsWith('return value +')) $true 'code continuation boundary'
+Assert-Equal $d.Samples[0].InvalidReasons.Count 0 'valid reason list empty'
+$script:shortGeneration=$true;$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $d.Status 'INVALID_SAMPLE' 'premature stop remains invalid'
+Assert-Equal $d.Samples.Count 2 'invalid attempts retained without retry or replacement'
+Assert-Equal ($d.Samples[0].InvalidReasons -join ',') 'OUTPUT_TOO_SHORT' 'short output reason'
+Assert-Equal $d.Samples[0].OutputTokens 16 'actual short output count preserved'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).RateEvidenceValid $false 'short output cannot qualify'
+Assert-Equal (Get-AdaptiveContextDecision $p $d).Prune $false 'short output cannot prune'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'short output safely unloads without retrieval'
+$script:shortGeneration=$false
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) { @{Status='RAM_ADMISSION_DEFERRED'} } $journal -Request {throw 'must not request'} -FreeBytes $free
 Assert-Equal $d.Status 'RAM_ADMISSION_DEFERRED' 'preflight denial'
 $script:events.Clear();$script:fail=$true

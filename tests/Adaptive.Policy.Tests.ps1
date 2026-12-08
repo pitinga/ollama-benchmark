@@ -11,6 +11,7 @@ function New-Sample([double]$Rate,[string]$Status='OK',[int]$Tokens=64,[string]$
 }
 $p = Get-AdaptivePolicy
 Assert-Equal $p.Protocol '3.8' 'protocol'
+Assert-Equal $p.PerformanceWorkload 'RAW_CODE_CONTINUATION_V1' 'versioned performance workload'
 Assert-Equal $p.ReserveRamBytes 1073741824 'reserve'
 Assert-Equal $p.EmergencyRamBytes 536870912 'floor'
 Assert-Equal ($p.OutputRoot -ne $p.HistoricalRoot) $true 'separate roots'

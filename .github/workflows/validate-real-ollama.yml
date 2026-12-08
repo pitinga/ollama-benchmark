@@ -208,6 +208,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-ci-receipt.json
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
             ${{ runner.temp }}/real-ollama-cache-transition.json
+            ${{ runner.temp }}/real-ollama-sample-diagnostics.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn
