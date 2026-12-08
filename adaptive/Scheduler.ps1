@@ -47,11 +47,17 @@ function Get-AdaptiveNextCandidate {
     # Unknown metadata is not treated as evidence for inherited pruning.
     $eligible=@($Candidates | Where-Object {$_.Status -ceq 'PENDING'})
     if (!$eligible.Count) {return}
-    $groups = @($eligible | Group-Object Family | ForEach-Object {
-        $family=$_.Name
+    $byFamily=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach($member in $eligible){
+        $family=[string]$member.Family
+        if (!$byFamily.ContainsKey($family)){$byFamily.Add($family,[Collections.Generic.List[object]]::new())}
+        $byFamily[$family].Add($member)
+    }
+    $groups=@(foreach($family in $byFamily.Keys){
         $last=-1
         for($i=0;$i -lt $FamilyHistory.Count;$i++){if($FamilyHistory[$i] -ceq $family){$last=$i}}
-        [pscustomobject]@{Name=$family;Last=$last;Candidates=$_.Group}
-    } | Sort-Object Last,Name)
-    $groups[0].Candidates | Sort-Object -Property @{Expression={if ($null -eq $_.ParametersB -or $_.ParametersB -le 0){[double]::PositiveInfinity}else{[double]$_.ParametersB}}},@{Expression={switch ($_.Quantization) {'Q4_K_M'{0} 'Q3_K_M'{1} 'Q2_K'{2} 'Q5_K_M'{3} default{4}}}},Name | Select-Object -First 1
+        [pscustomobject]@{Name=$family;Last=$last;Candidates=$byFamily[$family].ToArray()}
+    })
+    $groups=@($groups|Sort-Object Last,Name)
+    $groups[0].Candidates | Sort-Object -Property @{Expression={if ($null -eq $_.ParametersB -or $_.ParametersB -le 0){[double]::PositiveInfinity}else{[double]$_.ParametersB}}},@{Expression={switch ($_.Quantization) {'Q4_K_M'{0} 'Q3_K_M'{1} 'Q2_K'{2} 'Q5_K_M'{3} default{4}}}},@{Expression={[string]$_.Name}} | Select-Object -First 1
 }

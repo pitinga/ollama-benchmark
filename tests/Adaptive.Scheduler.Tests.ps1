@@ -72,4 +72,7 @@ Assert-Equal (Get-AdaptiveNextCandidate $nodes).Name 'a:2b' 'smallest first'
 Assert-Equal (Get-AdaptiveNextCandidate $nodes @('a')).Name 'b:3b' 'fair family scheduling'
 $nodes[1].Status='SKIPPED_ANCESTOR_BELOW_FLOOR'
 Assert-Equal (Get-AdaptiveNextCandidate $nodes @('b')).Name 'a:8b' 'skip pruned nodes'
+$orderedNodes=@([ordered]@{Name='a:8b';Family='a';ParametersB=8;Status='PENDING'},[ordered]@{Name='a:2b';Family='a';ParametersB=2;Status='PENDING'},[ordered]@{Name='b:3b';Family='b';ParametersB=3;Status='PENDING'})
+Assert-Equal (Get-AdaptiveNextCandidate $orderedNodes).Name 'a:2b' 'ordered smallest first'
+Assert-Equal (Get-AdaptiveNextCandidate $orderedNodes @('a')).Name 'b:3b' 'ordered fair family scheduling'
 Write-Host "$script:Checks hardware and scheduler assertions passed."

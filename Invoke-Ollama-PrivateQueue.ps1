@@ -88,6 +88,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'PENDING'})) {
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
+            Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
             foreach($profile in @($old[0].Profiles)){
                 $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
                 if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true) {$node.Profiles+=@($profile)}
@@ -101,6 +102,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             $node.Q5AuthorizationSha256=$auth.Sha256;$node.Status='PENDING'
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1){throw 'Q5: missing saved candidate.'}
+            Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
             foreach($profile in @($old[0].Profiles)){
                 $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
                 $profileIdentity=Read-AdaptiveStageJson (Join-Path $root "$($profile.Campaign)/identity.json")

@@ -75,10 +75,22 @@ function Get-AdaptivePrivateQueueProfileEvidence {
     }
     $data
 }
+# Cache references are dictionaries in production and on JSON resume.
+# Never resolve their keys via Group-Object property adapters.
+function Assert-AdaptiveUniqueCacheEvidence {
+    param([AllowEmptyCollection()][object[]]$Profiles=@(),[string]$Scope='profile')
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($profile in $Profiles){
+        if ($profile -isnot [Collections.IDictionary]){throw "QUEUE: invalid $Scope cache evidence."}
+        $cache=$profile['Cache']
+        if ($cache -isnot [string] -or $cache -cnotin @('q8_0','q4_0')){throw "QUEUE: invalid $Scope cache evidence."}
+        if (!$seen.Add($cache)){throw "QUEUE: duplicate $Scope cache evidence: $cache"}
+    }
+}
 function Get-AdaptivePrivateQueueOutcome {
     param([string]$Root,$Node,[string]$QueueIdentity)
     $profiles=@($Node.Profiles)
-    if (@($profiles|Group-Object Cache|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate cache evidence.'}
+    Assert-AdaptiveUniqueCacheEvidence $profiles
     $evidence=@(foreach($profile in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity})
     if ($profiles.Count -ne 2) {return 'PROFILE_PENDING'}
     # Never label a model rejected on a single cache profile.
@@ -154,7 +166,9 @@ function Invoke-AdaptivePrivateQueue {
             Write-Host ("[{0:HH:mm:ss}] [PROFILE] {1} | {2}: {3}" -f (Get-Date),$node.Name,$cache,$out.Status)
             if ($out.Status -cne 'PERFORMANCE_RECORDED') {$node.Status=$out.Status;break}
             if ($out.Profile.Cache -cne $cache) {throw 'QUEUE: profile result mismatch.'}
-            $node.Profiles=@($node.Profiles)+@($out.Profile)
+            $nextProfiles=@($node.Profiles)+@($out.Profile)
+            Assert-AdaptiveUniqueCacheEvidence $nextProfiles
+            $node.Profiles=$nextProfiles
             & $Save $Nodes
         }
         if ($node.Status -ceq 'PENDING') {
@@ -182,7 +196,7 @@ function Get-AdaptivePrivateQueueComparison {
     $policy=Get-AdaptivePolicy
     $records=[Collections.Generic.List[object]]::new()
     $profiles=@($Node.Profiles)
-    if (@($profiles|Group-Object {$_.Cache}|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate comparison cache.'}
+    Assert-AdaptiveUniqueCacheEvidence $profiles -Scope 'comparison'
     foreach($profile in $profiles) {
         $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity
         if (@($data.Qualifications).Count -gt 1) {throw 'QUEUE: invalid comparison qualification count.'}
@@ -208,7 +222,7 @@ function Get-AdaptivePrivateQueueComparison {
     $rungs=@(foreach($ctx in $policy.ContextSteps) {
         $rows=@($records.ToArray()|Where-Object {$_.Context -eq $ctx})
         if (!$rows.Count) {continue}
-        if (@($rows|Group-Object {$_.Cache}|Where-Object Count -gt 1).Count) {throw 'QUEUE: duplicate comparison rung.'}
+        Assert-AdaptiveUniqueCacheEvidence $rows -Scope 'comparison rung'
         $qualified=@($rows|Where-Object {$_.Decision.ContextQualified})
         $best=$null
         if ($qualified.Count) {
@@ -415,6 +429,7 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     }
     if ($referenceNodes.Count -ne 1){Write-Verbose "Q5: expected one Q4 reference, found $($referenceNodes.Count).";return}
     $referenceProfiles=@($referenceNodes[0].Profiles)
+    Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
     if ($referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'){
         Write-Verbose "Q5: incomplete dual-cache evidence: $($referenceCaches -join ',').";return

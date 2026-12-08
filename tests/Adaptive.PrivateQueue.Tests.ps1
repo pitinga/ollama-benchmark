@@ -70,6 +70,20 @@ try {
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PROFILE_PENDING' 'single cache does not reject'
     $n.Profiles+=@((Make-Profile 'q4_0' 5))
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PERFORMANCE_RECORDED' '5 t/s never definitively rejected'
+    # Production ordered references and persisted JSON round trip.
+    $orderedProfiles=@(foreach($profile in $n.Profiles){
+        [ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256}
+    })
+    $orderedNode=[ordered]@{Digest=$digest;Profiles=$orderedProfiles}
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $orderedNode $queueId) 'PERFORMANCE_RECORDED' 'production ordered caches distinct'
+    $roundTrip=ConvertFrom-AdaptiveJson ([Text.Encoding]::UTF8.GetString((Get-AdaptiveJsonBytes $orderedNode)))
+    Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $roundTrip $queueId) 'PERFORMANCE_RECORDED' 'JSON rehydrated caches distinct'
+    Assert-Throws {Get-AdaptivePrivateQueueOutcome $root ([ordered]@{Digest=$digest;Profiles=@($orderedProfiles[0],$orderedProfiles[0])}) $queueId} 'actual duplicate cache rejected'
+    Assert-Throws {Get-AdaptivePrivateQueueComparison $root ([ordered]@{Digest=$digest;Profiles=@($orderedProfiles[0],$orderedProfiles[0])}) $queueId} 'comparison duplicate cache rejected'
+    Assert-Throws {Assert-AdaptiveUniqueCacheEvidence @([ordered]@{Cache='f16'})} 'unsupported cache rejected'
+    Assert-Throws {Assert-AdaptiveUniqueCacheEvidence @([ordered]@{Campaign='fixture'})} 'missing cache rejected'
+    Assert-Throws {Assert-AdaptiveUniqueCacheEvidence @([ordered]@{Cache='Q8_0'})} 'case mismatch rejected'
+    Assert-AdaptiveUniqueCacheEvidence @()
     $n.Profiles[1]=Make-Profile 'q4_0' 4.9 $false
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PERFORMANCE_DEFERRED' 'incomplete profile not rejected'
     $n.Profiles[1]=Make-Profile 'q4_0' 4.9 $true 'q8_0'
@@ -117,6 +131,10 @@ try {
     Assert-Equal $comparison.QualityReplayCandidate.Cache 'q4_0' '16K profile identified'
     Assert-Equal $comparison.QualityReplayCandidate.Status 'RECORDED_NOT_REPLAYED' 'no quality claim'
     Assert-Equal $comparison.QualityComplete $false 'performance never marks quality complete'
+    $orderedNode=[ordered]@{Digest=$digest;Profiles=@(foreach($profile in $n.Profiles){[ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256}})}
+    $comparison=Get-AdaptivePrivateQueueComparison $root $orderedNode $queueId
+    Assert-Equal $comparison.Rungs[0].BothContextEvidenceValid $true 'production ordered comparison rows distinct'
+    Assert-Equal $comparison.Rungs[0].PreferredMeasuredCache 'q4_0' 'ordered comparison retains winner'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('private-queue-pressure-'+[guid]::NewGuid())
 function New-PressureFixture([string]$Name,[string]$Digest,[bool]$Quality){

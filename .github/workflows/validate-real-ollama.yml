@@ -155,16 +155,18 @@ jobs:
           $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
           $root=Join-Path $dir 'ollama-benchmark-adaptive/state/ollama-benchmark-adaptive'
           $savedPath=$env:PATH
+          $budgetMinutes=15
+          $campaignTimer=[Diagnostics.Stopwatch]::StartNew()
           $foreign=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,11435)
           $foreign.ExclusiveAddressUse=$true
           $foreign.Start()
           try {
             $env:PATH="$([IO.Path]::GetDirectoryName($pwsh));$env:SystemRoot\System32;$env:SystemRoot"
-            & $pwsh -NoProfile -NonInteractive -File $script -Hours 0.2 -OllamaExecutable $ollama
+            & $pwsh -NoProfile -NonInteractive -File $script -Hours 0.25 -OllamaExecutable $ollama
             if ($LASTEXITCODE -ne 0){throw 'E2E: distributed benchmark failed.'}
             $other=@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object LocalPort -eq 11435)
             if ($other.Count -ne 1 -or $other[0].OwningProcess -ne $PID){throw 'E2E: foreign listener was not preserved.'}
-          } finally {$env:PATH=$savedPath;$foreign.Stop()}
+          } finally {$campaignTimer.Stop();$env:PATH=$savedPath;$foreign.Stop()}
           $queues=@(Get-ChildItem (Join-Path $root 'private-queues') -Recurse -Filter queue-summary.json -File)
           if ($queues.Count -ne 1){throw 'E2E: expected one actual queue receipt.'}
           $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
@@ -189,7 +191,7 @@ jobs:
           })
           if (!$usedPorts.Count){throw 'E2E: no owned server receipts.'}
           if (@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object {$_.LocalPort -in $usedPorts}).Count){throw 'E2E: private listener survived.'}
-          [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;Profiles=$profiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
+          [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;BudgetMinutes=$budgetMinutes;ActualElapsedSeconds=[math]::Round($campaignTimer.Elapsed.TotalSeconds,3);Profiles=$profiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
       - name: Capture portable store diagnostics even on failure
         if: always()
         shell: pwsh
