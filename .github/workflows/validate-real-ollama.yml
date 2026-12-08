@@ -182,7 +182,7 @@ jobs:
           $cpuMemory=[Collections.Generic.List[object]]::new()
           $validSamples=0
           foreach($profile in $profiles){
-            $summary=Join-Path $root "$($profile.Campaign)/performance-summary.json"
+            $summary=Join-Path $root "$($profile.Campaign)/performance-summary-$($profile.SummarySha256).json"
             if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
             foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
               $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
@@ -206,6 +206,29 @@ jobs:
             throw 'E2E: missing CPU memory evidence or workload estimate below measured runner allocation.'
           }
           if (!$validSamples){throw 'E2E: zero valid measured samples.'}
+          $logs=@(Get-ChildItem -LiteralPath (Join-Path $root 'operational-logs') -Filter '*.jsonl' -File)
+          if ($logs.Count -ne 1){throw 'E2E: expected one durable session log.'}
+          $events=@(Get-Content -LiteralPath $logs[0].FullName|ForEach-Object {ConvertFrom-Json -InputObject $_ -AsHashtable})
+          if ($events[0].Event -cne 'SESSION_STARTED' -or $events[-1].Event -cne 'SESSION_FINISHED' -or
+              @($events|Where-Object {$_.Schema -ne 1 -or !$_.Utc}).Count -or
+              !@($events|Where-Object {$_.Event -ceq 'PROBE_FINISHED' -and $_.Fields.ValidSamples -gt 0}).Count){
+            throw 'E2E: durable log lacks session boundaries or actual measured progress.'
+          }
+          $logged=$events[-1].Fields
+          if ($logged.Queue -cne $queue.Queue -or $logged.Discovered -ne @($queue.Candidates).Count -or
+              $logged.Attempted -ne @($queue.Candidates|Where-Object AttemptedThisRun -eq $true).Count -or $logged.Profiles -ne $profiles.Count){
+            throw 'E2E: durable log aggregate disagrees with queue receipt.'
+          }
+          $expectedCounts=@{}
+          foreach($row in $queue.Candidates){
+            if ([string]::IsNullOrWhiteSpace([string]$row.Status)){throw 'E2E: empty status.'}
+            $expectedCounts[[string]$row.Status]=1+[int]$expectedCounts[[string]$row.Status]
+          }
+          if ($logged.StatusCounts.Count -ne $expectedCounts.Count){throw 'E2E: status group count mismatch.'}
+          foreach($status in $expectedCounts.Keys){
+            if ($logged.StatusCounts[$status] -ne $expectedCounts[$status]){throw 'E2E: status group count mismatch.'}
+          }
+          Copy-Item -LiteralPath $logs[0].FullName -Destination (Join-Path $env:RUNNER_TEMP 'portable-operational.jsonl')
           $usedPorts=@(foreach($receipt in Get-ChildItem (Join-Path $root 'owned-server-logs') -Recurse -Filter session.json -File){
             $session=Get-Content -LiteralPath $receipt.FullName -Raw|ConvertFrom-Json -AsHashtable
             if ($session.State -cne 'STOPPED'){throw 'E2E: unresolved server receipt.'}
@@ -235,6 +258,8 @@ jobs:
             ${{ runner.temp }}/real-ollama-cache-transition.json
             ${{ runner.temp }}/real-ollama-sample-diagnostics.json
             ${{ runner.temp }}/real-ollama-recovery.json
+            ${{ runner.temp }}/real-ollama-phase4.json
+            ${{ runner.temp }}/portable-operational.jsonl
             ${{ runner.temp }}/portable-cpu-memory.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json

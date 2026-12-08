@@ -293,7 +293,7 @@ function Invoke-AdaptiveRuntimeProbe {
         # Only actual generation requests may isolate an ordinary model failure.
         # Inventory/identity/protocol errors and ambiguous cleanup remain fatal.
         $generationDeferred=($owned -and !$ReviewCase -and $generationRequestActive -and (
-            $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=(0|[45][0-9]{2}) sha256=[a-f0-9]{64}$' -or
+            $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=(0|400|408|422|429|500|502|503|504) sha256=[a-f0-9]{64}$' -or
             $failure.Exception.Message -cmatch '^HTTP_ERROR: (400|422|429|500|502|503|504) from /api/generate$' -or
             $failure.Exception.Message -ceq 'HTTP_TIMEOUT: bounded request timed out.'))
         $timeDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cin @('TIME_BUDGET: no request time remaining.','TIME_BUDGET: campaign deadline reached.') -and [datetime]::UtcNow -ge $DeadlineUtc)

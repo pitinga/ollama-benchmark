@@ -43,6 +43,8 @@ if ($CrashRoot -or $CrashCampaign){
         $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -Cache $workerIdentity.RuntimeProfile.RequestedKvCache
         $workerCandidate=@{Name=$workerSession.ModelName;Digest=$workerIdentity.ManifestDigest}
         $workerProbe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$workerIdentity.Hardware.LogicalCpus)) 2048 64
+        $script:AdaptiveOperationLogPath=Join-Path $workerRoot 'crash-operational.jsonl'
+        Write-AdaptiveOperationalEvent 'PROBE_STARTED' @{Campaign=$workerStore.IdentityHash;Digest=$workerCandidate.Digest;Probe=$workerProbe.Id}
         Set-AdaptiveOwnershipJournal $workerStore OWNED_INTENT $workerCandidate $workerProbe -SessionNonce $workerSession.Nonce
         $workerPayload=@{model=$workerCandidate.Name;prompt='';options=(Get-AdaptiveRuntimeOptions $workerProbe $workerProbe.OutputTarget);stream=$false;keep_alive='5m'}
         if ('thinking' -cin @($workerSession.Show.capabilities)){$workerPayload.think=$false}
@@ -50,6 +52,7 @@ if ($CrashRoot -or $CrashCampaign){
         if ($workerLoaded.Data.done -ne $true){throw 'REAL_CI: worker load not acknowledged.'}
         $workerRunner=Get-AdaptiveOwnedRunner (Invoke-AdaptiveOwnedServerRequest $workerSession '/api/ps' $null 15 $workerDeadline) $workerCandidate
         Assert-AdaptiveRunnerProfile $workerRunner $workerProbe
+        Write-AdaptiveOperationalEvent 'RUNNER_LOADED' @{Campaign=$workerStore.IdentityHash;Digest=$workerCandidate.Digest;Probe=$workerProbe.Id}
         # Record live runner process identities from the actual private job.
         # The controller waits on exact handles, not process names or reused PIDs.
         $workerChildren=@(foreach($childInfo in Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object ParentProcessId -eq $workerSession.Process.Id){
@@ -260,17 +263,68 @@ try {
         throw 'REAL_CI: retention check changed a protected model.'
     }
     $warmStageEvidence.ProtectedStatus=$retained.Status
-    # The second manifest was used only to test storage. Explicitly abandon
-    # this hosted fixture, leaving the measured Q2 model protected.
+    # The second manifest is an isolated negative generation fixture as
+    # well as a storage fixture; it must never acquire a performance score.
     $siblingPromotion=Invoke-AdaptivePrivateStorePromotion $root $sibling.Digest $protected $deadline $offline
     if ($siblingPromotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw 'REAL_CI: second promotion failed.'}
+    Assert-AdaptiveAutomaticReviewStore $root $sibling.Digest $siblingReview $deadline
+    $session=Start-AdaptiveOwnedServer $root $sibling.Digest $protected $exe $deadline -Cache q8_0 -Port $port
+    $siblingRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
+        # Deliberately malformed options only on the first real generation,
+        # never on the inventory, load or unload request. The real server
+        # must return HTTP 400; no response or measurement is mocked.
+        if ($path -ceq '/api/generate' -and $body.prompt -and $body.stream -eq $true){
+            $badBody=$body.Clone();$badBody.options='not-an-options-object'
+            return (Invoke-AdaptiveOwnedServerRequest $session $path $badBody $timeout $until $guard $wallBudget)
+        }
+        Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget
+    }
+    $failureCatalog=Get-AdaptiveInstalledPilotCatalog $deadline -Request $siblingRequest
+    $failureCandidate=$failureCatalog.Candidates[0]
+    if ($failureCatalog.Candidates.Count -ne 1 -or $failureCandidate.Digest -cne $sibling.Digest -or
+        $failureCandidate.Quantization -cne 'Q4_K_M'){throw 'REAL_CI: wrong failure fixture identity.'}
+    $failureSource=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $failureIdentity=[ordered]@{Protocol='3.8';Hardware=$hardware;OllamaVersion=$session.Version
+        CatalogSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $failureCatalog));SourceSha256=$failureSource;Workload=(Get-AdaptivePolicy)
+        RuntimeProfile=@{Mode='PRIVATE_STAGED_MODEL_PILOT';RequestedKvCache='q8_0';ExecutableSha256=$session.ExecutableSha256}
+        ManifestDigest=$sibling.Digest;ModelsDirectory=$session.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
+    $failureStore=New-AdaptiveCampaignStore $root $failureIdentity
+    $failureProbe=New-AdaptiveProbe 'real-ci-http-failure' 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+    $failureAdmit={param($c,$p)
+        $estimate=Get-AdaptiveContextBufferEstimate $c $p.Context
+        if (!$estimate -or $estimate.Bytes -gt $siblingReview.ContextBufferBytes){throw 'REAL_CI: failure fixture geometry differs from review.'}
+        $available=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes)
+            ModelDiskFreeBytes=(Get-AdaptiveDiskBytes $root);ReportDiskFreeBytes=(Get-AdaptiveDiskBytes $root)
+            SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
+        Get-AdaptiveHardwareAdmission $c $available $estimate.Bytes
+    }
+    $failureJournal={param($state,$c,$p) Set-AdaptiveOwnershipJournal $failureStore $state $c $p -SessionNonce $session.Nonce}
+    $failureProfileStart={param($c,$p) New-AdaptiveLogCursor $session}
+    $failureProfileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $session $cursor) q8_0 -Probe $p}
+    $failureMeasure={param($c,$p)
+        Invoke-AdaptiveRuntimeProbe $c $p $deadline $failureAdmit $failureJournal -Request $siblingRequest -ProfileStart $failureProfileStart -ProfileVerify $failureProfileVerify
+    }
+    $failureResult=Invoke-AdaptiveCheckpointedProbe $failureStore $failureCandidate $failureProbe $failureMeasure
+    if ($failureResult.Status -cne 'GENERATION_ERROR_DEFERRED' -or $failureResult.Reason -cne 'HTTP_ERROR: 400 from /api/generate' -or
+        @($failureResult.Samples).Count -ne 0 -or (Get-AdaptiveContextDecision $failureProbe $failureResult).Prune -or
+        @(Get-ChildItem -LiteralPath (Join-Path $failureStore.Directory 'probes') -Filter '*.json' -File).Count -or
+        (Read-AdaptiveStageJson $failureStore.Journal).State -cne 'CLEARED' -or
+        @((Invoke-AdaptiveOwnedServerRequest $session '/api/ps' $null 15 $deadline).Data.models).Count){
+        throw "REAL_CI: negative real generation did not isolate correctly (status=$($failureResult.Status), reason=$($failureResult.Reason))."
+    }
+    Stop-AdaptiveOwnedServer $session;$session=$null
+    if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: failed candidate server not offline.'}
+    $failureEvidence=[ordered]@{FailedManifest=$sibling.Digest;Status=$failureResult.Status;Reason=$failureResult.Reason
+        CheckpointWritten=$false;Samples=0;OwnedRunnerCleared=$true;ServerStopped=$true;FollowingManifest=$manifest.Digest;FollowingValidSamples=0}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $failureEvidence)
+    Write-Host 'REAL_CI: real HTTP 400 isolated; next independently reviewed candidate will measure.'
     $evidenceDir=Join-Path $root 'ci-storage-fixtures'
     $decisionDir=Join-Path $root 'download-staging/retention-decisions'
     $null=[IO.Directory]::CreateDirectory($decisionDir)
     $null=[IO.Directory]::CreateDirectory($evidenceDir)
     $relativeEvidence="ci-storage-fixtures/$($sibling.Digest).json"
     $evidencePath=Join-Path $root $relativeEvidence
-    $evidenceBytes=Get-AdaptiveJsonBytes @{ManifestDigest=$sibling.Digest;Purpose='STORAGE_ONLY';State='ABANDONED';Commit=$env:GITHUB_SHA}
+    $evidenceBytes=Get-AdaptiveJsonBytes @{ManifestDigest=$sibling.Digest;Purpose='STORAGE_AND_NEGATIVE_HTTP_FIXTURE';State='ABANDONED';Commit=$env:GITHUB_SHA}
     $evidenceSha=Get-AdaptiveSha256 $evidenceBytes
     Write-AdaptiveAtomicBytes $evidencePath $evidenceBytes
     Write-AdaptiveAtomicBytes (Join-Path $decisionDir "$($sibling.Digest).json") (Get-AdaptiveJsonBytes @{
@@ -391,11 +445,18 @@ try {
     Write-Host "REAL_CI: cache $cache measured and stopped; same store verified."
     }
     if ($cacheResults.Count -ne 2){throw 'REAL_CI: both cache profiles required.'}
+    $failureEvidence.FollowingValidSamples=0
+    foreach($entry in $cacheResults){$failureEvidence.FollowingValidSamples+=$entry.ValidSamples}
+    if ($failureEvidence.FailedManifest -ceq $failureEvidence.FollowingManifest -or $failureEvidence.FollowingValidSamples -le 0){throw 'REAL_CI: independent continuation missing.'}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $failureEvidence) -Replace
     # Preserve a real completed checkpoint and then abruptly terminate a
     # separate benchmark parent with an actual loaded private runner.
     $completedProbe=$probe
     $completedResult=$result
     $completedHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $completedResult)
+    $completedKey=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptiveProbeCheckpointIdentity $store $local $completedProbe))
+    $completedFile=Join-Path $store.Directory "probes/$completedKey.json"
+    $completedFileHash=(Get-FileHash -LiteralPath $completedFile -Algorithm SHA256).Hash
     $crashCampaign=$store.IdentityHash
     $crashMarker=Join-Path $root 'crash-ready.json'
     $foreignJob=$null;$foreignProcess=$null;$foreignPort=0
@@ -471,6 +532,12 @@ try {
         foreach($childHandle in $crashRunnerHandles){$childHandle.Dispose()}
         $crashParent.Dispose()
     }
+    $crashEvents=@(Get-Content -LiteralPath (Join-Path $root 'crash-operational.jsonl')|ForEach-Object {ConvertFrom-AdaptiveJson $_})
+    if (($crashEvents.Event -join ',') -cne 'PROBE_STARTED,RUNNER_LOADED' -or
+        @($crashEvents|Where-Object {$_.Fields.Campaign -cne $crashCampaign -or $_.Fields.Probe -cne $crashEvidence.Probe}).Count){
+        throw 'REAL_CI: durable pre-crash log missing or mismatched.'
+    }
+    $failureEvidence.AbruptLogPreserved=$true
     $locks=Enter-AdaptiveCampaignLocks (Join-Path $root 'locks')
     # The independent Ollama is intentionally still running. Recovery must
     # use the exact named job, not global process absence.
@@ -485,7 +552,9 @@ try {
     $store=New-AdaptiveCampaignStore $root $identity
     if ($store.IdentityHash -cne $crashCampaign){throw 'REAL_CI: recovery changed campaign identity.'}
     $replayed=Invoke-AdaptiveCheckpointedProbe $store $local $completedProbe {throw 'REAL_CI: prior completed probe was rerun.'}
-    if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replayed)) -cne $completedHash){throw 'REAL_CI: prior checkpoint changed.'}
+    if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replayed)) -cne $completedHash -or
+        (Get-FileHash -LiteralPath $completedFile -Algorithm SHA256).Hash -cne $completedFileHash){throw 'REAL_CI: prior checkpoint changed.'}
+    $failureEvidence.PreviousCheckpointBytesPreserved=$true
     Write-Host 'REAL_CI: abrupt parent death, orphan cleanup, recovery and unchanged checkpoint verified.'
     $foreignListeners=@(Get-AdaptivePrivatePortListeners $foreignPort)
     if ($foreignProcess.HasExited -or !$foreignJob.Contains($foreignProcess) -or !$foreignListeners.Count -or
@@ -529,6 +598,11 @@ try {
             !@($recoveredResult.Samples|Where-Object Status -ceq 'OK').Count -or (Read-AdaptiveStageJson $store.Journal).State -cne 'CLEARED'){
             throw 'REAL_CI: interrupted probe did not recover with valid inference.'
         }
+        $recoveredKey=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptiveProbeCheckpointIdentity $store $local $probe))
+        if ($recoveredKey -ceq $completedKey -or ![IO.File]::Exists((Join-Path $store.Directory "probes/$recoveredKey.json")) -or
+            (Get-FileHash -LiteralPath $completedFile -Algorithm SHA256).Hash -cne $completedFileHash){throw 'REAL_CI: interrupted retry lost or duplicated checkpoint identity.'}
+        $failureEvidence.InterruptedCheckpointRecovered=$true
+        Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $failureEvidence) -Replace
         $recoveryResults.ServerRestarted=$true
         $recoveryResults.ValidSamples=@($recoveredResult.Samples|Where-Object Status -ceq 'OK').Count
     } finally {

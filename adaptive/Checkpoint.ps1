@@ -139,9 +139,9 @@ function Invoke-AdaptiveCheckpointedProbe {
         Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes $record)
     }
     Write-AdaptiveOperationalEvent 'PROBE_FINISHED' @{Campaign=$Store.IdentityHash;Digest=$identity.Digest;Probe=$Probe.Id;Context=$Probe.Context;Key=$key
-        Status=$measurement.Status;ElapsedSec=$measurement.ElapsedSec;SampleCount=@($measurement.Samples).Count
+        Status=$measurement.Status;ElapsedSec=$measurement.ElapsedSec;SampleCount=@($measurement.Samples|Where-Object {$null -ne $_}).Count
         ValidSamples=@($measurement.Samples|Where-Object Status -ceq 'OK').Count;MinFreeRamBytes=$measurement.MinFreeRamBytes
-        RequiredRamBytes=$measurement.Admission.RequiredRamBytes;Reason=if($measurement.Reason -cmatch '^(GENERATION_EVENT_ERROR|HTTP_ERROR|HTTP_TIMEOUT|TIME_BUDGET):'){$measurement.Reason}else{$null}}
+        RequiredRamBytes=$measurement.Admission.RequiredRamBytes;Reason=if($measurement.Reason -cmatch '^(GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=[0-9]{1,3} sha256=[a-f0-9]{64}|HTTP_ERROR: [0-9]{3} from /api/generate|HTTP_TIMEOUT: bounded request timed out\.|TIME_BUDGET: (no request time remaining|campaign deadline reached)\.)$'){$measurement.Reason}else{$null}}
     $measurement
 }
 

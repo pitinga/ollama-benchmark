@@ -57,6 +57,19 @@ $historyFixture=[Collections.Generic.List[string]]::new();$historyFixture.Add('o
 Invoke-AdaptivePrivateQueue (New-AdaptivePrivateQueue $catalog $review) ([datetime]::UtcNow.AddMinutes(5)) $prepare $run $save $evaluate $reject -FamilyHistory $historyFixture
 Assert-Equal $script:events[0] 'prepare:two:3b' 'prior session family cursor prevents starvation'
 Assert-Equal ($historyFixture.ToArray() -join ',') 'two,one' 'bounded latest-use history preserved'
+# A candidate-level operational deferral must not abort the independent queue.
+$failureNodes=New-AdaptivePrivateQueue $catalog $review
+$script:events.Clear()
+$failureRun={param($node,$cache,$until)
+    $script:events.Add("$($node.Name):$cache")
+    if ($node.Name -ceq 'one:2b'){return @{Status='GENERATION_ERROR_DEFERRED'}}
+    @{Status='PERFORMANCE_RECORDED';Profile=@{Cache=$cache}}
+}
+Invoke-AdaptivePrivateQueue $failureNodes ([datetime]::UtcNow.AddMinutes(5)) $prepare $failureRun $save $evaluate $reject
+Assert-Equal ($failureNodes|Where-Object {$_.Name -ceq 'one:2b'}).Status 'GENERATION_ERROR_DEFERRED' 'failed candidate quarantined for session'
+Assert-Equal @((($failureNodes|Where-Object {$_.Name -ceq 'one:2b'}).Profiles)).Count 0 'no profile fabricated for failed candidate'
+Assert-Equal ($failureNodes|Where-Object {$_.Name -ceq 'one:4b'}).Status 'QUALITY_PENDING' 'independent candidate continued'
+Assert-Equal ($script:events -contains 'one:4b:q4_0') $true 'later candidate ran both cache profiles'
 # Real file-backed profile linkage and two-profile rejection logic, with
 # synthetic measurements only. No actual model or network activity.
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
