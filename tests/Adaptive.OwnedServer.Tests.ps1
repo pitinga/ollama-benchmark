@@ -84,12 +84,24 @@ try {
         Assert-Equal (Test-AdaptiveOwnedExitFailure $alive 'SERVER: owned process no longer verified.') $false 'live ambiguous process never restarted'
         Assert-Equal (Test-AdaptiveOwnedExitFailure $dead 'SERVER: private listener ownership or address changed.') $false 'listener identity failure not retried'
         Assert-Equal (Test-AdaptiveOwnedExitFailure $dead 'RAM_EMERGENCY: request cancelled.') $false 'RAM emergency not retried'
+        & {
+            function Assert-AdaptiveOwnedServer {param($Session)}
+            function Invoke-AdaptiveOwnedServerRequest { @{Data=@{version='0.40.21'}} }
+            $until=[datetime]::UtcNow.AddMinutes(4)
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'HTTP_TIMEOUT: bounded request timed out.' $until {3GB}) $false 'healthy API timeout never restarts'
+            function Invoke-AdaptiveOwnedServerRequest {throw 'HTTP_TIMEOUT: bounded request timed out.'}
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'RUNTIME: HTTP_TIMEOUT: bounded request timed out.; cleanup failed: HTTP_TIMEOUT: bounded request timed out.' $until {3GB}) $true 'independent health timeout confirms unresponsive owned server'
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'TIME_BUDGET: campaign deadline reached.' $until {3GB}) $false 'deadline never restarts'
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'HTTP_TIMEOUT: bounded request timed out.' $until {512MB}) $false 'low RAM never restarts'
+            function Invoke-AdaptiveOwnedServerRequest {throw 'SERVER: private listener ownership or address changed.'}
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'HTTP_TIMEOUT: bounded request timed out.' $until {3GB}) $false 'health identity failure never restarts'
+        }
         $script:probeAttempts=0;$script:probeRestarts=0
         $sessionFixture=@{Process=@{HasExited=$true};Wrapper=@{HasExited=$false};Stopped=$false;Version='fixture';Cache='q8_0';ManifestDigest=('b'*64);ModelsDirectory=$root;ExecutableSha256=('a'*64)}
         $state=@{Session=$sessionFixture;Restarts=0}
         function Stop-AdaptiveOwnedServer {param($Session);$Session.Stopped=$true}
         function Repair-AdaptiveOfflineServerReceipts {param($BenchmarkRoot)}
-        function Repair-AdaptiveOfflineProbeJournals {param($BenchmarkRoot)}
+        function Repair-AdaptiveOfflineProbeJournals {param($BenchmarkRoot,$VerifiedStoppedSession)}
         function Assert-AdaptiveNoOutstandingOwnership {param($Root)}
         function Assert-AdaptiveOwnedServer {param($Session)}
         $measure={$script:probeAttempts++;if($script:probeAttempts -eq 1){throw 'SERVER: owned process exited.'};'measured'}

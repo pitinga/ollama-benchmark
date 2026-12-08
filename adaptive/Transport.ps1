@@ -27,7 +27,8 @@ function Invoke-AdaptiveLocalRequest {
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [Alias('Guard')][scriptblock]$HttpRequestGuard,
         [ValidateRange(0,1800)][double]$GenerationWallBudgetSec=0,
-        [ValidateRange(11434,65535)][int]$Port=11434
+        [ValidateRange(11434,65535)][int]$Port=11434,
+        [scriptblock]$FirstTextObserver
     )
     $seconds=[math]::Min($TimeoutSeconds,($DeadlineUtc-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0) {throw 'TIME_BUDGET: no request time remaining.'}
@@ -76,7 +77,10 @@ function Invoke-AdaptiveLocalRequest {
                 if ($part.error -or $part.done -isnot [bool]) {throw 'HTTP_ERROR: invalid generation event.'}
                 if ($part.thinking) {$thinking=$true}
                 if ($part.response) {
-                    if ($null -eq $first) {$first=$watch.Elapsed.TotalSeconds}
+                    if ($null -eq $first) {
+                        $first=$watch.Elapsed.TotalSeconds
+                        if ($FirstTextObserver){$null=& $FirstTextObserver; if ($HttpRequestGuard){& $HttpRequestGuard}}
+                    }
                     $null=$answer.Append([string]$part.response)
                 }
                 if ($part.done) {$final=$part}
@@ -101,6 +105,14 @@ function Invoke-AdaptiveLocalRequest {
             # No partial token count, speed or answer is returned as evidence.
             return [pscustomobject]@{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=$first
                 WallSec=$watch.Elapsed.TotalSeconds;GenerationWallBudgetSec=$GenerationWallBudgetSec}
+        }
+        # Only actual cancellation of this bounded request is classified as
+        # timeout. Guard/identity/protocol failures retain their original error.
+        $cancelError=$_.Exception
+        while ($cancelError -and $cancelError -isnot [OperationCanceledException]){$cancelError=$cancelError.InnerException}
+        if ($cancelError -and $cts.IsCancellationRequested){
+            if ([datetime]::UtcNow -ge $DeadlineUtc){throw 'TIME_BUDGET: campaign deadline reached.'}
+            throw 'HTTP_TIMEOUT: bounded request timed out.'
         }
         throw
     } finally {

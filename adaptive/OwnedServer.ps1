@@ -60,7 +60,7 @@ function Assert-AdaptiveOwnedServer {
 }
 function Invoke-AdaptiveOwnedServerRequest {
     param([Parameter(Mandatory)]$Session,[string]$Path,[hashtable]$Body,[int]$Timeout,[datetime]$Deadline,
-        [scriptblock]$Guard,[double]$WallBudget=0)
+        [scriptblock]$Guard,[double]$WallBudget=0,[scriptblock]$FirstTextObserver)
     Assert-AdaptiveOwnedServer $Session
     # PowerShell resolves scriptblock variables dynamically. The HTTP
     # transport and task waiter both bind a parameter named Guard; reading
@@ -76,7 +76,9 @@ function Invoke-AdaptiveOwnedServerRequest {
             if ([IO.FileInfo]::new($ownedRequestLog).Length -gt 64MB) {throw 'SERVER: log budget exceeded.'}
         }
     }
-    $response=Invoke-AdaptiveLocalRequest $Path $Body $Timeout $Deadline $ownedRequestGuard -GenerationWallBudgetSec $WallBudget -Port $Session.Port
+    $observerArgs=@{}
+    if ($FirstTextObserver){$observerArgs.FirstTextObserver=$FirstTextObserver}
+    $response=Invoke-AdaptiveLocalRequest $Path $Body $Timeout $Deadline $ownedRequestGuard -GenerationWallBudgetSec $WallBudget -Port $Session.Port @observerArgs
     Assert-AdaptiveOwnedServer $Session
     $response
 }
@@ -135,7 +137,7 @@ function Repair-AdaptiveOfflineServerReceipts {
 # Caller holds both campaign locks. Only private digest-bound inference
 # journals can be reconciled here; Docker journals require independent proof.
 function Repair-AdaptiveOfflineProbeJournals {
-    param([Parameter(Mandatory)][string]$BenchmarkRoot)
+    param([Parameter(Mandatory)][string]$BenchmarkRoot,$VerifiedStoppedSession)
     if (![IO.Directory]::Exists($BenchmarkRoot)){return}
     $pending=@(foreach($dir in Get-ChildItem -LiteralPath $BenchmarkRoot -Directory){
         $functional=Join-Path $dir.FullName 'functional-ownership.json'
@@ -152,9 +154,28 @@ function Repair-AdaptiveOfflineProbeJournals {
     })
     if (!$pending.Count){return}
     if (!(Test-AdaptivePrivatePilotOffline $BenchmarkRoot 11435 -IgnorePreferredListener)){throw 'RECOVERY: server not proven offline.'}
-    $processes=@(Get-CimInstance Win32_Process -ErrorAction Stop)
-    if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.Name -like 'llama-server*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
-        throw 'RECOVERY: cannot prove prior private runner offline while Ollama/wrapper processes exist; no process stopped.'
+    $boundStopProof=$false
+    if ($VerifiedStoppedSession){
+        $stop=$VerifiedStoppedSession
+        $expectedReceipt=Join-Path $BenchmarkRoot "owned-server-logs/$($stop.Nonce)/session.json"
+        if (!$stop.Stopped -or !$stop.JobEmptyVerified -or $stop.Nonce -cnotmatch '^[a-f0-9]{32}$' -or
+            $stop.ExecutableSha256 -cnotmatch '^[a-f0-9]{64}$' -or $stop.Receipt -ine $expectedReceipt -or
+            @($pending|Where-Object {$_.Record.SessionNonce -cne $stop.Nonce -or $_.Record.Digest -cne $stop.ManifestDigest}).Count){
+            throw 'RECOVERY: stopped job proof not bound to all pending journals.'
+        }
+        $stopRecord=Read-AdaptiveStageJson (Assert-AdaptiveStagePath $expectedReceipt)
+        if ($stopRecord.State -cne 'STOPPED' -or $stopRecord.ManifestDigest -cne $stop.ManifestDigest -or
+            $stopRecord.Cache -cne $stop.Cache -or $stopRecord.Port -ne $stop.Port -or
+            $stopRecord.ExecutableSha256 -cne $stop.ExecutableSha256 -or $stopRecord.JobEmptyVerified -ne $true){
+            throw 'RECOVERY: stopped job receipt mismatch.'
+        }
+        $boundStopProof=$true
+    }
+    if (!$boundStopProof){
+        $processes=@(Get-CimInstance Win32_Process -ErrorAction Stop)
+        if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.Name -like 'llama-server*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
+            throw 'RECOVERY: cannot prove prior private runner offline while Ollama/wrapper processes exist; no process stopped.'
+        }
     }
     foreach($item in $pending){
         $record=$item.Record
@@ -182,6 +203,7 @@ function Repair-AdaptiveOfflineProbeJournals {
                     $receipt.Cache -ceq $identity.RuntimeProfile.RequestedKvCache -and
                     $receipt.State -cin @('STOPPED','START_INTENT','RUNNING_VERIFIED_INVENTORY') -and
                     ($folder -ceq 'recovered-server-logs' -or $receipt.State -ceq 'STOPPED') -and
+                    (!$boundStopProof -or ($receiptPath -ieq $expectedReceipt -and $receipt.State -ceq 'STOPPED' -and $identity.RuntimeProfile.ExecutableSha256 -ceq $stop.ExecutableSha256)) -and
                     $receipt.Port -ge 11435 -and $receipt.Port -le 65535 -and !@(Get-AdaptivePrivatePortListeners $receipt.Port).Count){$receiptPath}
             }
         })
@@ -219,10 +241,11 @@ function Stop-AdaptiveOwnedServer {
             }
             Write-Warning '[SERVER] Port now belongs to another process; owned job stopped, foreign listener untouched.'
         }
-        $Session.Stopped=$true
+        $Session.JobEmptyVerified=($null -ne $Session.Job -and $Session.Job.ActiveCount() -eq 0 -and $null -ne $Session.Wrapper -and $Session.Wrapper.HasExited)
         if ($Session.Receipt) {
-            Write-AdaptiveAtomicBytes $Session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='STOPPED';ManifestDigest=$Session.ManifestDigest;Cache=$Session.Cache;Port=$Session.Port;Utc=[datetime]::UtcNow.ToString('o')}) -Replace
+            Write-AdaptiveAtomicBytes $Session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='STOPPED';ManifestDigest=$Session.ManifestDigest;Cache=$Session.Cache;Port=$Session.Port;ExecutableSha256=$Session.ExecutableSha256;JobEmptyVerified=$Session.JobEmptyVerified;Utc=[datetime]::UtcNow.ToString('o')}) -Replace
         }
+        $Session.Stopped=$true
     } finally {
         if ($Session.Job) {$Session.Job.Dispose()}
         if ($Session.Process) {$Session.Process.Dispose()}
@@ -235,7 +258,7 @@ function Start-AdaptiveOwnedServerAttempt {
         [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
-        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair)
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair,[scriptblock]$StartupObserver)
     Initialize-AdaptiveOwnedJob
     $digest=ConvertTo-AdaptiveDigest $ManifestDigest
     if (!$digest) {throw 'SERVER: invalid manifest digest.'}
@@ -289,9 +312,11 @@ function Start-AdaptiveOwnedServerAttempt {
         $nonce=[guid]::NewGuid().ToString('N')
         $directory=Assert-AdaptiveStagePath (Join-Path $root "owned-server-logs/$nonce") -MayNotExist
         $null=[IO.Directory]::CreateDirectory($directory)
+        $session.Port=$Port;$session.Nonce=$nonce
         $session.Receipt=Join-Path $directory 'session.json'
         $session.Stdout=Join-Path $directory 'stdout.log';$session.Stderr=Join-Path $directory 'stderr.log'
         Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='START_INTENT';ManifestDigest=$digest;Cache=$Cache;Port=$Port;ExecutableSha256=$hash})
+        if ($StartupObserver){$null=& $StartupObserver 'START_INTENT' $session}
         $info=[Diagnostics.ProcessStartInfo]::new()
         $info.FileName=Join-Path $PSHOME 'pwsh.exe'
         $info.UseShellExecute=$false;$info.CreateNoWindow=$true
@@ -309,6 +334,7 @@ function Start-AdaptiveOwnedServerAttempt {
         $session.Nonce=$nonce
         # Record the gated wrapper identity before granting permission to launch.
         Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='START_INTENT';ManifestDigest=$digest;Cache=$Cache;Port=$Port;ExecutableSha256=$hash;WrapperPid=$session.Wrapper.Id;WrapperStartedUtcTicks=$session.Wrapper.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture)}) -Replace
+        if ($StartupObserver){$null=& $StartupObserver 'WRAPPER_ASSIGNED' $session}
         Write-AdaptiveAtomicBytes (Join-Path $directory 'launch.gate') ([Text.Encoding]::UTF8.GetBytes($nonce))
         $until=[datetime]::UtcNow.AddSeconds(45)
         $childPath=Join-Path $directory 'child.json'
@@ -322,6 +348,7 @@ function Start-AdaptiveOwnedServerAttempt {
         $session.Process=Get-Process -Id $child.Pid -ErrorAction Stop
         Assert-AdaptiveOwnedChildIdentity $session.Job $session.Process $child $exe $hash
         $session.StartedUtc=$session.Process.StartTime.ToUniversalTime().ToString('o')
+        if ($StartupObserver){$null=& $StartupObserver 'CHILD_IDENTIFIED' $session}
         while (!@(Get-AdaptivePrivatePortListeners $Port).Count) {
             & $startupGuard
             if ($session.Process.HasExited -or [datetime]::UtcNow -ge $until) {throw 'SERVER: listener startup failed.'}
@@ -371,11 +398,13 @@ function Start-AdaptiveOwnedServer {
         [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
-        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair)
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair,[scriptblock]$StartupObserver)
+    $observerArgs=@{}
+    if ($StartupObserver){$observerArgs.StartupObserver=$StartupObserver}
     for($attempt=1;$attempt -le 2;$attempt++){
-        try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair)}
+        try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair @observerArgs)}
         catch {
-            if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.','SERVER: private port taken during startup.') -or
+            if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.','SERVER: private port taken during startup.','HTTP_TIMEOUT: bounded request timed out.') -or
                 $DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or
                 !(Test-AdaptivePrivatePilotOffline $BenchmarkRoot $Port -IgnorePreferredListener)){throw}
             Write-Warning "[SERVER] Startup attempt $attempt failed after verified cleanup; retrying once."
@@ -383,13 +412,35 @@ function Start-AdaptiveOwnedServer {
         }
     }
 }
-# Only an observed exit of the owned process is eligible for this recovery.
 # An identity, resource, listener, or protocol violation is not a retry.
 function Test-AdaptiveOwnedExitFailure {
     param($Session,[string]$Message)
     if ($Message -cnotmatch '^(?:RUNTIME: )?SERVER: owned process (?:exited|no longer verified)\.(?:; cleanup failed: .+)?$'){return $false}
     if (!$Session -or $Session.Stopped -or !$Session.Process -or !$Session.Wrapper){return $false}
     return ($Session.Process.HasExited -or $Session.Wrapper.HasExited)
+}
+# A timeout is not proof of a hung server. Probe the exact verified private
+# endpoint once with an independent short deadline; a healthy API or any
+# other error is not permission to restart. No deadline/resource retry.
+function Test-AdaptiveOwnedRestartFailure {
+    param($Session,[string]$Message,[datetime]$Deadline,[scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    if (Test-AdaptiveOwnedExitFailure $Session $Message){return $true}
+    if ($Message -cnotmatch '^(?:RUNTIME: )?HTTP_TIMEOUT: bounded request timed out\.(?:; cleanup failed: .+)?$'){return $false}
+    if (!$Session -or $Session.Stopped -or $Deadline -le [datetime]::UtcNow.AddSeconds(120) -or
+        [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){return $false}
+    try {
+        Assert-AdaptiveOwnedServer $Session
+        $health=Invoke-AdaptiveOwnedServerRequest $Session '/api/version' $null 5 ([datetime]::UtcNow.AddSeconds(8))
+        # A response, even an unexpected version, does not prove a hang.
+        Write-Warning "[RECOVERY] Health endpoint responded; not restarting on a request timeout (version $($health.Data.version))."
+        return $false
+    } catch {
+        if ($_.Exception.Message -ceq 'HTTP_TIMEOUT: bounded request timed out.'){
+            Assert-AdaptiveOwnedServer $Session
+            return ([long](& $FreeBytes) -ge (Get-AdaptivePolicy).ReserveRamBytes)
+        }
+        return (Test-AdaptiveOwnedExitFailure $Session $_.Exception.Message)
+    }
 }
 # Shared restart budget per private pilot, rather than one per configuration.
 # Caller holds campaign locks. No completed checkpoint is changed. The
@@ -404,17 +455,17 @@ function Invoke-AdaptiveRestartablePrivateProbe {
         $originalOwnedProbeError=$_
         if ($OwnedProbeState.Restarts -ge 1 -or $OwnedProbeDeadline -le [datetime]::UtcNow.AddSeconds(120) -or
             [long](& $OwnedProbeFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or
-            !(Test-AdaptiveOwnedExitFailure $OwnedProbeState.Session $_.Exception.Message)){throw}
+            !(Test-AdaptiveOwnedRestartFailure $OwnedProbeState.Session $_.Exception.Message $OwnedProbeDeadline $OwnedProbeFreeBytes)){throw}
         $previousOwnedProbeSession=$OwnedProbeState.Session
         $expectedOwnedProbeIdentity=@{Version=$previousOwnedProbeSession.Version;ExecutableSha256=$previousOwnedProbeSession.ExecutableSha256
             ModelsDirectory=$previousOwnedProbeSession.ModelsDirectory;Cache=$previousOwnedProbeSession.Cache;ManifestDigest=$previousOwnedProbeSession.ManifestDigest}
         $OwnedProbeState.Restarts++
         try {
-            Write-Warning "[RECOVERY] Owned Ollama exited: $($originalOwnedProbeError.Exception.Message). Attempting one verified restart."
+            Write-Warning "[RECOVERY] Verified owned Ollama failure: $($originalOwnedProbeError.Exception.Message). Attempting one verified restart."
             Stop-AdaptiveOwnedServer $previousOwnedProbeSession
             $OwnedProbeState.Session=$null
             Repair-AdaptiveOfflineServerReceipts $OwnedProbeRoot
-            Repair-AdaptiveOfflineProbeJournals $OwnedProbeRoot
+            Repair-AdaptiveOfflineProbeJournals $OwnedProbeRoot -VerifiedStoppedSession $previousOwnedProbeSession
             Assert-AdaptiveNoOutstandingOwnership $OwnedProbeRoot
             $OwnedProbeState.Session=& $OwnedProbeRestart
             foreach($key in $expectedOwnedProbeIdentity.Keys){

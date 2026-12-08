@@ -304,6 +304,68 @@ try {
     $recoveryResults.ServerStopped=$true
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
     Write-Host 'REAL_CI: owned server exit, bounded restart and real resumed probe verified.'
+    # Hosted-only deliberate fault: suspend precisely the verified private
+    # server process using its live process handle, never a PID/name search.
+    if (!('AdaptiveHostedFault' -as [type])){
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class AdaptiveHostedFault {
+    [DllImport("ntdll.dll")]
+    public static extern int NtSuspendProcess(IntPtr process);
+}
+'@
+    }
+    $faultResults=[Collections.Generic.List[object]]::new()
+    foreach($faultKind in @('MID_STREAM_EXIT','HUNG_SERVER')){
+        $faultState=@{Session=$null;Restarts=0;Injected=$false;ObservedFirstText=$false}
+        $faultDeadline=[datetime]::UtcNow.AddMinutes(4)
+        $faultState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -Cache $cache
+        try {
+            $faultProbe=New-AdaptiveProbe "real-ci-$faultKind-2k" 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+            $faultObserver={
+                Assert-AdaptiveOwnedServer $faultState.Session
+                $faultState.ObservedFirstText=$true
+                $faultState.Injected=$true
+                $faultState.Session.Process.Kill()
+                if (!$faultState.Session.Process.WaitForExit(10000)){throw 'REAL_CI: streamed owned exit did not complete.'}
+            }
+            $faultRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
+                if (!$faultState.Injected -and $path -ceq '/api/generate' -and $body.prompt -and $body.stream -eq $true){
+                    if ($faultKind -ceq 'MID_STREAM_EXIT'){
+                        return (Invoke-AdaptiveOwnedServerRequest $faultState.Session $path $body $timeout $until $guard $wallBudget -FirstTextObserver $faultObserver)
+                    }
+                    Assert-AdaptiveOwnedServer $faultState.Session
+                    if ([AdaptiveHostedFault]::NtSuspendProcess($faultState.Session.Process.Handle) -ne 0){throw 'REAL_CI: cannot suspend exact owned process.'}
+                    $faultState.Injected=$true
+                    if ($faultState.Session.Process.HasExited){throw 'REAL_CI: suspended server unexpectedly exited.'}
+                    $timeout=2
+                }
+                Invoke-AdaptiveOwnedServerRequest $faultState.Session $path $body $timeout $until $guard $wallBudget
+            }
+            $faultJournal={param($state,$c,$p) Set-AdaptiveOwnershipJournal $store $state $c $p -SessionNonce $faultState.Session.Nonce}
+            $faultProfileStart={param($c,$p) New-AdaptiveLogCursor $faultState.Session}
+            $faultProfileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $faultState.Session $cursor) $cache -Probe $p}
+            $faultMeasure={param($candidate,$interruptedProbe)
+                $faultOnce={Invoke-AdaptiveRuntimeProbe $candidate $interruptedProbe $faultDeadline $admit $faultJournal -Request $faultRequest -ProfileStart $faultProfileStart -ProfileVerify $faultProfileVerify}
+                $faultRestart={Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -Cache $cache}
+                Invoke-AdaptiveRestartablePrivateProbe $faultState $root $faultDeadline $faultOnce $faultRestart
+            }
+            $faultResult=Invoke-AdaptiveCheckpointedProbe $store $local $faultProbe $faultMeasure
+            if (!$faultState.Injected -or $faultState.Restarts -ne 1 -or
+                ($faultKind -ceq 'MID_STREAM_EXIT' -and !$faultState.ObservedFirstText) -or
+                $faultResult.EffectiveProfile.Status -cne 'VERIFIED' -or !@($faultResult.Samples|Where-Object Status -ceq 'OK').Count -or
+                (Read-AdaptiveStageJson $store.Journal).State -cne 'CLEARED'){throw "REAL_CI: $faultKind recovery failed."}
+            $faultResults.Add([ordered]@{Scenario=$faultKind;ObservedFirstText=$faultState.ObservedFirstText;Restarts=$faultState.Restarts
+                ValidSamples=@($faultResult.Samples|Where-Object Status -ceq 'OK').Count})
+        } finally {
+            if ($faultState.Session){Stop-AdaptiveOwnedServer $faultState.Session;$faultState.Session=$null}
+        }
+        if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw "REAL_CI: $faultKind leaked private server."}
+        $recoveryResults.AdditionalFaults=$faultResults.ToArray()
+        Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
+        Write-Host "REAL_CI: $faultKind recovered with valid measured samples and clean stop."
+    }
     $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_2K_ONLY';Commit=$env:GITHUB_SHA
         Model=$candidate.Name;ManifestDigest=$manifest.Digest;Quantization=$local.Quantization;OllamaVersion='0.40.21'
         PowerShell=$PSVersionTable.PSVersion.ToString();RequestedContext=2048;RequestedGpuLayers=0
