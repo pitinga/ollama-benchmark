@@ -137,7 +137,7 @@ jobs:
               if (Test-Path -LiteralPath (Join-Path $root $unexpected)){throw "No-Docker mode unexpectedly prepared $unexpected"}
             }
           } finally {$env:PATH=$savedPath}
-      - name: Run real CPU model with q8_0 to q4_0 warm-store transition
+      - name: Run real CPU cache transition and abrupt owned-process recovery
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -209,6 +209,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
             ${{ runner.temp }}/real-ollama-cache-transition.json
             ${{ runner.temp }}/real-ollama-sample-diagnostics.json
+            ${{ runner.temp }}/real-ollama-recovery.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn

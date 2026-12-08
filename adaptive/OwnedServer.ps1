@@ -383,6 +383,51 @@ function Start-AdaptiveOwnedServer {
         }
     }
 }
+# Only an observed exit of the owned process is eligible for this recovery.
+# An identity, resource, listener, or protocol violation is not a retry.
+function Test-AdaptiveOwnedExitFailure {
+    param($Session,[string]$Message)
+    if ($Message -cnotmatch '^(?:RUNTIME: )?SERVER: owned process (?:exited|no longer verified)\.(?:; cleanup failed: .+)?$'){return $false}
+    if (!$Session -or $Session.Stopped -or !$Session.Process -or !$Session.Wrapper){return $false}
+    return ($Session.Process.HasExited -or $Session.Wrapper.HasExited)
+}
+# Shared restart budget per private pilot, rather than one per configuration.
+# Caller holds campaign locks. No completed checkpoint is changed. The
+# interrupted probe has not yet returned a measurement to the checkpoint layer.
+function Invoke-AdaptiveRestartablePrivateProbe {
+    param([Parameter(Mandatory)]$OwnedProbeState,[Parameter(Mandatory)][string]$OwnedProbeRoot,
+        [Parameter(Mandatory)][datetime]$OwnedProbeDeadline,[Parameter(Mandatory)][scriptblock]$OwnedProbeMeasure,
+        [Parameter(Mandatory)][scriptblock]$OwnedProbeRestart,
+        [scriptblock]$OwnedProbeFreeBytes={Get-AdaptivePhysicalFreeBytes})
+    try {return (& $OwnedProbeMeasure)}
+    catch {
+        $originalOwnedProbeError=$_
+        if ($OwnedProbeState.Restarts -ge 1 -or $OwnedProbeDeadline -le [datetime]::UtcNow.AddSeconds(120) -or
+            [long](& $OwnedProbeFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or
+            !(Test-AdaptiveOwnedExitFailure $OwnedProbeState.Session $_.Exception.Message)){throw}
+        $previousOwnedProbeSession=$OwnedProbeState.Session
+        $expectedOwnedProbeIdentity=@{Version=$previousOwnedProbeSession.Version;ExecutableSha256=$previousOwnedProbeSession.ExecutableSha256
+            ModelsDirectory=$previousOwnedProbeSession.ModelsDirectory;Cache=$previousOwnedProbeSession.Cache;ManifestDigest=$previousOwnedProbeSession.ManifestDigest}
+        $OwnedProbeState.Restarts++
+        try {
+            Write-Warning "[RECOVERY] Owned Ollama exited: $($originalOwnedProbeError.Exception.Message). Attempting one verified restart."
+            Stop-AdaptiveOwnedServer $previousOwnedProbeSession
+            $OwnedProbeState.Session=$null
+            Repair-AdaptiveOfflineServerReceipts $OwnedProbeRoot
+            Repair-AdaptiveOfflineProbeJournals $OwnedProbeRoot
+            Assert-AdaptiveNoOutstandingOwnership $OwnedProbeRoot
+            $OwnedProbeState.Session=& $OwnedProbeRestart
+            foreach($key in $expectedOwnedProbeIdentity.Keys){
+                if ($OwnedProbeState.Session.$key -cne $expectedOwnedProbeIdentity.$key){throw "RECOVERY: restarted server identity differs: $key"}
+            }
+            Assert-AdaptiveOwnedServer $OwnedProbeState.Session
+            Write-Host '[RECOVERY] Owned Ollama restarted; retrying only interrupted probe.'
+            return (& $OwnedProbeMeasure)
+        } catch {
+            throw "RECOVERY: original probe failure: $($originalOwnedProbeError.Exception.Message); restart/retry failed: $($_.Exception.Message)"
+        }
+    }
+}
 # A conservative offline assertion for the explicit single-model pilot.
 # The caller holds both outer campaign locks. An unresolved server receipt
 # requires review; do not infer that the store is safe from a free port alone.

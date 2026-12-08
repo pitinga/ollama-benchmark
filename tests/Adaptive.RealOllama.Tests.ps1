@@ -1,12 +1,49 @@
 #requires -Version 7.7
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OllamaExecutable)
+param([Parameter(Mandatory)][string]$OllamaExecutable,[string]$CrashRoot,[string]$CrashCampaign)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $PSVersionTable.PSVersion.ToString() -cne '7.7.0') {throw 'REAL_CI: dedicated hosted Windows validation only.'}
 $repository=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')) {
     . (Join-Path $repository "adaptive/$module.ps1")
+}
+# Deliberately crash only an isolated child of this hosted integration test.
+# This path uses production launch, locks, journal, load and inventory checks.
+if ($CrashRoot -or $CrashCampaign){
+    $workerRoot=Assert-AdaptiveStagePath $CrashRoot
+    if ([IO.Path]::GetDirectoryName($workerRoot) -ine [IO.Path]::GetFullPath($env:RUNNER_TEMP) -or
+        [IO.Path]::GetFileName($workerRoot) -cnotmatch '^ollama-real-ci-[a-f0-9]{32}$' -or
+        $CrashCampaign -cnotmatch '^[a-f0-9]{64}$'){throw 'REAL_CI: invalid crash worker scope.'}
+    $workerLocks=Enter-AdaptiveCampaignLocks (Join-Path $workerRoot 'locks')
+    $workerSession=$null
+    try {
+        $workerIdentity=Read-AdaptiveStageJson (Join-Path $workerRoot "$CrashCampaign/identity.json")
+        $workerStore=New-AdaptiveCampaignStore $workerRoot $workerIdentity
+        if ($workerStore.IdentityHash -cne $CrashCampaign -or $workerIdentity.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT'){throw 'REAL_CI: crash worker identity mismatch.'}
+        $workerProtected=if($env:OLLAMA_MODELS){$env:OLLAMA_MODELS}else{Join-Path $HOME '.ollama/models'}
+        $workerProtected=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($workerProtected))
+        $workerDeadline=[datetime]::UtcNow.AddMinutes(3)
+        $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -Cache $workerIdentity.RuntimeProfile.RequestedKvCache
+        $workerCandidate=@{Name=$workerSession.ModelName;Digest=$workerIdentity.ManifestDigest}
+        $workerProbe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$workerIdentity.Hardware.LogicalCpus)) 2048 64
+        Set-AdaptiveOwnershipJournal $workerStore OWNED_INTENT $workerCandidate $workerProbe -SessionNonce $workerSession.Nonce
+        $workerPayload=@{model=$workerCandidate.Name;prompt='';options=(Get-AdaptiveRuntimeOptions $workerProbe $workerProbe.OutputTarget);stream=$false;keep_alive='5m'}
+        if ('thinking' -cin @($workerSession.Show.capabilities)){$workerPayload.think=$false}
+        $workerLoaded=Invoke-AdaptiveOwnedServerRequest $workerSession '/api/generate' $workerPayload 180 $workerDeadline
+        if ($workerLoaded.Data.done -ne $true){throw 'REAL_CI: worker load not acknowledged.'}
+        $workerRunner=Get-AdaptiveOwnedRunner (Invoke-AdaptiveOwnedServerRequest $workerSession '/api/ps' $null 15 $workerDeadline) $workerCandidate
+        Assert-AdaptiveRunnerProfile $workerRunner $workerProbe
+        Write-AdaptiveAtomicBytes (Join-Path $workerRoot 'crash-ready.json') (Get-AdaptiveJsonBytes @{ParentPid=$PID;Nonce=$workerSession.Nonce;Port=$workerSession.Port
+            ServerPid=$workerSession.Process.Id;WrapperPid=$workerSession.Wrapper.Id;Campaign=$CrashCampaign;Probe=$workerProbe.Id;RunnerLoaded=$true})
+        # The controller kills this exact parent; timeout is a failing test.
+        Start-Sleep -Seconds 45
+        throw 'REAL_CI: crash controller did not terminate worker.'
+    } finally {
+        try {if($workerSession){Stop-AdaptiveOwnedServer $workerSession}}
+        finally {foreach($workerLock in $workerLocks){$workerLock.Dispose()}}
+    }
+    exit 42
 }
 $root=Assert-AdaptiveStagePath (Join-Path $env:RUNNER_TEMP ("ollama-real-ci-"+[guid]::NewGuid().ToString('N'))) -MayNotExist
 $null=[IO.Directory]::CreateDirectory($root)
@@ -84,8 +121,8 @@ try {
     $source+=@([ordered]@{Name='real-ci';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $identity=[ordered]@{Protocol='3.8';Hardware=$hardware;OllamaVersion=$session.Version;CatalogSha256=$catalogHash
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy)
-        RuntimeProfile=@{Mode='HOSTED_REAL_CPU_SMOKE_ONLY';RequestedKvCache=$cache;ExecutableSha256=$session.ExecutableSha256}
-        ManifestDigest=$manifest.Digest}
+        RuntimeProfile=@{Mode='PRIVATE_STAGED_MODEL_PILOT';RequestedKvCache=$cache;ExecutableSha256=$session.ExecutableSha256}
+        ManifestDigest=$manifest.Digest;ModelsDirectory=$session.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
     $store=New-AdaptiveCampaignStore $root $identity
     $admit={param($c,$p)
         $buffer=Get-AdaptiveContextBufferEstimate $c $p.Context
@@ -139,13 +176,122 @@ try {
     Write-Host "REAL_CI: cache $cache measured and stopped; same store verified."
     }
     if ($cacheResults.Count -ne 2){throw 'REAL_CI: both cache profiles required.'}
+    # Preserve a real completed checkpoint and then abruptly terminate a
+    # separate benchmark parent with an actual loaded private runner.
+    $completedProbe=$probe
+    $completedResult=$result
+    $completedHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $completedResult)
+    $crashCampaign=$store.IdentityHash
+    $crashMarker=Join-Path $root 'crash-ready.json'
+    foreach($lock in $locks){$lock.Dispose()}
+    $locks=@()
+    $crashInfo=[Diagnostics.ProcessStartInfo]::new()
+    $crashInfo.FileName=Join-Path $PSHOME 'pwsh.exe'
+    $crashInfo.UseShellExecute=$false
+    foreach($arg in @('-NoProfile','-NonInteractive','-File',$PSCommandPath,'-OllamaExecutable',$exe,'-CrashRoot',$root,'-CrashCampaign',$crashCampaign)){$crashInfo.ArgumentList.Add($arg)}
+    $crashParent=[Diagnostics.Process]::Start($crashInfo)
+    $crashServer=$null;$crashWrapper=$null
+    try {
+        $crashUntil=[datetime]::UtcNow.AddSeconds(100)
+        while (![IO.File]::Exists($crashMarker)){
+            if ($crashParent.HasExited -or [datetime]::UtcNow -ge $crashUntil){throw 'REAL_CI: crash worker did not reach loaded runner.'}
+            Start-Sleep -Milliseconds 200
+        }
+        $crashEvidence=Read-AdaptiveStageJson $crashMarker
+        if ($crashEvidence.ParentPid -ne $crashParent.Id -or $crashEvidence.Campaign -cne $crashCampaign -or
+            $crashEvidence.Nonce -cnotmatch '^[a-f0-9]{32}$' -or $crashEvidence.RunnerLoaded -ne $true){throw 'REAL_CI: invalid crash worker evidence.'}
+        $crashReceipt=Join-Path $root "owned-server-logs/$($crashEvidence.Nonce)/session.json"
+        $crashRecord=Read-AdaptiveStageJson $crashReceipt
+        if ($crashRecord.State -cne 'RUNNING_VERIFIED_INVENTORY' -or $crashRecord.Pid -ne $crashEvidence.ServerPid -or
+            $crashRecord.WrapperPid -ne $crashEvidence.WrapperPid -or $crashRecord.Port -ne $crashEvidence.Port){throw 'REAL_CI: crash receipt mismatch.'}
+        $crashServer=Get-Process -Id $crashRecord.Pid -ErrorAction Stop
+        $crashWrapper=Get-Process -Id $crashRecord.WrapperPid -ErrorAction Stop
+        if ($crashServer.StartTime.ToUniversalTime().ToString('o') -cne $crashRecord.StartedUtc -or
+            $crashWrapper.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture) -cne $crashRecord.WrapperStartedUtcTicks){throw 'REAL_CI: crash process identity changed.'}
+        $journalBefore=Get-FileHash -LiteralPath $store.Journal -Algorithm SHA256
+        $receiptBefore=Get-FileHash -LiteralPath $crashReceipt -Algorithm SHA256
+        if ((Read-AdaptiveStageJson $store.Journal).State -cne 'OWNED_INTENT'){throw 'REAL_CI: missing interrupted probe intent.'}
+        # A real parent kill, not Stop-AdaptiveOwnedServer or graceful exit.
+        $crashParent.Kill()
+        if (!$crashParent.WaitForExit(10000) -or !$crashServer.WaitForExit(15000) -or !$crashWrapper.WaitForExit(15000)){
+            throw 'REAL_CI: owned job survived abrupt parent termination.'
+        }
+        if (!(Wait-AdaptivePrivatePortRelease $crashRecord.Port 15)){throw 'REAL_CI: listener survived parent crash.'}
+    } finally {
+        if (!$crashParent.HasExited){$crashParent.Kill();$null=$crashParent.WaitForExit(10000)}
+        if ($crashServer){$crashServer.Dispose()}
+        if ($crashWrapper){$crashWrapper.Dispose()}
+        $crashParent.Dispose()
+    }
+    $locks=Enter-AdaptiveCampaignLocks (Join-Path $root 'locks')
+    # Job close may complete descendant exit slightly after parent exit.
+    $crashUntil=[datetime]::UtcNow.AddSeconds(20)
+    do {
+        $remaining=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {$_.Name -like 'ollama*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'})
+        if (!$remaining.Count){break}
+        Start-Sleep -Milliseconds 250
+    } while ([datetime]::UtcNow -lt $crashUntil)
+    if ($remaining.Count){throw 'REAL_CI: Ollama/runner processes survived parent crash.'}
+    Repair-AdaptiveOfflineServerReceipts $root
+    Repair-AdaptiveOfflineProbeJournals $root
+    Assert-AdaptiveNoOutstandingOwnership $root
+    $archivedReceipt=Join-Path $root "recovered-server-logs/$($crashEvidence.Nonce)/session.json"
+    $archivedJournal=Join-Path $store.Directory "recovered-ownership-$($journalBefore.Hash.ToLowerInvariant()).json"
+    if ((Get-FileHash -LiteralPath $archivedReceipt -Algorithm SHA256).Hash -cne $receiptBefore.Hash -or
+        (Get-FileHash -LiteralPath $archivedJournal -Algorithm SHA256).Hash -cne $journalBefore.Hash){throw 'REAL_CI: crash evidence not preserved.'}
+    $store=New-AdaptiveCampaignStore $root $identity
+    if ($store.IdentityHash -cne $crashCampaign){throw 'REAL_CI: recovery changed campaign identity.'}
+    $replayed=Invoke-AdaptiveCheckpointedProbe $store $local $completedProbe {throw 'REAL_CI: prior completed probe was rerun.'}
+    if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replayed)) -cne $completedHash){throw 'REAL_CI: prior checkpoint changed.'}
+    Write-Host 'REAL_CI: abrupt parent death, orphan cleanup, recovery and unchanged checkpoint verified.'
+    $recoveryResults=[ordered]@{ParentCrashRecovered=$true;PreviousCheckpointPreserved=$true;ArchivedReceiptSha256=$receiptBefore.Hash
+        ArchivedJournalSha256=$journalBefore.Hash;ServerRestarted=$false}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
+    # Resume the interrupted probe, force the exact owned server to exit
+    # after model load, and exercise the same bounded restart used in production.
+    $recoveryState=@{Session=$null;Restarts=0;Injected=$false}
+    $recoveryDeadline=[datetime]::UtcNow.AddMinutes(4)
+    $recoveryState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -Cache $cache
+    try {
+        $probe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+        $recoveryRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
+            if (!$recoveryState.Injected -and $path -ceq '/api/generate' -and $body.prompt -and $body.keep_alive -ne 0){
+                Assert-AdaptiveOwnedServer $recoveryState.Session
+                $recoveryState.Injected=$true
+                $recoveryState.Session.Process.Kill()
+                if (!$recoveryState.Session.Process.WaitForExit(10000)){throw 'REAL_CI: injected owned exit did not complete.'}
+            }
+            Invoke-AdaptiveOwnedServerRequest $recoveryState.Session $path $body $timeout $until $guard $wallBudget
+        }
+        $recoveryJournal={param($state,$c,$p) Set-AdaptiveOwnershipJournal $store $state $c $p -SessionNonce $recoveryState.Session.Nonce}
+        $recoveryProfileStart={param($c,$p) New-AdaptiveLogCursor $recoveryState.Session}
+        $recoveryProfileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $recoveryState.Session $cursor) $cache -Probe $p}
+        $recoveryMeasure={param($candidate,$interruptedProbe)
+            $once={Invoke-AdaptiveRuntimeProbe $candidate $interruptedProbe $recoveryDeadline $admit $recoveryJournal -Request $recoveryRequest -ProfileStart $recoveryProfileStart -ProfileVerify $recoveryProfileVerify}
+            $restart={Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -Cache $cache}
+            Invoke-AdaptiveRestartablePrivateProbe $recoveryState $root $recoveryDeadline $once $restart
+        }
+        $recoveredResult=Invoke-AdaptiveCheckpointedProbe $store $local $probe $recoveryMeasure
+        if (!$recoveryState.Injected -or $recoveryState.Restarts -ne 1 -or $recoveredResult.EffectiveProfile.Status -cne 'VERIFIED' -or
+            !@($recoveredResult.Samples|Where-Object Status -ceq 'OK').Count -or (Read-AdaptiveStageJson $store.Journal).State -cne 'CLEARED'){
+            throw 'REAL_CI: interrupted probe did not recover with valid inference.'
+        }
+        $recoveryResults.ServerRestarted=$true
+        $recoveryResults.ValidSamples=@($recoveredResult.Samples|Where-Object Status -ceq 'OK').Count
+    } finally {
+        if ($recoveryState.Session){Stop-AdaptiveOwnedServer $recoveryState.Session;$recoveryState.Session=$null}
+    }
+    if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: recovery server not offline.'}
+    $recoveryResults.ServerStopped=$true
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
+    Write-Host 'REAL_CI: owned server exit, bounded restart and real resumed probe verified.'
     $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_2K_ONLY';Commit=$env:GITHUB_SHA
         Model=$candidate.Name;ManifestDigest=$manifest.Digest;Quantization=$local.Quantization;OllamaVersion='0.40.21'
         PowerShell=$PSVersionTable.PSVersion.ToString();RequestedContext=2048;RequestedGpuLayers=0
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention
         MeasurementStatus=$result.Status;QualificationStatus=$decision.Status;ContextQualified=$decision.ContextQualified
         Samples=@($result.Samples|ForEach-Object { @{Status=$_.Status;Tokens=$_.OutputTokens;Rate=$_.Rate;PromptRate=$_.PromptRate}})
-        CheckpointReused=$true;ServerStopped=$true;MinFreeRamBytes=$result.MinFreeRamBytes;CacheTransition=$cacheResults.ToArray()}
+        CheckpointReused=$true;ServerStopped=$true;MinFreeRamBytes=$result.MinFreeRamBytes;CacheTransition=$cacheResults.ToArray();Recovery=$recoveryResults}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-ci-receipt.json') (Get-AdaptiveJsonBytes $receipt)
     $receipt|ConvertTo-Json -Depth 8
     $passed=$true

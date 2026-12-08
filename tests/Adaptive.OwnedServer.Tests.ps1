@@ -74,6 +74,31 @@ try {
         Assert-Throws {Repair-AdaptiveOfflineProbeJournals $recoveryRoot} 'legacy unbound intent remains blocked'
         Assert-Equal (Read-AdaptiveStageJson $store.Journal).State 'OWNED_INTENT' 'legacy original untouched'
     }
+    & {
+        $dead=@{Process=@{HasExited=$true};Wrapper=@{HasExited=$false};Stopped=$false}
+        $alive=@{Process=@{HasExited=$false};Wrapper=@{HasExited=$false};Stopped=$false}
+        Assert-Equal (Test-AdaptiveOwnedExitFailure $dead 'SERVER: owned process no longer verified.') $true 'observed owned exit recoverable'
+        Assert-Equal (Test-AdaptiveOwnedExitFailure $dead 'RUNTIME: SERVER: owned process exited.; cleanup failed: SERVER: owned process no longer verified.') $true 'preserved first error recoverable'
+        Assert-Equal (Test-AdaptiveOwnedExitFailure $alive 'SERVER: owned process no longer verified.') $false 'live ambiguous process never restarted'
+        Assert-Equal (Test-AdaptiveOwnedExitFailure $dead 'SERVER: private listener ownership or address changed.') $false 'listener identity failure not retried'
+        Assert-Equal (Test-AdaptiveOwnedExitFailure $dead 'RAM_EMERGENCY: request cancelled.') $false 'RAM emergency not retried'
+        $script:probeAttempts=0;$script:probeRestarts=0
+        $sessionFixture=@{Process=@{HasExited=$true};Wrapper=@{HasExited=$false};Stopped=$false;Version='fixture';Cache='q8_0';ManifestDigest=('b'*64);ModelsDirectory=$root;ExecutableSha256=('a'*64)}
+        $state=@{Session=$sessionFixture;Restarts=0}
+        function Stop-AdaptiveOwnedServer {param($Session);$Session.Stopped=$true}
+        function Repair-AdaptiveOfflineServerReceipts {param($BenchmarkRoot)}
+        function Repair-AdaptiveOfflineProbeJournals {param($BenchmarkRoot)}
+        function Assert-AdaptiveNoOutstandingOwnership {param($Root)}
+        function Assert-AdaptiveOwnedServer {param($Session)}
+        $measure={$script:probeAttempts++;if($script:probeAttempts -eq 1){throw 'SERVER: owned process exited.'};'measured'}
+        $restart={$script:probeRestarts++;@{Process=@{HasExited=$false};Wrapper=@{HasExited=$false};Stopped=$false;Version='fixture';Cache='q8_0';ManifestDigest=('b'*64);ModelsDirectory=$root;ExecutableSha256=('a'*64)}}
+        Assert-Equal (Invoke-AdaptiveRestartablePrivateProbe $state $root ([datetime]::UtcNow.AddMinutes(4)) $measure $restart -OwnedProbeFreeBytes {3GB}) 'measured' 'owned exit retry'
+        Assert-Equal $state.Restarts 1 'shared restart budget consumed'
+        Assert-Equal $script:probeAttempts 2 'only interrupted probe repeated'
+        $state.Session.Process.HasExited=$true
+        Assert-Throws {Invoke-AdaptiveRestartablePrivateProbe $state $root ([datetime]::UtcNow.AddMinutes(4)) {throw 'SERVER: owned process exited.'} $restart -OwnedProbeFreeBytes {3GB}} 'second exit fails closed'
+        Assert-Equal $script:probeRestarts 1 'no repeated server restarts'
+    }
     Assert-Equal $env:OLLAMA_HOST $envBefore 'parent environment unchanged'
     $digest='a'*64
     $sample=@{Status='OK';EffectiveProfile=@{Status='VERIFIED'}}

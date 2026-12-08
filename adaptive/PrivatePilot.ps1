@@ -9,6 +9,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
         [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate)
     $privatePilotSession=$null
+    $privatePilotSessionState=@{Session=$null;Restarts=0}
     $privatePilotError=$null
     $allowed=@('Q4_K_M','Q3_K_M','Q2_K')
     $q5Authorization=$null
@@ -36,9 +37,10 @@ function Invoke-AdaptivePrivatePilotLocked {
     }
     try {
         $privatePilotSession=Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port -ExternalDraftPair $externalPair
+        $privatePilotSessionState.Session=$privatePilotSession
         $privatePilotRequest={
             param($path,$body,$timeout,$until,$guard,$wallBudget=0)
-            Invoke-AdaptiveOwnedServerRequest $privatePilotSession $path $body $timeout $until $guard $wallBudget
+            Invoke-AdaptiveOwnedServerRequest $privatePilotSessionState.Session $path $body $timeout $until $guard $wallBudget
         }
         $privatePilotHardware=Get-AdaptivePilotHardware
         $catalog=Get-AdaptiveInstalledPilotCatalog $deadline -Request $privatePilotRequest
@@ -86,18 +88,25 @@ function Invoke-AdaptivePrivatePilotLocked {
                 ModelDiskFreeBytes=$disk;ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
             Get-AdaptiveHardwareAdmission $candidate $observed $buffer
         }
-        $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $privatePilotStore $state $candidate $probe -SessionNonce $privatePilotSession.Nonce}
-        $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $privatePilotSession}
+        $journal={param($state,$candidate,$probe) Set-AdaptiveOwnershipJournal $privatePilotStore $state $candidate $probe -SessionNonce $privatePilotSessionState.Session.Nonce}
+        $profileStart={param($candidate,$probe) New-AdaptiveLogCursor $privatePilotSessionState.Session}
         $profileVerify={
             param($candidate,$probe,$cursor)
-            $fresh=Read-AdaptiveFreshLog $privatePilotSession $cursor
-            if ($externalPair){Get-AdaptiveExternalRunnerEvidence $fresh $Cache $probe $externalPair (Join-Path $privatePilotSession.ModelsDirectory 'blobs')}
+            $fresh=Read-AdaptiveFreshLog $privatePilotSessionState.Session $cursor
+            if ($externalPair){Get-AdaptiveExternalRunnerEvidence $fresh $Cache $probe $externalPair (Join-Path $privatePilotSessionState.Session.ModelsDirectory 'blobs')}
             else{Get-AdaptiveRunnerLaunchEvidence $fresh $Cache -Probe $probe}
         }
         $measure={
             param($candidate,$probe)
-            Assert-AdaptiveOwnedServer $privatePilotSession
-            $measurement=Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal -Request $privatePilotRequest -ProfileStart $profileStart -ProfileVerify $profileVerify
+            $privatePilotMeasureOnce={
+                Assert-AdaptiveOwnedServer $privatePilotSessionState.Session
+                Invoke-AdaptiveRuntimeProbe $candidate $probe $deadline $admit $journal -Request $privatePilotRequest -ProfileStart $profileStart -ProfileVerify $profileVerify
+            }
+            $privatePilotRestart={
+                $privatePilotCacheEvidence.Verified=$false
+                Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port -ExternalDraftPair $externalPair
+            }
+            $measurement=Invoke-AdaptiveRestartablePrivateProbe $privatePilotSessionState $root $deadline $privatePilotMeasureOnce $privatePilotRestart
             if ($measurement.Status -ceq 'OK' -and $measurement.EffectiveProfile.Status -ceq 'VERIFIED') {$privatePilotCacheEvidence.Verified=$true}
             elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$privatePilotCacheEvidence.Verified=$false}
             $measurement
@@ -107,8 +116,8 @@ function Invoke-AdaptivePrivatePilotLocked {
         $privatePilotError=$_
         throw
     } finally {
-        if ($privatePilotSession) {
-            try {Stop-AdaptiveOwnedServer $privatePilotSession} catch {
+        if ($privatePilotSessionState.Session) {
+            try {Stop-AdaptiveOwnedServer $privatePilotSessionState.Session} catch {
                 if ($privatePilotError){throw "PILOT: inference failed: $($privatePilotError.Exception.Message); cleanup failed: $($_.Exception.Message)"}
                 throw
             }
