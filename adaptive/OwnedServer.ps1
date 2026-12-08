@@ -422,8 +422,9 @@ function Start-AdaptiveOwnedServerAttempt {
             $tags[0].name -cne $layout.ModelName -or (ConvertTo-AdaptiveDigest $tags[0].digest) -cne $digest) {throw 'SERVER: private inventory identity mismatch.'}
         $show=(Invoke-AdaptiveOwnedServerRequest $session '/api/show' @{model=$layout.ModelName} 15 $DeadlineUtc $startupGuard).Data
         if ($show.remote_model -or $show.remote_host -or $show.details.remote_model -or $show.details.remote_host -or
-            'completion' -cnotin @($show.capabilities) -or 'cloud' -cin @($show.capabilities) -or
+            'cloud' -cin @($show.capabilities) -or
             $show.details.quantization_level -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {throw 'SERVER: private model is not verified local text/allowed weight quantization.'}
+        if ('completion' -cnotin @($show.capabilities)){throw 'SERVER: local model does not support completion.'}
         $running=(Invoke-AdaptiveOwnedServerRequest $session '/api/ps' $null 15 $DeadlineUtc $startupGuard).Data.models
         if (($running -isnot [array] -and $running -isnot [Collections.IList]) -or $running.Count) {throw 'SERVER: private server not idle.'}
         $session.Version=$version;$session.ExecutableSha256=$hash;$session.ModelsDirectory=$layout.ModelsDirectory

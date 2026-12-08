@@ -96,7 +96,7 @@ try {
     # Exercise the actual automatic-input path, not a test-only bypass.
     $legacyReview=Get-AdaptiveKnownBootstrapReview
     $inputIdentity=[ordered]@{Schema=1;Policy='REAL_CI_AUTOMATIC_INPUTS';TotalRamBytes=$hardware.RamBytes}
-    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$realDiscoveryFixture}
+    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$realDiscoveryFixture} -Enrich {param($discovery,$until,$priorNames) Get-AdaptiveRemoteCatalog $discovery '0.40.21' $until 1 -AllowCapabilityPreflight}
     $catalog=Read-AdaptiveRemoteCatalog $inputRefs.Catalog.Path $inputRefs.Catalog.Sha256 '0.40.21'
     $candidate=$catalog.Candidates[0]
     $metadata=[ordered]@{Schema=1;Stage='REMOTE_METADATA';Commit=$env:GITHUB_SHA;Name=$candidate.Name
@@ -114,6 +114,8 @@ try {
     $reviews=Read-AdaptiveStageJson $inputRefs.Review.Path
     if (@($reviews.Reviews).Count -ne 1 -or $reviews.Outcomes[0].Status -cne 'AUTO_REVIEWED'){throw "REAL_CI: automatic admission $($reviews.Outcomes[0].Status)"}
     $review=$reviews.Reviews[0]
+    if ($candidate.CapabilityEvidence -cne 'LOCAL_SHOW_REQUIRED' -or $null -ne $candidate.TextGeneration -or
+        $review.CapabilityPreflight -cne 'LOCAL_SHOW_REQUIRED' -or $review.ConfigDigest -cne $candidate.ConfigDigest){throw 'REAL_CI: provisional legacy path not exercised.'}
     $manifest=Get-AdaptiveRegistryManifest $family $tag $deadline -IncludeRaw
     if ($manifest.Digest -cne $candidate.Digest){throw 'REAL_CI: model manifest changed.'}
     $staged=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline

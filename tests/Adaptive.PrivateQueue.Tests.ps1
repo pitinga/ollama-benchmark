@@ -21,6 +21,15 @@ Assert-Equal (@($nodes|Where-Object {$_.Status -ceq 'PENDING'}).Count) 3 'three 
 Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'one:latest'}).Status 'DUPLICATE_DIGEST' 'alias not repeated'
 Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'three:8b'}).Status 'REMOTE_REVIEW_REQUIRED' 'unreviewed not admitted'
 Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'two:q5'}).Status 'WAITING_Q4_EVIDENCE' 'Q5 blocked'
+$pending=Candidate four 2b ('9'*64) 2
+$pending.TextGeneration=$null;$pending.CapabilityEvidence='LOCAL_SHOW_REQUIRED';$pending.MetadataIssue='CONFIG_CAPABILITIES_MISSING';$pending.ConfigCapabilities=@();$pending.ConfigDigest='8'*64
+$pendingReview=Review $pending.Digest
+$pendingReview.Method='BOUNDED_AUTO_REVIEW_V1';$pendingReview.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$pendingReview.ConfigDigest=$pending.ConfigDigest;$pendingReview.ModelBlobDigest='7'*64
+$pendingNodes=New-AdaptivePrivateQueue @{Candidates=@($pending)} @{Schema=1;Reviews=@($pendingReview)}
+Assert-Equal $pendingNodes[0].Status 'PENDING' 'provisional candidate may be staged'
+Assert-Equal ($null -eq $pendingNodes[0].Candidate.TextGeneration) $true 'queue does not assert completion'
+$pendingReview.ConfigDigest='6'*64
+Assert-Equal (New-AdaptivePrivateQueue @{Candidates=@($pending)} @{Schema=1;Reviews=@($pendingReview)})[0].Status 'REMOTE_REVIEW_REQUIRED' 'mismatched capability review blocked'
 $script:events=[Collections.Generic.List[string]]::new()
 $prepare={param($node,$until)
     $script:events.Add("prepare:$($node.Name)")

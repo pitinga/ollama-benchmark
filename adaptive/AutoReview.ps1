@@ -359,6 +359,11 @@ function New-AdaptiveAutomaticReviews {
             $model=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
             if ($model.Count -ne 1 -or $model[0].Bytes -lt 24){$row.Status='UNSUPPORTED_STAGING_MANIFEST';continue}
             $draft=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
+            $capabilityPending=($item.CapabilityEvidence -ceq 'LOCAL_SHOW_REQUIRED')
+            if ($capabilityPending -and ($null -ne $item.TextGeneration -or $item.ConfigDigest -cnotmatch '^[a-f0-9]{64}$' -or
+                $manifest.ConfigDigest -cne $item.ConfigDigest -or $item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K') -or $draft.Count)){
+                $row.Status='CAPABILITY_PREFLIGHT_UNSUPPORTED';continue
+            }
             if ($draft.Count -gt 1){$row.Status='EXTERNAL_DRAFT_SHARDS_UNSUPPORTED';continue}
             $charge=[long][math]::Min(32MB,$model[0].Bytes)
             if ($draft.Count -eq 1){
@@ -389,10 +394,12 @@ function New-AdaptiveAutomaticReviews {
             $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $item
             if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';continue}
             if ($item.SizeBytes+$geometry.ContextBufferBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
-            $pair=Get-AdaptiveRemotePairEvidence $item $manifest $geometry
-            $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+            $pair=if(!$capabilityPending){Get-AdaptiveRemotePairEvidence $item $manifest $geometry}
+            $approved=[ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
                 GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
-                Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair})
+                Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair}
+            if ($capabilityPending){$approved.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$approved.ConfigDigest=$item.ConfigDigest}
+            $reviews.Add($approved)
             $row.Status=if($item.Quantization -ceq 'Q5_K_M'){'AUTO_REVIEWED_WAITING_Q4_EVIDENCE'}else{'AUTO_REVIEWED'}
         } catch {$row.Status='REMOTE_METADATA_REQUIRED'} finally {
             Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1}: {2}" -f (Get-Date),$row.Name,$row.Status)

@@ -51,6 +51,11 @@ $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMi
 Assert-Equal $review.Reviews.Count 1 'auto review produced'
 Assert-Equal $review.Reviews[0].GeometryVerified $true 'bounded geometry accepted'
 Assert-Equal $review.Reviews[0].ModelBlobDigest ('b'*64) 'pinned layer'
+$candidate.CapabilityEvidence='LOCAL_SHOW_REQUIRED';$candidate.ConfigDigest='d'*64;$manifest.ConfigDigest=$candidate.ConfigDigest
+$provisional=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher { $manifest } -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $provisional.Reviews[0].CapabilityPreflight 'LOCAL_SHOW_REQUIRED' 'provisional review retains local gate'
+Assert-Equal $provisional.Reviews[0].ConfigDigest $candidate.ConfigDigest 'exact config binding'
+$candidate.Remove('CapabilityEvidence');$candidate.Remove('ConfigDigest');$manifest.Remove('ConfigDigest')
 $root=Join-Path ([IO.Path]::GetTempPath()) ('auto-review-prefix-'+[guid]::NewGuid())
 try{
     $null=[IO.Directory]::CreateDirectory($root)

@@ -36,7 +36,17 @@ function Invoke-AdaptivePrivatePilotLocked {
         $externalPair=Get-AdaptivePrivateExternalDraftPair $root $digest $RemoteCandidate $AutomaticReview $inventory.RamBytes $deadline
     }
     try {
-        $privatePilotSession=Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port -ExternalDraftPair $externalPair
+        try {
+            $privatePilotSession=Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port -ExternalDraftPair $externalPair
+        } catch {
+            if ($_.Exception.Message -ceq 'SERVER: local model does not support completion.' -and
+                $RemoteCandidate.CapabilityEvidence -ceq 'LOCAL_SHOW_REQUIRED' -and
+                (Test-AdaptiveReviewedStageCapability $RemoteCandidate $AutomaticReview) -and (& $offline $null)){
+                Assert-AdaptiveNoOutstandingOwnership $root
+                return @{Status='LOCAL_CAPABILITY_UNSUPPORTED';ManifestDigest=$digest}
+            }
+            throw
+        }
         $privatePilotSessionState.Session=$privatePilotSession
         $privatePilotRequest={
             param($path,$body,$timeout,$until,$guard,$wallBudget=0)

@@ -31,12 +31,13 @@ function New-AdaptivePrivateQueue {
         if ($status -cnotin @('EXCLUDED_REMOTE','EXCLUDED_WEIGHT_QUANTIZATION','UNSUPPORTED_PROFILE','EXCLUDED_VERSION_REQUIREMENT')) {
             $status='REMOTE_METADATA_REQUIRED'
             if ($digest -and $item.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $item.Installed -eq $false -and
-                $item.Locality -ceq 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -and $item.TextGeneration -eq $true -and
+                $item.Locality -ceq 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -and
+                ($item.TextGeneration -eq $true -or $item.CapabilityEvidence -ceq 'LOCAL_SHOW_REQUIRED') -and
                 $item.ModelFormat -ceq 'gguf' -and $item.SizeBytes -gt 0 -and $item.Quantization -in (Get-AdaptivePolicy).AllowedWeightQuantizations) {
                 $status='REMOTE_REVIEW_REQUIRED'
                 $licenses=@($item.LicenseDigests|Sort-Object -Unique)
                 $reviewLicenses=@($review.LicenseDigests|Sort-Object -Unique)
-                if ($review -and $review.LocalUseApproved -eq $true -and $review.GeometryVerified -eq $true -and $licenses.Count -gt 0 -and
+                if ($review -and (Test-AdaptiveReviewedStageCapability $item $review) -and $review.LocalUseApproved -eq $true -and $review.GeometryVerified -eq $true -and $licenses.Count -gt 0 -and
                     ($licenses -join ',') -ceq ($reviewLicenses -join ',') -and
                     @($licenses|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -eq 0) {
                     $status=if($item.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}

@@ -62,6 +62,10 @@ Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21').Metada
 $reviewed=ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $lr
 Assert-Equal $reviewed.Status 'REMOTE_REVIEW_REQUIRED' 'explicit legacy review metadata only'
 Assert-Equal $reviewed.CapabilityEvidence 'EXPLICIT_IMMUTABLE_LEGACY_REVIEW' 'record legacy provenance'
+$pending=ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' -AllowCapabilityPreflight
+Assert-Equal $pending.Status 'REMOTE_REVIEW_REQUIRED' 'missing capabilities may enter staging review only'
+Assert-Equal ($null -eq $pending.TextGeneration) $true 'completion remains unknown'
+Assert-Equal $pending.CapabilityEvidence 'LOCAL_SHOW_REQUIRED' 'requires real local show'
 $wrong=@{}+$lr;$wrong.ManifestDigest='f'*64
 Assert-Equal (ConvertFrom-AdaptiveRemoteConfig $lc $lm $legacy '0.40.21' $wrong).Status 'REMOTE_METADATA_REQUIRED' 'wrong manifest refused'
 foreach($caps in @(@{capabilities=@('embedding')},@{capabilities='completion'},@{remote_host='https://example.com'})){
@@ -71,6 +75,8 @@ foreach($caps in @(@{capabilities=@('embedding')},@{capabilities='completion'},@
     $newReview=@{}+$lr;$newReview.ConfigDigest=$newManifest.ConfigDigest
     $row=ConvertFrom-AdaptiveRemoteConfig $lc $newManifest $bytes '0.40.21' $newReview
     Assert-Equal ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') $false 'explicit review cannot override declared incompatible capability'
+    $row=ConvertFrom-AdaptiveRemoteConfig $lc $newManifest $bytes '0.40.21' -AllowCapabilityPreflight
+    Assert-Equal ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') $false 'provisional route cannot override incompatible capability'
 }
 $single=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c)}
 $bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {throw 'private url'} 

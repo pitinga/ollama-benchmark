@@ -2,6 +2,17 @@
 # Experimental digest-pinned staging service. No native pull of a mutable
 # tag; never write to or delete from the user's Ollama store.
 . (Join-Path $PSScriptRoot 'Retention.ps1')
+# Provisional capability review permits only private staging, not inference.
+function Test-AdaptiveReviewedStageCapability {
+    param($Candidate,$Reviewed)
+    if ($Candidate.TextGeneration -eq $true){return $true}
+    return ($null -eq $Candidate.TextGeneration -and $Candidate.CapabilityEvidence -ceq 'LOCAL_SHOW_REQUIRED' -and
+        $Candidate.MetadataIssue -ceq 'CONFIG_CAPABILITIES_MISSING' -and !@($Candidate.ConfigCapabilities).Count -and
+        $Candidate.ConfigDigest -cmatch '^[a-f0-9]{64}$' -and $Candidate.Quantization -cin @('Q4_K_M','Q3_K_M','Q2_K') -and
+        !$Candidate.DraftConfig -and $Reviewed.Method -ceq 'BOUNDED_AUTO_REVIEW_V1' -and
+        $Reviewed.CapabilityPreflight -ceq 'LOCAL_SHOW_REQUIRED' -and $Reviewed.ConfigDigest -ceq $Candidate.ConfigDigest -and
+        $Reviewed.ManifestDigest -ceq $Candidate.Digest -and $Reviewed.ModelBlobDigest -cmatch '^[a-f0-9]{64}$')
+}
 function New-AdaptiveStagingPlan {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][byte[]]$RawManifest,
         [Parameter(Mandatory)]$Reviewed,[Parameter(Mandatory)]$Hardware,
@@ -11,13 +22,16 @@ function New-AdaptiveStagingPlan {
     if ($Candidate.Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Candidate.Tag -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or
         $Candidate.Name -cne "$($Candidate.Family):$($Candidate.Tag)" -or $Candidate.Installed -ne $false -or
         $Candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or $Candidate.Locality -cne 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -or
-        $Candidate.TextGeneration -ne $true -or $Candidate.ModelFormat -cne 'gguf' -or
+        !(Test-AdaptiveReviewedStageCapability $Candidate $Reviewed) -or $Candidate.ModelFormat -cne 'gguf' -or
         $Candidate.Quantization -notin $p.AllowedWeightQuantizations) {return $result}
     $digest=ConvertTo-AdaptiveDigest $Candidate.Digest
     if (!$digest) {return $result}
     $manifest=ConvertFrom-AdaptiveRegistryManifest $RawManifest $digest
     if (!$manifest.HasLocalWeightLayer -or $manifest.SizeBytes -ne $Candidate.SizeBytes) {throw 'DOWNLOAD: pinned manifest differs from catalog.'}
     $result.ManifestDigest=$manifest.Digest
+    if ($Candidate.CapabilityEvidence -ceq 'LOCAL_SHOW_REQUIRED' -and ($manifest.ConfigDigest -cne $Candidate.ConfigDigest -or
+        @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'}).Count -or
+        @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model' -and $_.Digest -ceq $Reviewed.ModelBlobDigest}).Count -ne 1)){return $result}
     # Restrict to plain GGUF manifests and known metadata/template layers.
     $types=@('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.model',
         'application/vnd.ollama.image.license','application/vnd.ollama.image.template',

@@ -59,7 +59,7 @@ function Get-AdaptiveRegistryMetadataBlob {
 }
 function ConvertFrom-AdaptiveRemoteConfig {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)]$Manifest,[Parameter(Mandatory)][byte[]]$Config,
-        [Parameter(Mandatory)][string]$OllamaVersion,$LegacyCompletionReview)
+        [Parameter(Mandatory)][string]$OllamaVersion,$LegacyCompletionReview,[switch]$AllowCapabilityPreflight)
     if ($Config.Length -ne $Manifest.ConfigBytes -or (Get-AdaptiveSha256 $Config) -cne $Manifest.ConfigDigest) {throw 'METADATA: configuration digest mismatch.'}
     $data=[Text.UTF8Encoding]::new($false,$true).GetString($Config)|ConvertFrom-Json -AsHashtable
     if ($data -isnot [Collections.IDictionary]) {throw 'METADATA: invalid configuration.'}
@@ -120,6 +120,13 @@ function ConvertFrom-AdaptiveRemoteConfig {
     if ($row.TextGeneration -eq $true -and $row.ModelFormat -ceq 'gguf' -and $row.Quantization -and $row.ParametersB -gt 0) {
         $row.Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED'
         $row.Status='REMOTE_REVIEW_REQUIRED'
+    } elseif ($AllowCapabilityPreflight -and $null -eq $row.TextGeneration -and !$data.Contains('capabilities') -and
+        $row.ModelFormat -ceq 'gguf' -and $row.Quantization -cin @('Q4_K_M','Q3_K_M','Q2_K') -and $row.ParametersB -gt 0 -and !$data.draft) {
+        # Staging eligibility only. Local /api/show must confirm completion.
+        $row.Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED'
+        $row.Status='REMOTE_REVIEW_REQUIRED'
+        $row.CapabilityEvidence='LOCAL_SHOW_REQUIRED'
+        $row.MetadataIssue='CONFIG_CAPABILITIES_MISSING'
     } elseif ($null -eq $row.TextGeneration) {
         $row.MetadataIssue=if($data.Contains('capabilities')){'CONFIG_CAPABILITIES_INVALID'}else{'CONFIG_CAPABILITIES_MISSING'}
     } elseif ($row.ModelFormat -cne 'gguf') {$row.MetadataIssue='CONFIG_MODEL_FORMAT_MISSING_OR_INVALID'}
@@ -160,13 +167,13 @@ function Get-AdaptiveAutomaticRemoteCatalog {
         $inputDiscovery.Coverage='OBSERVED_PAGES_PLUS_REVIEWED_BOOTSTRAP'
         Write-Host '[METADATA] Adding independently reviewed bootstrap tag absent from observed pages.'
     }
-    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames
+    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,5000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
-        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames)
+        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -216,7 +223,7 @@ function Get-AdaptiveRemoteCatalog {
                 $metadataPhase='CONFIG_FETCH'
                 $bytes=& $BlobFetcher $row.Family $config[0] $Deadline
                 $metadataPhase='CONFIG_VALIDATE'
-                $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview
+                $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight
                 if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
                     $metadataPhase='LICENSE_FETCH'
                     $licenses=[Collections.Generic.List[object]]::new()

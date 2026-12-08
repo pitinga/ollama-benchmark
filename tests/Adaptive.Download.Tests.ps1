@@ -19,6 +19,12 @@ $c=@{Name='example:q4_K_M';Family='example';Tag='q4_K_M';Status='REMOTE_REVIEW_R
 $review=@{ManifestDigest=$m.Digest;LocalUseApproved=$true;LicenseDigests=$m.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB}
 $hw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=20GB;DedicatedVerified=$false}
 Assert-Equal (New-AdaptiveStagingPlan $c $manifest $review $hw 1GB).Status 'STAGING_ADMITTED' 'verified review and budget'
+$provisional=@{}+$c;$provisional.TextGeneration=$null;$provisional.CapabilityEvidence='LOCAL_SHOW_REQUIRED';$provisional.MetadataIssue='CONFIG_CAPABILITIES_MISSING';$provisional.ConfigCapabilities=@();$provisional.ConfigDigest=$m.ConfigDigest
+$provisionalReview=@{}+$review;$provisionalReview.Method='BOUNDED_AUTO_REVIEW_V1';$provisionalReview.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$provisionalReview.ConfigDigest=$m.ConfigDigest;$provisionalReview.ModelBlobDigest=$weights.digest.Substring(7)
+Assert-Equal (New-AdaptiveStagingPlan $provisional $manifest $provisionalReview $hw 1GB).Status 'STAGING_ADMITTED' 'provisional staging with matching review'
+Assert-Equal (New-AdaptiveStagingPlan $provisional $manifest $review $hw 1GB).Status 'REMOTE_REVIEW_REQUIRED' 'ordinary review cannot authorize provisional capability'
+$provisionalReview.ConfigDigest='f'*64
+Assert-Equal (New-AdaptiveStagingPlan $provisional $manifest $provisionalReview $hw 1GB).Status 'REMOTE_REVIEW_REQUIRED' 'different config rejected'
 $lowRam=@{}+$hw;$lowRam.AvailableRamBytes=1GB
 $denied=New-AdaptiveStagingPlan $c $manifest $review $lowRam 1GB
 Assert-Equal $denied.Status 'RAM_ADMISSION_DEFERRED' 'low RAM blocks staging'
