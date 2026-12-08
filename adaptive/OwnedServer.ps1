@@ -280,6 +280,10 @@ function Start-AdaptiveOwnedServerAttempt {
             $path=Assert-AdaptiveStagePath (Join-Path $layout.Blobs "sha256-$($desc.Digest)")
             if ((Get-AdaptiveStagedBlobHash $path $desc.Bytes $DeadlineUtc $startupGuard) -cne $desc.Digest) {throw 'SERVER: private blob changed.'}
         }
+        # Cache metadata is derived from the verified blobs; do not trust
+        # cached content from a prior server. The owned-server lease and outer
+        # campaign locks are held, and the server has not been launched yet.
+        Clear-AdaptivePrivateMetadataCache $layout $manifest $startupGuard
         $Port=Select-AdaptivePrivatePort $Port
         Write-Host "[SERVER] Starting owned Ollama on loopback port $Port | KV $Cache"
         $nonce=[guid]::NewGuid().ToString('N')

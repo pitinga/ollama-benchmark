@@ -137,7 +137,7 @@ jobs:
               if (Test-Path -LiteralPath (Join-Path $root $unexpected)){throw "No-Docker mode unexpectedly prepared $unexpected"}
             }
           } finally {$env:PATH=$savedPath}
-      - name: Run real production components with one tiny CPU model
+      - name: Run real CPU model with q8_0 to q4_0 warm-store transition
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -190,6 +190,16 @@ jobs:
           if (!$usedPorts.Count){throw 'E2E: no owned server receipts.'}
           if (@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object {$_.LocalPort -in $usedPorts}).Count){throw 'E2E: private listener survived.'}
           [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;Profiles=$profiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
+      - name: Capture portable store diagnostics even on failure
+        if: always()
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'portable test with spaces/ollama-benchmark-adaptive/state/ollama-benchmark-adaptive/owned-model-stores'
+          if (Test-Path -LiteralPath $root){
+            Get-ChildItem -LiteralPath $root -Recurse -Force|ForEach-Object {
+              [ordered]@{Path=[IO.Path]::GetRelativePath($root,$_.FullName);Directory=$_.PSIsContainer;Attributes=[string]$_.Attributes;Bytes=if(!$_.PSIsContainer){$_.Length}else{0}}
+            }|ConvertTo-Json -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-store-diagnostics.json')
+          }
       - uses: actions/upload-artifact@v5
         if: always()
         with:
@@ -197,7 +207,9 @@ jobs:
           path: |
             ${{ runner.temp }}/real-ollama-ci-receipt.json
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
+            ${{ runner.temp }}/real-ollama-cache-transition.json
             ${{ runner.temp }}/portable-e2e-receipt.json
+            ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v5

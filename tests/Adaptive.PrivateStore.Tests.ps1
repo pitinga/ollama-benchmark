@@ -49,6 +49,29 @@ try {
     Assert-Equal (Read-AdaptiveStageJson (Join-Path $a.Directory 'staged.json')).Status 'PROMOTED' 'stage receipt accurate'
     $again=Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
     Assert-Equal $again.TransactionId $out.TransactionId 'idempotent replay'
+    $metadata=Join-Path $layout.ModelsDirectory 'metadata'
+    $null=[IO.Directory]::CreateDirectory($metadata)
+    $modelDesc=@($a.Manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')[0]
+    $cache=Join-Path $metadata "sha256-$($modelDesc.Digest).json"
+    [IO.File]::WriteAllText($cache,'{"ollama_version":"0.40.21","kv":{"general.architecture":"llama"}}')
+    $again=Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
+    Assert-Equal $again.TransactionId $out.TransactionId 'warm promotion permits known derived cache'
+    $unknown=Join-Path $metadata "sha256-$('f'*64).json"
+    [IO.File]::WriteAllText($unknown,'{}')
+    Assert-Throws {Clear-AdaptivePrivateMetadataCache $layout $a.Manifest {}} 'unknown metadata file blocks cleanup'
+    Assert-Equal ([IO.File]::Exists($cache)) $true 'known cache untouched when tree invalid'
+    Assert-Equal ([IO.File]::Exists($unknown)) $true 'unknown file untouched'
+    [IO.File]::Delete($unknown)
+    $unexpected=Join-Path $metadata 'nested'
+    $null=[IO.Directory]::CreateDirectory($unexpected)
+    Assert-Throws {Clear-AdaptivePrivateMetadataCache $layout $a.Manifest {}} 'unexpected metadata subtree refused'
+    [IO.Directory]::Delete($unexpected)
+    Assert-Throws {Clear-AdaptivePrivateMetadataCache $layout $a.Manifest {throw 'fixture active server'}} 'offline guard required for cache reset'
+    Assert-Equal ([IO.File]::Exists($cache)) $true 'active guard preserves cache'
+    Clear-AdaptivePrivateMetadataCache $layout $a.Manifest {}
+    Assert-Equal ([IO.File]::Exists($cache)) $false 'derived cache reset before relaunch'
+    Assert-Equal (Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash.ToLowerInvariant() $a.Digest 'manifest unaffected by reset'
+    Assert-Equal @(Get-ChildItem -LiteralPath $layout.Blobs -File).Count 3 'all private blobs preserved'
     $alias=Join-Path ([IO.Path]::GetDirectoryName($layout.Manifest)) 'foreign-alias'
     [IO.File]::WriteAllText($alias,'unknown')
     Assert-Throws {Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free} 'extra alias prevents replay'

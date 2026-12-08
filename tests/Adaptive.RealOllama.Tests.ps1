@@ -60,7 +60,14 @@ try {
     if ($promotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw "REAL_CI: promotion $($promotion.Status)"}
     Assert-AdaptiveAutomaticReviewStore $root $manifest.Digest $review $deadline
     Write-Host 'REAL_CI: staging, promotion and automatic review verified; starting owned server.'
-    $session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $deadline -Cache q4_0 -Port $port
+    $cacheResults=[Collections.Generic.List[object]]::new()
+    $layout=Get-AdaptivePrivateStoreLayout $root $manifest.Digest
+    foreach($cache in @('q8_0','q4_0')){
+    # Use the same on-disk store for both launches, including actual cache
+    # artifacts written by the first server. No synthetic tree cleanup.
+    $promotion=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline
+    if ($promotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw 'REAL_CI: warm promotion failed.'}
+    $session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $deadline -Cache $cache -Port $port
     Write-Host 'REAL_CI: owned server identity and private inventory verified.'
     $request={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
         Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
@@ -76,7 +83,7 @@ try {
     $source+=@([ordered]@{Name='real-ci';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $identity=[ordered]@{Protocol='3.8';Hardware=$hardware;OllamaVersion=$session.Version;CatalogSha256=$catalogHash
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy)
-        RuntimeProfile=@{Mode='HOSTED_REAL_CPU_SMOKE_ONLY';RequestedKvCache='q4_0';ExecutableSha256=$session.ExecutableSha256}
+        RuntimeProfile=@{Mode='HOSTED_REAL_CPU_SMOKE_ONLY';RequestedKvCache=$cache;ExecutableSha256=$session.ExecutableSha256}
         ManifestDigest=$manifest.Digest}
     $store=New-AdaptiveCampaignStore $root $identity
     $admit={param($c,$p)
@@ -86,9 +93,9 @@ try {
             ModelDiskFreeBytes=(Get-AdaptiveDiskBytes $root);ReportDiskFreeBytes=(Get-AdaptiveDiskBytes $root)
             SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
         Get-AdaptiveHardwareAdmission $c $observed $buffer.Bytes}
-    $journal={param($state,$c,$p) Set-AdaptiveOwnershipJournal $store $state $c $p}
+    $journal={param($state,$c,$p) Set-AdaptiveOwnershipJournal $store $state $c $p -SessionNonce $session.Nonce}
     $profileStart={param($c,$p) New-AdaptiveLogCursor $session}
-    $profileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $session $cursor) 'q4_0' -Probe $p}
+    $profileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $session $cursor) $cache -Probe $p}
     $measure={param($c,$p)
         Invoke-AdaptiveRuntimeProbe $c $p $deadline $admit $journal -Request $request -ProfileStart $profileStart -ProfileVerify $profileVerify}
     Write-Host 'REAL_CI: starting real CPU runtime probe.'
@@ -98,7 +105,7 @@ try {
         SampleCount=@($result.Samples).Count;Admission=$result.Admission.Status}|ConvertTo-Json -Compress
     # A tiny model may stop before 64 tokens. Preserve actual sample status;
     # do not loosen the qualification policy or count invalid samples as OK.
-    if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or
+    if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or $result.EffectiveProfile.EffectiveKvCache -cne $cache -or
         @($result.Samples).Count -ne 2 -or @($result.Samples|Where-Object {$_.OutputTokens -le 0 -or $_.Rate -le 0}).Count -or !@($result.Samples|Where-Object Status -ceq 'OK').Count){
         throw "REAL_CI: no verified real CPU inference ($($result.Status))."
     }
@@ -114,13 +121,26 @@ try {
     $session=$null
     if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: server not confirmed stopped.'}
     if ((Get-AdaptivePhysicalFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'REAL_CI: RAM reserve not recovered.'}
+    # Capture actual derived paths before the next launch; no contents,
+    # model data or sensitive paths are included in the diagnostic receipt.
+    $storeEntries=@(Get-ChildItem -LiteralPath $layout.ModelsDirectory -Force -Recurse|ForEach-Object {
+        [IO.Path]::GetRelativePath($layout.ModelsDirectory,$_.FullName)
+    })
+    $cacheResults.Add([ordered]@{Cache=$cache;Status=$result.Status;EffectiveCache=$result.EffectiveProfile.EffectiveKvCache
+        ValidSamples=@($result.Samples|Where-Object Status -ceq 'OK').Count;CheckpointReused=$true;ServerStopped=$true;StoreEntries=$storeEntries})
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-cache-transition.json') (Get-AdaptiveJsonBytes $cacheResults.ToArray()) -Replace
+    Assert-AdaptivePrivateStoreTree $layout $manifest
+    if ((Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash -ine $manifest.Digest){throw 'REAL_CI: manifest changed across cache profiles.'}
+    Write-Host "REAL_CI: cache $cache measured and stopped; same store verified."
+    }
+    if ($cacheResults.Count -ne 2){throw 'REAL_CI: both cache profiles required.'}
     $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_2K_ONLY';Commit=$env:GITHUB_SHA
         Model=$candidate.Name;ManifestDigest=$manifest.Digest;Quantization=$local.Quantization;OllamaVersion='0.40.21'
         PowerShell=$PSVersionTable.PSVersion.ToString();RequestedContext=2048;RequestedGpuLayers=0
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention
         MeasurementStatus=$result.Status;QualificationStatus=$decision.Status;ContextQualified=$decision.ContextQualified
         Samples=@($result.Samples|ForEach-Object { @{Status=$_.Status;Tokens=$_.OutputTokens;Rate=$_.Rate;PromptRate=$_.PromptRate}})
-        CheckpointReused=$true;ServerStopped=$true;MinFreeRamBytes=$result.MinFreeRamBytes}
+        CheckpointReused=$true;ServerStopped=$true;MinFreeRamBytes=$result.MinFreeRamBytes;CacheTransition=$cacheResults.ToArray()}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-ci-receipt.json') (Get-AdaptiveJsonBytes $receipt)
     $receipt|ConvertTo-Json -Depth 8
     $passed=$true

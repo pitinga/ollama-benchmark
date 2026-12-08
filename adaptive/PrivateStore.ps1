@@ -25,6 +25,18 @@ function Get-AdaptivePrivateStoreLayout {
         Manifest=(Join-Path $models 'manifests/registry.ollama.ai/library/benchmark-model/latest')
         ModelName='benchmark-model:latest';Owner=(Join-Path $directory 'owner.json')}
 }
+# Ollama 0.40.21 writes derived GGUF metadata under models/metadata.
+# Only the exact digest-addressed model/draft cache names are permitted.
+# They are never treated as model blobs, manifests, or trusted review evidence.
+function Get-AdaptivePrivateMetadataCachePaths {
+    param($Layout,$Manifest)
+    foreach($desc in $Manifest.Descriptors){
+        if ($desc.MediaType -cin @('application/vnd.ollama.image.model','application/vnd.ollama.image.draft')){
+            if ($desc.Digest -cnotmatch '^[a-f0-9]{64}$'){throw 'STORE: invalid metadata cache digest.'}
+            Join-Path $Layout.ModelsDirectory "metadata/sha256-$($desc.Digest).json"
+        }
+    }
+}
 function Assert-AdaptivePrivateStoreTree {
     param($Layout,$Manifest)
     $allowed=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -39,6 +51,8 @@ function Assert-AdaptivePrivateStoreTree {
     # The v2 directory may be created empty by Ollama. Any named v2
     # manifest, extra blob, alias, unexpected file or reparse point blocks.
     $null=$dirs.Add((Join-Path $Layout.ModelsDirectory 'manifests-v2'))
+    $null=$dirs.Add((Join-Path $Layout.ModelsDirectory 'metadata'))
+    foreach($cachePath in @(Get-AdaptivePrivateMetadataCachePaths $Layout $Manifest)){$null=$allowed.Add($cachePath)}
     $pending=[Collections.Generic.Stack[string]]::new()
     $pending.Push($Layout.Directory)
     while($pending.Count) {
@@ -47,10 +61,27 @@ function Assert-AdaptivePrivateStoreTree {
         foreach($item in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
             $null=Assert-AdaptiveStagePath $item
             if ([IO.Directory]::Exists($item)) {
-                if (!$dirs.Contains($item)) {throw 'STORE: unexpected directory in isolated store.'}
+                if (!$dirs.Contains($item)) {throw "STORE: unexpected directory in isolated store: $([IO.Path]::GetRelativePath($Layout.Directory,$item))"}
                 $pending.Push($item)
-            } elseif (!$allowed.Contains($item)) {throw 'STORE: unexpected file or alias in isolated store.'}
+            } elseif (!$allowed.Contains($item)) {throw "STORE: unexpected file or alias in isolated store: $([IO.Path]::GetRelativePath($Layout.Directory,$item))"}
         }
+    }
+}
+# Caller has verified the store's ownership and holds its offline lease.
+# The guard enforces the caller's resource and ownership boundary. Clear
+# only known, reproducible cache files, never arbitrary files/directories.
+function Clear-AdaptivePrivateMetadataCache {
+    param($Layout,$Manifest,[Parameter(Mandatory)][scriptblock]$Guard)
+    & $Guard
+    Assert-AdaptivePrivateStoreTree $Layout $Manifest
+    foreach($cachePath in @(Get-AdaptivePrivateMetadataCachePaths $Layout $Manifest|Sort-Object -Unique)){
+        $path=Assert-AdaptiveStagePath $cachePath -MayNotExist
+        if (![IO.File]::Exists($path)){continue}
+        & $Guard
+        $null=Assert-AdaptiveStagePath $path
+        [IO.File]::Delete($path)
+        if ([IO.File]::Exists($path)){throw 'STORE: derived metadata cache removal not confirmed.'}
+        Write-Host "[STORE] Cleared reproducible GGUF metadata cache $([IO.Path]::GetFileName($path)); weights untouched."
     }
 }
 function Invoke-AdaptivePrivateStorePromotion {
@@ -267,6 +298,7 @@ function Invoke-AdaptivePrivateStoreEviction {
         }
         $receipt.Status='PRIVATE_EVICTION_PENDING'
         Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
+        Clear-AdaptivePrivateMetadataCache $layout $manifest $guard
         # Named manifest goes first, so a crash cannot leave an advertised
         # model pointing to removed weights. Resume only the exact digest.
         foreach($file in $paths) {
