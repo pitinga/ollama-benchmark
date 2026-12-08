@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.6
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$OllamaExecutable,[string]$IncompatibleOllamaExecutable,[string]$CrashRoot,[string]$CrashCampaign,[ValidateSet('START_INTENT','WRAPPER_ASSIGNED','CHILD_IDENTIFIED')][string]$CrashStage)
 $ErrorActionPreference='Stop'

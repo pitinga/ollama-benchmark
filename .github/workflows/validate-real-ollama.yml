@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/validate-real-ollama.yml'
       - 'tests/Adaptive.RealOllama.Tests.ps1'
+      - 'tests/PowerShell.RuntimeCompatibility.Tests.ps1'
       - 'adaptive/OwnedServer.ps1'
       - 'adaptive/Advanced.ps1'
       - 'adaptive/RemoteCatalog.ps1'
@@ -84,6 +85,9 @@ jobs:
             Remove-Item -LiteralPath $zip
           }
           Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.6.10' 'PowerShell-7.6.10-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          & $pwsh -NoProfile -NonInteractive -File tests/PowerShell.RuntimeCompatibility.Tests.ps1 -RequireExactLts -AdditionalFiles (Join-Path $env:RUNNER_TEMP 'package/Ollama-Benchmark-V3.8.ps1')
+          if ($LASTEXITCODE -ne 0) {throw 'Declared LTS compatibility failed before Ollama asset downloads'}
           Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.21' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-ollama')
           Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.20' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-incompatible-ollama')
       - name: Validate exact generated artifact extraction and reuse
@@ -99,6 +103,8 @@ jobs:
           Copy-Item (Join-Path $env:RUNNER_TEMP 'package/Ollama-Benchmark-V3.8.ps1') $script
           $runtime=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
           if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $runtime 'adaptive/OwnedServer.ps1'))) {throw 'Portable extraction failed'}
+          & $pwsh -NoProfile -NonInteractive -File tests/PowerShell.RuntimeCompatibility.Tests.ps1 -RequireExactLts -Root $runtime
+          if ($LASTEXITCODE -ne 0) {throw 'Extracted runtime LTS compatibility failed'}
           $second=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
           if ($LASTEXITCODE -or $runtime -cne $second) {throw 'Portable reuse failed'}
           $original=Join-Path $runtime 'adaptive/OwnedServer.ps1'

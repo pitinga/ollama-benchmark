@@ -192,6 +192,8 @@ jobs:
           $exe = Join-Path $dir 'pwsh.exe'
           & $exe -NoProfile -Command '$PSVersionTable; if ($PSVersionTable.PSVersion.ToString() -ne "7.6.10") { exit 1 }; $files = @(Get-ChildItem -Recurse -File -Filter "*.ps1"); foreach ($file in $files) { $tokens = $null; $errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors); if ($errors.Count) { $errors | Format-List; exit 1 }; Write-Host "Parsed: $($file.Name)" }'
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version parser validation failed' }
+          & $exe -NoProfile -NonInteractive -File tests/PowerShell.RuntimeCompatibility.Tests.ps1 -RequireExactLts
+          if ($LASTEXITCODE -ne 0) { throw 'Declared PowerShell LTS compatibility failed' }
           & $exe -NoProfile -File tests/Smoke.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version behavioral tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Policy.Tests.ps1
