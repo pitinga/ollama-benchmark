@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Advanced','Transport','Checkpoint','Download','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Advanced','Transport','Checkpoint','Download','PrivateStore','OwnedServer')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('owned-server-test-'+[guid]::NewGuid())
@@ -49,6 +49,30 @@ try {
         function Start-AdaptiveOwnedServerAttempt {$script:attempts++;throw 'SERVER: private blob changed.'}
         Assert-Throws {Start-AdaptiveOwnedServer $root ('b'*64) $root 'ollama.exe' ([datetime]::UtcNow.AddMinutes(3)) -FreeBytes {3GB}} 'integrity error is fatal'
         Assert-Equal $script:attempts 3 'no retry on integrity failure'
+    }
+    & {
+        function Get-AdaptivePrivatePortListeners {param($Port)}
+        function Get-CimInstance {param($ClassName);@()}
+        $recoveryRoot=Join-Path $root 'probe-recovery'
+        $digest='d'*64;$nonce='e'*32
+        $layout=Get-AdaptivePrivateStoreLayout $recoveryRoot $digest
+        $identity=[ordered]@{Protocol='3.8';Hardware=@{CPU='fixture'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};Mode='PRIVATE_STAGED_MODEL_PILOT';ManifestDigest=$digest;ModelsDirectory=$layout.ModelsDirectory;RuntimeProfile=@{Mode='PRIVATE_STAGED_MODEL_PILOT';RequestedKvCache='q8_0'}}
+        $store=New-AdaptiveCampaignStore $recoveryRoot $identity
+        $receiptDir=Join-Path $recoveryRoot "owned-server-logs/$nonce"
+        $null=[IO.Directory]::CreateDirectory($receiptDir)
+        $receipt=Join-Path $receiptDir 'session.json'
+        Write-AdaptiveAtomicBytes $receipt (Get-AdaptiveJsonBytes @{Schema=1;State='STOPPED';ManifestDigest=$digest;Cache='q8_0';Port=11436})
+        $candidate=@{Name='benchmark-model:latest';Digest=$digest};$probe=@{Id='cpu'}
+        Set-AdaptiveOwnershipJournal $store OWNED_INTENT $candidate $probe -SessionNonce $nonce
+        Assert-Throws {Set-AdaptiveOwnershipJournal $store CLEARED $candidate $probe -SessionNonce ('f'*32)} 'wrong server binding cannot clear intent'
+        $before=Get-FileHash -LiteralPath $store.Journal -Algorithm SHA256
+        Repair-AdaptiveOfflineProbeJournals $recoveryRoot
+        Assert-Equal (Read-AdaptiveStageJson $store.Journal).State 'CLEARED' 'exact offline private intent recovered'
+        $archived=Join-Path $store.Directory "recovered-ownership-$($before.Hash.ToLowerInvariant()).json"
+        Assert-Equal (Get-FileHash -LiteralPath $archived -Algorithm SHA256).Hash $before.Hash 'original probe journal preserved'
+        Set-AdaptiveOwnershipJournal $store OWNED_INTENT $candidate $probe
+        Assert-Throws {Repair-AdaptiveOfflineProbeJournals $recoveryRoot} 'legacy unbound intent remains blocked'
+        Assert-Equal (Read-AdaptiveStageJson $store.Journal).State 'OWNED_INTENT' 'legacy original untouched'
     }
     Assert-Equal $env:OLLAMA_HOST $envBefore 'parent environment unchanged'
     $digest='a'*64

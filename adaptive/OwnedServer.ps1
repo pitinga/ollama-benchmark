@@ -208,7 +208,17 @@ function Stop-AdaptiveOwnedServer {
             if ($Session.Job.ActiveCount() -ne 0) {throw 'SERVER: process tree did not stop.'}
         }
         if ($Session.Wrapper -and !$Session.Wrapper.WaitForExit(5000)) {throw 'SERVER: wrapper did not exit.'}
-        if ($Session.Port -and !(Wait-AdaptivePrivatePortRelease $Session.Port)) {throw 'SERVER: private port still occupied; do not mutate store.'}
+        if ($Session.Port -and !(Wait-AdaptivePrivatePortRelease $Session.Port)) {
+            # The job and wrapper are confirmed stopped. A different PID may
+            # have won the bind race; never terminate that process. Retain the
+            # conservative failure if no job proof or our own PID is visible.
+            $remaining=@(Get-AdaptivePrivatePortListeners $Session.Port)
+            if (!$Session.Job -or !$Session.Wrapper -or !$Session.Wrapper.HasExited -or
+                $Session.Job.ActiveCount() -ne 0 -or @($remaining|Where-Object {$Session.Process -and $_.OwningProcess -eq $Session.Process.Id}).Count){
+                throw 'SERVER: private port still occupied; do not mutate store.'
+            }
+            Write-Warning '[SERVER] Port now belongs to another process; owned job stopped, foreign listener untouched.'
+        }
         $Session.Stopped=$true
         if ($Session.Receipt) {
             Write-AdaptiveAtomicBytes $Session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='STOPPED';ManifestDigest=$Session.ManifestDigest;Cache=$Session.Cache;Port=$Session.Port;Utc=[datetime]::UtcNow.ToString('o')}) -Replace
@@ -241,8 +251,6 @@ function Start-AdaptiveOwnedServerAttempt {
     $assigned=$false
     try {
         if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes) {throw 'SERVER: startup resource/deadline gate.'}
-        $Port=Select-AdaptivePrivatePort $Port
-        Write-Host "[SERVER] Starting owned Ollama on loopback port $Port | KV $Cache"
         $stage=Join-Path $root "download-staging/$digest"
         $manifest=Get-AdaptiveStageOwnership $stage $digest
         if (!$manifest) {throw 'SERVER: missing stage ownership.'}
@@ -272,6 +280,8 @@ function Start-AdaptiveOwnedServerAttempt {
             $path=Assert-AdaptiveStagePath (Join-Path $layout.Blobs "sha256-$($desc.Digest)")
             if ((Get-AdaptiveStagedBlobHash $path $desc.Bytes $DeadlineUtc $startupGuard) -cne $desc.Digest) {throw 'SERVER: private blob changed.'}
         }
+        $Port=Select-AdaptivePrivatePort $Port
+        Write-Host "[SERVER] Starting owned Ollama on loopback port $Port | KV $Cache"
         $nonce=[guid]::NewGuid().ToString('N')
         $directory=Assert-AdaptiveStagePath (Join-Path $root "owned-server-logs/$nonce") -MayNotExist
         $null=[IO.Directory]::CreateDirectory($directory)
@@ -312,6 +322,11 @@ function Start-AdaptiveOwnedServerAttempt {
             & $startupGuard
             if ($session.Process.HasExited -or [datetime]::UtcNow -ge $until) {throw 'SERVER: listener startup failed.'}
             Start-Sleep -Milliseconds 200
+        }
+        $startupListeners=@(Get-AdaptivePrivatePortListeners $Port)
+        if (@($startupListeners|Where-Object {$_.OwningProcess -ne $session.Process.Id}).Count -and
+            !@($startupListeners|Where-Object {$_.OwningProcess -eq $session.Process.Id}).Count){
+            throw 'SERVER: private port taken during startup.'
         }
         Assert-AdaptiveOwnedServer $session
         $version=(Invoke-AdaptiveOwnedServerRequest $session '/api/version' $null 15 $DeadlineUtc $startupGuard).Data.version
@@ -356,7 +371,7 @@ function Start-AdaptiveOwnedServer {
     for($attempt=1;$attempt -le 2;$attempt++){
         try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair)}
         catch {
-            if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.') -or
+            if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.','SERVER: private port taken during startup.') -or
                 $DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or
                 !(Test-AdaptivePrivatePilotOffline $BenchmarkRoot $Port -IgnorePreferredListener)){throw}
             Write-Warning "[SERVER] Startup attempt $attempt failed after verified cleanup; retrying once."
