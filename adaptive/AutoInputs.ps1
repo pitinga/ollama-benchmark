@@ -62,6 +62,7 @@ function Get-AdaptiveAutomaticQueueInputs {
         if ($record.ReviewSha256){$reviewRef=@{Path=(Join-Path $reviewDir "$($record.ReviewSha256).json");Sha256=$record.ReviewSha256}}
         $discoverySha=$record.DiscoverySha256
         $batchAttemptedNames=@($record.AttemptedNames|Where-Object {$_})
+        if (@($batchAttemptedNames|Sort-Object -CaseSensitive -Unique).Count -ne $batchAttemptedNames.Count){throw 'INPUT: duplicate attempted tag names.'}
         if (!$PinnedCatalogPath -and !$PinnedCatalogSha256 -and (($record.RetryDiscovery -eq $true -and !$reviewRef) -or ($record.AdvanceDiscovery -eq $true -and $reviewRef))){
             $previousCatalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $catalogRef.Path) $catalogRef.Sha256 '0.40.21'
             if ($reviewRef){

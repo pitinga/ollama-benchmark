@@ -91,7 +91,7 @@ try {
         ModelDiskFreeBytes=$disk;ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
     # A deliberately narrow fixture, not a claim of exhaustive discovery.
     $family='smollm2';$tag='135m-instruct-q2_K'
-    $realDiscoveryFixture=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
+    $realDiscoveryFixture=@{SchemaVersion=1;Source='https://ollama.com/library';Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
         Candidates=@(@{Family=$family;Tag=$tag;Name="$($family):$tag"})}
     # Exercise the actual automatic-input path, not a test-only bypass.
     $legacyReview=Get-AdaptiveKnownBootstrapReview

@@ -45,6 +45,12 @@ try{
     Assert-Equal (@($advancedCatalog.Candidates|Where-Object MetadataAttempted)[0].Name) 'fixture:c' 'cumulative attempts survive empty and settled batches'
     Assert-Equal ([IO.File]::Exists($retried.Review.Path)) $true 'previous approved review preserved'
     Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $advanced @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $false 'no unvisited tags means no redundant rotation'
+    $tamperIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='tampered-discovery'}
+    $tamper=Get-AdaptiveAutomaticQueueInputs $root $tamperIdentity $deadline -Discover $discover -Enrich $enrich -Review $review
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $tamper @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'tamper fixture can rotate'
+    $tamperPointer=Read-AdaptiveStageJson (Join-Path $root "automatic-inputs/$($tamper.Selection).json")
+    [IO.File]::AppendAllText((Join-Path $root "discovery-snapshots/$($tamperPointer.DiscoverySha256).json"),' ')
+    Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $tamperIdentity $deadline -Discover {throw 'no crawl fallback'} -Enrich $enrich -Review $review} 'tampered discovery fails closed'
     Assert-Equal ([IO.File]::Exists($empty.Catalog.Path)) $true 'empty historic catalog preserved'
     [IO.File]::AppendAllText($resumed.Review.Path,' ')
     Assert-Throws {Get-AdaptiveAutomaticQueueInputs $root $other $deadline -Discover $discover -Enrich $enrich -Review $review} 'tampered snapshot refused'
