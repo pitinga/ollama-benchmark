@@ -53,12 +53,29 @@ function New-AdaptivePrivateQueue {
     foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
     return ,$rows.ToArray()
 }
+# A mutable performance-summary.json is a convenient latest view, not an
+# immutable receipt. Publish a content-addressed copy before referencing it
+# from the queue so a crash during a later partial-profile retry cannot
+# invalidate the previous queue summary.
+function Save-AdaptivePrivateQueueProfileSnapshot {
+    param([string]$Directory)
+    $source=Assert-AdaptiveStagePath (Join-Path $Directory 'performance-summary.json')
+    $bytes=[IO.File]::ReadAllBytes($source)
+    $hash=Get-AdaptiveSha256 $bytes
+    $path=Assert-AdaptiveStagePath (Join-Path $Directory "performance-summary-$hash.json") -MayNotExist
+    if (![IO.File]::Exists($path)){Write-AdaptiveAtomicBytes $path $bytes}
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $hash){throw 'QUEUE: immutable profile snapshot changed.'}
+    $hash
+}
 function Get-AdaptivePrivateQueueProfileEvidence {
     param([string]$Root,$Profile,[string]$Digest,[string]$QueueIdentity)
     if ($Profile.Cache -cnotin @('q8_0','q4_0') -or $Profile.Campaign -cnotmatch '^[a-f0-9]{64}$' -or
         $Profile.SummarySha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'QUEUE: invalid profile reference.'}
     $directory=Join-Path $Root $Profile.Campaign
-    $path=Assert-AdaptiveStagePath (Join-Path $directory 'performance-summary.json')
+    $snapshot=Assert-AdaptiveStagePath (Join-Path $directory "performance-summary-$($Profile.SummarySha256).json") -MayNotExist
+    # Legacy receipts remain readable only while their original exact bytes
+    # still match. Never substitute a new summary or weaken a hash check.
+    $path=if([IO.File]::Exists($snapshot)){$snapshot}else{Assert-AdaptiveStagePath (Join-Path $directory 'performance-summary.json')}
     $identityPath=Assert-AdaptiveStagePath (Join-Path $directory 'identity.json')
     if ((Get-FileHash -LiteralPath $identityPath -Algorithm SHA256).Hash -ine $Profile.Campaign -or
         (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Profile.SummarySha256) {throw 'QUEUE: profile evidence changed.'}
@@ -156,14 +173,18 @@ function Invoke-AdaptivePrivateQueue {
         $node.Attempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
         Write-Host ("[{0:HH:mm:ss}] [MODEL] {1} | {2} | {3:N1} MiB | preparing verified private store" -f (Get-Date),$node.Name,$node.Quantization,($node.SizeBytes/1MB))
         & $Save $Nodes
+        Write-AdaptiveOperationalEvent 'MODEL_STARTED' @{Digest=$node.Digest;RemainingSeconds=[math]::Max(0,[math]::Floor(($DeadlineUtc-[datetime]::UtcNow).TotalSeconds));SizeBytes=$node.SizeBytes}
         $prepared=& $Prepare $node $DeadlineUtc
+        Write-AdaptiveOperationalEvent 'MODEL_PREPARED' @{Digest=$node.Digest;Status=$prepared.Status;RamAdmission=$node.RamAdmission}
         Write-Host ("[{0:HH:mm:ss}] [MODEL] {1}: {2}" -f (Get-Date),$node.Name,$prepared.Status)
         if ($prepared.Status -cne 'READY') {$node.Status=$prepared.Status;& $Save $Nodes;continue}
         foreach($cache in @('q8_0','q4_0')) {
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {break}
             if (@($node.Profiles|Where-Object {$_.Cache -ceq $cache}).Count) {continue}
             Write-Host ("[{0:HH:mm:ss}] [PROFILE] {1} | KV cache {2}" -f (Get-Date),$node.Name,$cache)
+            Write-AdaptiveOperationalEvent 'PROFILE_STARTED' @{Digest=$node.Digest;Cache=$cache}
             $out=& $RunProfile $node $cache $DeadlineUtc
+            Write-AdaptiveOperationalEvent 'PROFILE_FINISHED' @{Digest=$node.Digest;Cache=$cache;Status=$out.Status;Campaign=$out.Profile.Campaign;SummarySha256=$out.Profile.SummarySha256}
             Write-Host ("[{0:HH:mm:ss}] [PROFILE] {1} | {2}: {3}" -f (Get-Date),$node.Name,$cache,$out.Status)
             if ($out.Status -cne 'PERFORMANCE_RECORDED') {$node.Status=$out.Status;break}
             if ($out.Profile.Cache -cne $cache) {throw 'QUEUE: profile result mismatch.'}

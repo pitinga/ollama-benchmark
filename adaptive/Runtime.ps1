@@ -132,6 +132,7 @@ function Invoke-AdaptiveRuntimeProbe {
     $samples=[Collections.Generic.List[object]]::new()
     $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
     $profileCursor=$null;$effectiveProfile=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
+    $generationRequestActive=$false
     try {
         & $reserve
         if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
@@ -141,7 +142,9 @@ function Invoke-AdaptiveRuntimeProbe {
         $opts=Get-AdaptiveRuntimeOptions $Probe $Probe.OutputTarget
         $payload=@{model=$Candidate.Name;prompt='';options=$opts;stream=$false;keep_alive='5m'}
         if ('thinking' -cin @($show.Data.capabilities)) {$payload.think=$false}
+        $generationRequestActive=$true
         $load=& $Request '/api/generate' $payload 180 $DeadlineUtc $guard
+        $generationRequestActive=$false
         if ($load.Data.done -ne $true) {throw 'PROFILE: model load not acknowledged.'}
         $loadSec=$load.WallSec
         $allocation=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
@@ -189,7 +192,9 @@ function Invoke-AdaptiveRuntimeProbe {
             $payload.raw=$true
             $payload.stream=$true
             $wallBudget=Get-AdaptiveGenerationWallBudget $Probe.OutputTarget
+            $generationRequestActive=$true
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard $wallBudget
+            $generationRequestActive=$false
             if ($r.Cancelled -eq $true) {
                 if ($r.CancellationReason -cne 'GENERATION_WALL_BUDGET' -or $r.GenerationWallBudgetSec -ne $wallBudget -or
                     !(Test-AdaptiveGenerationWallBudgetExceeded $r.FirstTextSec $r.WallSec $wallBudget $false) -or $r.Data) {
@@ -268,7 +273,9 @@ function Invoke-AdaptiveRuntimeProbe {
             $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce -Retrieval
             $payload.raw=$false
             $payload.options=Get-AdaptiveRuntimeOptions $Probe 96
+            $generationRequestActive=$true
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
+            $generationRequestActive=$false
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
             Assert-AdaptiveRunnerProfile $current $Probe $allocation
             $retrieval=($r.Data.done -eq $true -and $r.Data.done_reason -ceq 'stop' -and !$r.ThinkingObserved -and
@@ -283,7 +290,12 @@ function Invoke-AdaptiveRuntimeProbe {
     } catch {
         $failure=$_
         $placementRejected=($owned -and $failure.Exception.Message -ceq 'PROFILE: requested CPU/GPU placement not respected.')
-        $generationDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=(0|[45][0-9]{2}) sha256=[a-f0-9]{64}$')
+        # Only actual generation requests may isolate an ordinary model failure.
+        # Inventory/identity/protocol errors and ambiguous cleanup remain fatal.
+        $generationDeferred=($owned -and !$ReviewCase -and $generationRequestActive -and (
+            $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=(0|[45][0-9]{2}) sha256=[a-f0-9]{64}$' -or
+            $failure.Exception.Message -cmatch '^HTTP_ERROR: (400|422|429|500|502|503|504) from /api/generate$' -or
+            $failure.Exception.Message -ceq 'HTTP_TIMEOUT: bounded request timed out.'))
         $timeDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cin @('TIME_BUDGET: no request time remaining.','TIME_BUDGET: campaign deadline reached.') -and [datetime]::UtcNow -ge $DeadlineUtc)
     } finally {
         if ($owned) {

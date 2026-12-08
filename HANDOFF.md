@@ -5,6 +5,12 @@
 **Current integration branch:** `feature/v3.8-adaptive` — [draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), `main` currently `f6b2d35` (unrelated ROADMAP.md change since e4573b3); use `work/v3.8-adaptive` for intermediate changes.
 **Latest validated hosted implementation:** `7a5d01f` completed Phase 3. See the acceptance record below for results and remaining physical validation.
 
+## Phase 4 — first implementation cycle (2026-12-08)
+
+Baseline integration/work HEAD `5b1ea90` (Phase 3 evidence on `7a5d01f`). E08: isolate explicit allowlisted HTTP generation failures and generation-only timeouts after confirmed unload, RAM recovery and cleared ownership; retain fail-closed behavior for 404, unknown protocol, identity and failed cleanup. E09: content-addressed profile summary snapshots preserve the exact previously referenced bytes when an incomplete profile is retried and the latest report changes before queue publication. Legacy references still require exact hash. E10: queue sessions record flushed, timestamped JSONL start/probe/reuse/finish, model/profile transitions and final counts; no prompts, answers or raw server bodies. Session failures preserve a typed kind and error hash, with original/compound error propagated to the terminal. Regression fixtures cover HTTP deferral, fatal identity-risk status, old and new immutable receipt resolution/tampering and log record order. Existing thresholds, private ownership, source-identity boundaries and 15-minute regular E2E budget retained.
+
+All four installed Skills consulted: PowerShell development/error handling/review, Bash review (both existing shell wrappers and workflow triggers inspected), governance plan update and eval-driven-dev (pinned blobs 4bd6472 and 53b8058 verified; no upstream setup or dependencies executed). No local Windows PowerShell runtime or Git network checkout available; local PowerShell and Bash scanner NOT RUN. Exact new CI required. E08–E10 remain OPEN until real two-candidate failure/continuation, restart and durable log/aggregate acceptance evidence exists. No extended soak, merge or release.
+
 ## Phase 3 — hosted acceptance (2026-12-08)
 
 E05–E07 passed on Windows at implementation `7a5d01fa836c7325ad53455be5a79c8c08480c7f`. [PowerShell regression suite](https://github.com/pitinga/ollama-benchmark/actions/runs/48171736931), [real Ollama integration](https://github.com/pitinga/ollama-benchmark/actions/runs/48171736975), [diagnostics and receipts](https://github.com/pitinga/ollama-benchmark/actions/runs/48171736975/artifacts/16224186945).

@@ -30,6 +30,17 @@ function Write-AdaptiveAtomicBytes {
         [IO.File]::Move($temp,$Path,[bool]$Replace)
     } finally {if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
 }
+# The queue sets a unique, benchmark-owned session path under its locks.
+# No prompts, answers, raw HTTP bodies or private filesystem paths are logged.
+function Write-AdaptiveOperationalEvent {
+    param([Parameter(Mandatory)][string]$Event,[System.Collections.IDictionary]$Fields=@{})
+    $configured=Get-Variable -Name AdaptiveOperationLogPath -Scope Script -ErrorAction SilentlyContinue
+    if (!$configured -or !$configured.Value){return}
+    $record=[ordered]@{Schema=1;Utc=[datetime]::UtcNow.ToString('o');Event=$Event;Fields=$Fields}
+    $bytes=[Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $record -Depth 12 -Compress)+"`n")
+    $file=[IO.FileStream]::new([string]$configured.Value,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try {$file.Write($bytes,0,$bytes.Length);$file.Flush($true)} finally {$file.Dispose()}
+}
 function Enter-AdaptiveCampaignLocks {
     param([Parameter(Mandatory)][string]$RepositoryRoot)
     # Same lock order as functional Python companion. Do not break a lock.
@@ -105,8 +116,10 @@ function Invoke-AdaptiveCheckpointedProbe {
             throw 'CHECKPOINT: integrity or identity mismatch; preserve evidence.'
         }
         Write-Host ("[{0:HH:mm:ss}] [PROBE] Reused checkpoint {1} | context {2} | {3}" -f (Get-Date),$Probe.Id,$Probe.Context,$record.Measurement.Status)
+        Write-AdaptiveOperationalEvent 'PROBE_REUSED' @{Campaign=$Store.IdentityHash;Digest=$identity.Digest;Probe=$Probe.Id;Context=$Probe.Context;Status=$record.Measurement.Status;Key=$key}
         return $record.Measurement
     }
+    Write-AdaptiveOperationalEvent 'PROBE_STARTED' @{Campaign=$Store.IdentityHash;Digest=$identity.Digest;Probe=$Probe.Id;Context=$Probe.Context;Key=$key}
     Write-Host ("[{0:HH:mm:ss}] [PROBE] {1} | context {2} | starting" -f (Get-Date),$Probe.Id,$Probe.Context)
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $measurement=& $Measure $Candidate $Probe
@@ -125,6 +138,10 @@ function Invoke-AdaptiveCheckpointedProbe {
         $record=[ordered]@{Key=$key;Identity=$identity;Measurement=$measurement;MeasurementSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $measurement))}
         Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes $record)
     }
+    Write-AdaptiveOperationalEvent 'PROBE_FINISHED' @{Campaign=$Store.IdentityHash;Digest=$identity.Digest;Probe=$Probe.Id;Context=$Probe.Context;Key=$key
+        Status=$measurement.Status;ElapsedSec=$measurement.ElapsedSec;SampleCount=@($measurement.Samples).Count
+        ValidSamples=@($measurement.Samples|Where-Object Status -ceq 'OK').Count;MinFreeRamBytes=$measurement.MinFreeRamBytes
+        RequiredRamBytes=$measurement.Admission.RequiredRamBytes;Reason=if($measurement.Reason -cmatch '^(GENERATION_EVENT_ERROR|HTTP_ERROR|HTTP_TIMEOUT|TIME_BUDGET):'){$measurement.Reason}else{$null}}
     $measurement
 }
 

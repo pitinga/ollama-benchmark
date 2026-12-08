@@ -21,9 +21,15 @@ try {
     $p=[ordered]@{Id='ctx';Context=2048;Gpu=0;Threads=8}
     $script:calls=0
     $measure={param($candidate,$probe);$script:calls++;[ordered]@{Id=$probe.Id;Context=$probe.Context;Status='OK';Samples=@(@{Rate=10})}}
+    $script:AdaptiveOperationLogPath=Join-Path $root 'session.jsonl'
     $one=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
     $two=Invoke-AdaptiveCheckpointedProbe $store $c $p $measure
     Assert-Equal $script:calls 1 'checkpoint reused'
+    $events=@(Get-Content -LiteralPath $script:AdaptiveOperationLogPath|ForEach-Object {ConvertFrom-AdaptiveJson $_})
+    Assert-Equal ($events.Event -join ',') 'PROBE_STARTED,PROBE_FINISHED,PROBE_REUSED' 'durable start finish and reuse records'
+    Assert-Equal $events[1].Fields.Key $events[2].Fields.Key 'same checkpoint identity logged'
+    Assert-Equal $events[1].Fields.SampleCount 1 'sample count recorded'
+    $script:AdaptiveOperationLogPath=$null
     Assert-Equal $two.Samples[0].Rate 10 'checkpoint evidence'
     Assert-Equal ($null -ne $two.ElapsedSec) $true 'elapsed time preserved'
     Assert-Equal $two.ElapsedSec $one.ElapsedSec 'replay does not replace elapsed time'

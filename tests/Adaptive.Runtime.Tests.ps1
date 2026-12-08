@@ -132,6 +132,29 @@ try {
 }catch{$failed=$true}
 Assert-Equal $failed $true 'server error with failed cleanup stays fatal'
 $script:loaded=$false;$script:events.Clear()
+foreach($httpFailure in @('HTTP_ERROR: 400 from /api/generate','HTTP_ERROR: 503 from /api/generate','HTTP_TIMEOUT: bounded request timed out.')){
+    $script:events.Clear()
+    $httpFailureRequest={param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
+        if ($path -ceq '/api/generate' -and $body.prompt){throw $httpFailure}
+        & $originalFixtureRequest $path $body $timeout $deadline $guard $wallBudget
+    }
+    $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $httpFailureRequest -FreeBytes $free
+    Assert-Equal $d.Status 'GENERATION_ERROR_DEFERRED' 'HTTP generation error safely deferred'
+    Assert-Equal $d.Samples.Count 0 'no incomplete performance score'
+    Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'HTTP failure cleanup verified'
+}
+$script:events.Clear()
+$failed=$false
+try {
+    Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -FreeBytes $free -Request {
+        param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
+        if ($path -ceq '/api/generate' -and $body.prompt){throw 'HTTP_ERROR: 404 from /api/generate'}
+        & $originalFixtureRequest $path $body $timeout $deadline $guard $wallBudget
+    }|Out-Null
+}catch{$failed=$true}
+Assert-Equal $failed $true 'missing model remains a fatal identity risk'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,REVIEW_REQUIRED' 'ambiguous HTTP failure is not cleared'
+$script:loaded=$false;$script:events.Clear()
 $p=New-AdaptiveProbe 'forced-hybrid' 12 8 4096
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
 Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'unsupported placement is isolated'

@@ -29,6 +29,11 @@ if ($AutoReview -and ($ReviewPath -or $ReviewSha256)){throw 'QUEUE: choose autom
 if (!$AutoReview -and (!$ReviewPath -or !$ReviewSha256)){throw 'QUEUE: explicit review or -AutoReview required.'}
 $locks=Enter-AdaptiveCampaignLocks $StateParent
 try {
+    $logDirectory=Assert-AdaptiveStagePath (Join-Path $root 'operational-logs') -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($logDirectory)
+    $script:AdaptiveOperationLogPath=Assert-AdaptiveStagePath (Join-Path $logDirectory "$([guid]::NewGuid().ToString('N')).jsonl") -MayNotExist
+    Write-AdaptiveOperationalEvent 'SESSION_STARTED' @{BudgetHours=$Hours;DeadlineUtc=$deadline.ToString('o')}
+    Write-Host "[LOG] $script:AdaptiveOperationLogPath"
     Repair-AdaptiveOfflineServerReceipts $root
     Repair-AdaptiveOfflineProbeJournals $root
     Assert-AdaptiveNoOutstandingOwnership $root
@@ -222,8 +227,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         param($queueNode,$cache,$until)
         $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
-        $path=Join-Path $out.Store.Directory 'performance-summary.json'
-        $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+        $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Save-AdaptivePrivateQueueProfileSnapshot $out.Store.Directory)}
         $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest $queueId
         @{Status='PERFORMANCE_RECORDED';Profile=$ref}
     }
@@ -258,4 +262,22 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     elseif (!$profileCount){Write-Warning '[SUMMARY] NO_COMPLETED_PROFILE: no complete profile receipt; inspect probe checkpoints and deferral reasons.'}
     foreach($statusGroup in @($nodes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){Write-Host ("[SUMMARY] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
     Write-Host "Reviewed private queue results: $summaryPath"
-} finally {foreach($lock in $locks){$lock.Dispose()}}
+    $statusCounts=[ordered]@{}
+    foreach($row in $nodes){
+        if ([string]::IsNullOrWhiteSpace([string]$row.Status)){throw 'QUEUE: empty status in final summary.'}
+        $statusCounts[[string]$row.Status]=1+[int]$statusCounts[[string]$row.Status]
+    }
+    Write-AdaptiveOperationalEvent 'SESSION_FINISHED' @{Queue=$queueId;Discovered=$nodes.Count;Attempted=$attemptedCount;Profiles=$profileCount;StatusCounts=$statusCounts}
+} catch {
+    $queueError=$_
+    # Do not mask the original or compound cleanup exception if logging fails.
+    try {
+        $message=$queueError.Exception.Message
+        $kind=if($message -cmatch '^[A-Z_]+:'){$Matches[0].TrimEnd(':')}else{'UNCLASSIFIED'}
+        Write-AdaptiveOperationalEvent 'SESSION_FAILED' @{Kind=$kind;ErrorSha256=(Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($message)));CleanupFailed=($message -match 'cleanup failed:')}
+    } catch {Write-Warning 'Could not persist operational failure record.'}
+    throw $queueError
+} finally {
+    $script:AdaptiveOperationLogPath=$null
+    foreach($lock in $locks){$lock.Dispose()}
+}

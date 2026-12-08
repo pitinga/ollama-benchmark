@@ -111,6 +111,18 @@ try {
     $path=Join-Path $root "$($n.Profiles[1].Campaign)/performance-summary.json"
     [IO.File]::AppendAllText($path,' ')
     Assert-Throws {Get-AdaptivePrivateQueueOutcome $root $n $queueId} 'mutated summary rejected'
+    # Simulate interruption between replacement of the mutable report and
+    # publication of the queue reference. The old receipt must still resolve.
+    $partial=Make-Profile 'q4_0' 4.9 $false
+    $directory=Join-Path $root $partial.Campaign
+    Assert-Equal (Save-AdaptivePrivateQueueProfileSnapshot $directory) $partial.SummarySha256 'snapshot matches original exact bytes'
+    $replacement=Make-Profile 'q4_0' 7.0 $true
+    Assert-Equal (Get-AdaptivePrivateQueueProfileEvidence $root $partial $digest $queueId).Completed $false 'prior incomplete receipt survives replacement'
+    Assert-Equal (Save-AdaptivePrivateQueueProfileSnapshot $directory) $replacement.SummarySha256 'new snapshot independently stored'
+    Assert-Equal (Get-AdaptivePrivateQueueProfileEvidence $root $replacement $digest $queueId).Completed $true 'new receipt resolves independently'
+    $snapshot=Join-Path $directory "performance-summary-$($partial.SummarySha256).json"
+    [IO.File]::AppendAllText($snapshot,' ')
+    Assert-Throws {Get-AdaptivePrivateQueueProfileEvidence $root $partial $digest $queueId} 'mutated immutable receipt rejected'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('private-queue-comparison-'+[guid]::NewGuid())
 function Make-ComparisonProfile([string]$Cache,[double]$Rate,[long]$Ram) {
