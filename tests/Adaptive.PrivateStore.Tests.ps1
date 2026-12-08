@@ -59,6 +59,7 @@ try {
     $reuseReview=@{ManifestDigest=$reuseFixture.Digest;LocalUseApproved=$true;LicenseDigests=$reuseFixture.Manifest.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB}
     $reuseHw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedVerified=$false}
     $reuseFetch={param($family,$desc,$path,$until,$guard) if($desc.MediaType -cne 'application/vnd.ollama.image.model'){throw 'shared promoted blob fetched unnecessarily'};[IO.File]::WriteAllBytes($path,$script:fixtureBlobs[$desc.Digest])}
+    Assert-Throws {Invoke-AdaptiveStagedDownload $reuseCandidate $reuseRaw $reuseReview $reuseHw 1GB $root $deadline -Fetch {throw 'must not fetch'} -FreeBytes $free -ResourceGuard {} -DiskFreeBytes $disk -ProtectedModelsDirectory $protected -AssertOffline {param($models) $false}} 'offline proof required for promoted reuse'
     $reused=Invoke-AdaptiveStagedDownload $reuseCandidate $reuseRaw $reuseReview $reuseHw 1GB $root $deadline -Fetch $reuseFetch -FreeBytes $free -ResourceGuard {} -DiskFreeBytes $disk -ProtectedModelsDirectory $protected -AssertOffline $offline
     Assert-Equal $reused.Status 'STAGED_NOT_INSTALLED' 'reuse promoted content'
     Assert-Equal ($reused.LocalReusedBytes -gt 0) $true 'local transfer measured'

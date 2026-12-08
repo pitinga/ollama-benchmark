@@ -192,6 +192,11 @@ function Find-AdaptiveReusableBlobSources {
         if ($receipt.Schema -ne 1 -or $receipt.ManifestDigest -cne $digest -or $receipt.Status -cnotin @('STAGED_NOT_INSTALLED','PROMOTED')){continue}
         $manifest=Get-AdaptiveStageOwnership $directory $digest
         if (!$manifest -or $receipt.Bytes -ne $manifest.SizeBytes){continue}
+        # Avoid inspecting unrelated promoted stores when none of their
+        # exact descriptors is needed by this candidate.
+        $matched=@(foreach($desc in $Missing){if (!$sources.ContainsKey([string]$desc.Digest) -and
+            @($manifest.Descriptors|Where-Object {$_.Digest -ceq $desc.Digest -and $_.Bytes -eq $desc.Bytes -and $_.MediaType -ceq $desc.MediaType}).Count){$desc}})
+        if (!$matched.Count){continue}
         if ([IO.File]::Exists((Join-Path $directory 'private-eviction.json')) -or
             [IO.File]::Exists((Join-Path $directory 'eviction.json'))){continue}
         $decision=Get-AdaptiveStageRetentionDecision $StageRoot $digest
@@ -214,9 +219,7 @@ function Find-AdaptiveReusableBlobSources {
             Assert-AdaptivePrivateStoreTree $layout $manifest
             $sourceDir=$layout.Blobs;$private=$true
         } elseif ([IO.File]::Exists($promotionPath)){continue}
-        foreach($desc in $Missing){
-            if ($sources.ContainsKey([string]$desc.Digest)){continue}
-            if (!@($manifest.Descriptors|Where-Object {$_.Digest -ceq $desc.Digest -and $_.Bytes -eq $desc.Bytes -and $_.MediaType -ceq $desc.MediaType}).Count){continue}
+        foreach($desc in $matched){
             $path=Assert-AdaptiveStagePath (Join-Path $sourceDir "sha256-$($desc.Digest)") -MayNotExist
             if (![IO.File]::Exists($path)){continue}
             if ([IO.FileInfo]::new($path).Length -ne $desc.Bytes){throw 'DOWNLOAD: reusable source blob size mismatch.'}

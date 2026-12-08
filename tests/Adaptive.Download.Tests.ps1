@@ -66,6 +66,22 @@ try {
     Assert-Equal (Get-FileHash -LiteralPath $originalPath -Algorithm SHA256).Hash.ToLowerInvariant() (ConvertTo-AdaptiveDigest $weights.digest) 'no shared writable hardlink'
     # Keep the separate corrupt fixture out of the historical transfer tests.
     [IO.File]::Delete((Join-Path $root "download-staging/$($otherManifest.Digest)/staged.json"))
+    # A same-length corruption in a selected source is never admitted.
+    $thirdLicense=FixtureDescriptor 'Third synthetic license.' 'application/vnd.ollama.image.license'
+    $thirdRaw=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json';config=$cfg;layers=@($weights,$thirdLicense)}
+    $thirdManifest=ConvertFrom-AdaptiveRegistryManifest $thirdRaw
+    $thirdCandidate=@{}+$c;$thirdCandidate.Digest=$thirdManifest.Digest;$thirdCandidate.SizeBytes=$thirdManifest.SizeBytes
+    $thirdReview=@{}+$review;$thirdReview.ManifestDigest=$thirdManifest.Digest;$thirdReview.LicenseDigests=$thirdManifest.LicenseDigests
+    $sourceBytes=[IO.File]::ReadAllBytes($originalPath)
+    $badBytes=[byte[]]$sourceBytes.Clone();$badBytes[0]=$badBytes[0] -bxor 1
+    [IO.File]::WriteAllBytes($originalPath,$badBytes)
+    try {
+        Assert-Throws {Invoke-AdaptiveStagedDownload $thirdCandidate $thirdRaw $thirdReview $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}} 'corrupt reusable source refused'
+        $thirdDir=Join-Path $root "download-staging/$($thirdManifest.Digest)"
+        Assert-Equal ([IO.File]::Exists((Join-Path $thirdDir 'staged.json'))) $false 'no completion receipt after corrupt copy'
+        Assert-Equal @(Get-ChildItem -LiteralPath $thirdDir -Filter '*.partial' -File).Count 0 'owned partial cleaned'
+        Assert-Equal (Get-FileHash -LiteralPath $originalPath -Algorithm SHA256).Hash.ToLowerInvariant() (Get-AdaptiveSha256 $badBytes) 'source corruption retained for review'
+    } finally {[IO.File]::WriteAllBytes($originalPath,$sourceBytes)}
     # Historical ledger above 43 GiB does not block further transfers.
     $ledgerPath=Join-Path $root 'download-staging/ledger.json'
     Write-AdaptiveAtomicBytes $ledgerPath (Get-AdaptiveJsonBytes @{Schema=1;BudgetBytes=43GB;ChargedBytes=43GB;Attempts=@(@{ManifestDigest=('a'*64);Bytes=43GB})}) -Replace
