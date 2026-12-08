@@ -85,6 +85,7 @@ jobs:
           }
           Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.7.0' 'PowerShell-7.7.0-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
           Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.21' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-ollama')
+          Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.20' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-incompatible-ollama')
       - name: Validate exact generated artifact extraction and reuse
         shell: pwsh
         run: |
@@ -143,7 +144,7 @@ jobs:
           $ErrorActionPreference='Stop'
           $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
           $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
-          & $pwsh -NoProfile -NonInteractive -File (Join-Path $env:PORTABLE_RUNTIME 'tests/Adaptive.RealOllama.Tests.ps1') -OllamaExecutable $ollama
+          & $pwsh -NoProfile -NonInteractive -File (Join-Path $env:PORTABLE_RUNTIME 'tests/Adaptive.RealOllama.Tests.ps1') -OllamaExecutable $ollama -IncompatibleOllamaExecutable (Join-Path $env:RUNNER_TEMP 'real-ci-incompatible-ollama/ollama.exe')
           if ($LASTEXITCODE -ne 0) {throw "Real Ollama integration failed: $LASTEXITCODE"}
       - name: Run distributed PS1 through actual automatic queue
         shell: pwsh

@@ -109,6 +109,10 @@ try {
             function Invoke-AdaptiveOwnedServerRequest { @{Data=@{version='0.40.21'}} }
             $until=[datetime]::UtcNow.AddMinutes(4)
             Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'HTTP_TIMEOUT: bounded request timed out.' $until {3GB}) $false 'healthy API timeout never restarts'
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'SERVER: owned runner exited.' $until {3GB}) $false 'unproven runner exit never restarts'
+            $alive.RunnerExitObserved=$true
+            Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'SERVER: owned runner exited.' $until {3GB}) $true 'observed owned runner exit allows bounded restart'
+            $alive.Remove('RunnerExitObserved')
             function Invoke-AdaptiveOwnedServerRequest {throw 'HTTP_TIMEOUT: bounded request timed out.'}
             Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'RUNTIME: HTTP_TIMEOUT: bounded request timed out.; cleanup failed: HTTP_TIMEOUT: bounded request timed out.' $until {3GB}) $true 'independent health timeout confirms unresponsive owned server'
             Assert-Equal (Test-AdaptiveOwnedRestartFailure $alive 'TIME_BUDGET: campaign deadline reached.' $until {3GB}) $false 'deadline never restarts'
@@ -192,6 +196,14 @@ try {
     }
     if ($IsWindows) {
         Initialize-AdaptiveOwnedJob
+        $namedNonce=[guid]::NewGuid().ToString('N')
+        Assert-Equal ([AdaptiveBenchmark.OwnedJob]::IsAbsent($namedNonce)) $true 'new named job absent'
+        $namedJob=[AdaptiveBenchmark.OwnedJob]::new($namedNonce)
+        try {
+            Assert-Equal ([AdaptiveBenchmark.OwnedJob]::IsAbsent($namedNonce)) $false 'live named job detected'
+            Assert-Throws { [AdaptiveBenchmark.OwnedJob]::new($namedNonce) } 'existing named job cannot be adopted'
+        } finally {$namedJob.Dispose()}
+        Assert-Equal ([AdaptiveBenchmark.OwnedJob]::IsAbsent($namedNonce)) $true 'closed empty named job absent'
         $job=[AdaptiveBenchmark.OwnedJob]::new()
         $process=$null
         try {

@@ -35,6 +35,8 @@ namespace AdaptiveBenchmark {
         }
         [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
         static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+        static extern SafeFileHandle OpenJobObject(uint access, bool inherit, string name);
         [DllImport("kernel32.dll", SetLastError=true)]
         static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, ref ExtendedLimits info, uint length);
         [DllImport("kernel32.dll", SetLastError=true)]
@@ -47,9 +49,29 @@ namespace AdaptiveBenchmark {
         static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
 
         readonly SafeFileHandle handle;
-        public OwnedJob() {
-            handle = CreateJobObject(IntPtr.Zero, null);
-            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        static string Name(string nonce) {
+            if (nonce == null || !System.Text.RegularExpressions.Regex.IsMatch(nonce, "^[a-f0-9]{32}$"))
+                throw new ArgumentException("Invalid owned job nonce.");
+            return @"Global\OllamaBenchmark.V38." + nonce;
+        }
+        // Query only; denied access or other errors do not prove absence.
+        public static bool IsAbsent(string nonce) {
+            using (var existing = OpenJobObject(0x0004, false, Name(nonce))) {
+                int error = Marshal.GetLastWin32Error();
+                if (!existing.IsInvalid) return false;
+                if (error == 2) return true;
+                throw new Win32Exception(error);
+            }
+        }
+        public OwnedJob() : this(null) {}
+        public OwnedJob(string nonce) {
+            handle = CreateJobObject(IntPtr.Zero, nonce == null ? null : Name(nonce));
+            int createError = Marshal.GetLastWin32Error();
+            if (handle.IsInvalid) throw new Win32Exception(createError);
+            if (nonce != null && createError == 183) {
+                handle.Dispose();
+                throw new InvalidOperationException("Owned job name collision.");
+            }
             var limits = new ExtendedLimits();
             limits.BasicLimitInformation.LimitFlags = 0x2000; // KILL_ON_JOB_CLOSE
             if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimits>())) {
