@@ -179,6 +179,7 @@ jobs:
           $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
           $profiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
           if (!$profiles.Count){throw 'E2E: zero recorded profiles.'}
+          $cpuMemory=[Collections.Generic.List[object]]::new()
           $validSamples=0
           foreach($profile in $profiles){
             $summary=Join-Path $root "$($profile.Campaign)/performance-summary.json"
@@ -186,8 +187,23 @@ jobs:
             foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
               $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
               if ($record.Measurement.EffectiveProfile.Status -cne 'VERIFIED'){continue}
+              $observation=$record.Measurement.MemoryObservation
+              if ($observation.Method -ceq 'SYSTEM_FREE_RAM_SAMPLED_V1' -and $observation.RunnerGpuAllocationBytes -eq 0 -and
+                  $observation.RunnerAllocationBytes -gt 0 -and $record.Measurement.Status -ceq 'OK'){
+                $cpuMemory.Add([ordered]@{
+                  ManifestDigest=$record.Identity.Digest;Campaign=$record.Identity.Campaign;Probe=$record.Identity.Probe.Id
+                  Cache=$profile.Cache;Context=$record.Identity.Probe.Context;MeasurementSha256=$record.MeasurementSha256
+                  EstimateBytes=$observation.EstimatedWorkloadRamBytes;RunnerBytes=$observation.RunnerAllocationBytes
+                  SystemFreeRamDropBytes=$observation.ObservedSystemFreeRamDropBytes
+                  MarginOverRunnerBytes=([long]$observation.EstimatedWorkloadRamBytes-[long]$observation.RunnerAllocationBytes)
+                })
+              }
               $validSamples+=@($record.Measurement.Samples|Where-Object {$_.Status -ceq 'OK' -and $_.OutputTokens -gt 0 -and $_.Rate -gt 0}).Count
             }
+          }
+          $cpuMemory.ToArray()|ConvertTo-Json -AsArray -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-cpu-memory.json')
+          if (!$cpuMemory.Count -or @($cpuMemory|Where-Object {$_.MarginOverRunnerBytes -lt 0}).Count){
+            throw 'E2E: missing CPU memory evidence or workload estimate below measured runner allocation.'
           }
           if (!$validSamples){throw 'E2E: zero valid measured samples.'}
           $usedPorts=@(foreach($receipt in Get-ChildItem (Join-Path $root 'owned-server-logs') -Recurse -Filter session.json -File){
@@ -219,6 +235,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-cache-transition.json
             ${{ runner.temp }}/real-ollama-sample-diagnostics.json
             ${{ runner.temp }}/real-ollama-recovery.json
+            ${{ runner.temp }}/portable-cpu-memory.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn

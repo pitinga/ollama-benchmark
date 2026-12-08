@@ -90,22 +90,25 @@ try {
     $inventory=[ordered]@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes)
         ModelDiskFreeBytes=$disk;ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
     # A deliberately narrow fixture, not a claim of exhaustive discovery.
-    $family='smollm2';$tag='135m-instruct-q2_K'
-    $realDiscoveryFixture=@{SchemaVersion=1;Source='https://ollama.com/library';Method='official-html-links-v1';Coverage='SINGLE_CI_FIXTURE_ONLY'
-        Candidates=@(@{Family=$family;Tag=$tag;Name="$($family):$tag"})}
+    $family='smollm2';$tag='135m-instruct-q2_K';$siblingTag='135m-instruct-q4_K_M'
+    $realDiscoveryFixture=@{SchemaVersion=1;Source='https://ollama.com/library';Method='official-html-links-v1';Coverage='TWO_CI_FIXTURES_ONLY'
+        Candidates=@(@{Family=$family;Tag=$tag;Name="$($family):$tag"},@{Family=$family;Tag=$siblingTag;Name="$($family):$siblingTag"})}
     # Exercise the actual automatic-input path, not a test-only bypass.
     $legacyReview=Get-AdaptiveKnownBootstrapReview
     $inputIdentity=[ordered]@{Schema=1;Policy='REAL_CI_AUTOMATIC_INPUTS';TotalRamBytes=$hardware.RamBytes}
-    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$realDiscoveryFixture} -Enrich {param($discovery,$until,$priorNames) Get-AdaptiveRemoteCatalog $discovery '0.40.21' $until 1 -AllowCapabilityPreflight}
+    $inputRefs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Discover {param($until);$realDiscoveryFixture} -Enrich {
+        param($discovery,$until,$priorNames)
+        Get-AdaptiveRemoteCatalog $discovery '0.40.21' $until 1 -PriorAttemptedNames $priorNames -SkipPriorAttempted -AllowCapabilityPreflight
+    }
     $catalog=Read-AdaptiveRemoteCatalog $inputRefs.Catalog.Path $inputRefs.Catalog.Sha256 '0.40.21'
-    $candidate=$catalog.Candidates[0]
+    $candidate=$catalog.Candidates|Where-Object {$_.Name -ceq "$($family):$tag"}
     $metadata=[ordered]@{Schema=1;Stage='REMOTE_METADATA';Commit=$env:GITHUB_SHA;Name=$candidate.Name
         Status=$candidate.Status;MetadataIssue=$candidate.MetadataIssue;Digest=$candidate.Digest
         ConfigDigest=$candidate.ConfigDigest;SizeBytes=$candidate.SizeBytes;Quantization=$candidate.Quantization
         ParametersB=$candidate.ParametersB;Format=$candidate.ModelFormat;CapabilityEvidence=$candidate.CapabilityEvidence}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-ci-diagnostics.json') (Get-AdaptiveJsonBytes $metadata)
     $metadata|ConvertTo-Json -Compress
-    if ($catalog.Candidates.Count -ne 1 -or $candidate.Digest -cne $legacyReview.ManifestDigest -or
+    if ($catalog.Candidates.Count -ne 2 -or $candidate.Digest -cne $legacyReview.ManifestDigest -or
         $candidate.ConfigDigest -cne $legacyReview.ConfigDigest -or $candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or
         $candidate.Quantization -cne 'Q2_K' -or $candidate.SizeBytes -le 0 -or $candidate.SizeBytes -gt 256MB) {
         throw "REAL_CI: remote metadata rejected ($($candidate.Status); $($candidate.MetadataIssue); $($candidate.CapabilityEvidence))."
@@ -118,6 +121,11 @@ try {
         $review.CapabilityPreflight -cne 'LOCAL_SHOW_REQUIRED' -or $review.ConfigDigest -cne $candidate.ConfigDigest){throw 'REAL_CI: provisional legacy path not exercised.'}
     $manifest=Get-AdaptiveRegistryManifest $family $tag $deadline -IncludeRaw
     if ($manifest.Digest -cne $candidate.Digest){throw 'REAL_CI: model manifest changed.'}
+    $lowDisk=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline -DiskFreeBytes {0L} -Fetch {throw 'REAL_CI: disk denial attempted a transfer.'}
+    if ($lowDisk.Status -cne 'DISK_ADMISSION_DEFERRED' -or
+        [IO.File]::Exists((Join-Path $root 'download-staging/ledger.json'))){
+        throw 'REAL_CI: expected low-disk deferral without a transfer attempt.'
+    }
     # Abort after the first real weight chunk has been written. Keep the
     # production transfer, disk/RAM guards, ownership journal and retry path.
     $interruptFetch={
@@ -159,17 +167,138 @@ try {
     # the ledger again. The production path verifies each existing blob.
     $ledgerPath=Join-Path $root 'download-staging/ledger.json'
     $ledgerHash=(Get-FileHash -LiteralPath $ledgerPath -Algorithm SHA256).Hash
+    # Change one byte of the small configuration in this disposable CI
+    # staging directory. Restore the exact bytes before promotion.
+    $configPath=Assert-AdaptiveStagePath (Join-Path $stageDir "sha256-$($candidate.ConfigDigest)")
+    if ([IO.FileInfo]::new($configPath).Length -gt 1MB){throw 'REAL_CI: oversized config fixture.'}
+    $originalConfig=[IO.File]::ReadAllBytes($configPath)
+    if ((Get-AdaptiveSha256 $originalConfig) -cne $candidate.ConfigDigest){throw 'REAL_CI: config fixture digest changed.'}
+    $badConfig=[byte[]]$originalConfig.Clone()
+    $badConfig[0]=$badConfig[0] -bxor 1
+    try {
+        [IO.File]::WriteAllBytes($configPath,$badConfig)
+        try {
+            $null=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline -Fetch {throw 'REAL_CI: unexpected network transfer.'}
+            throw 'REAL_CI: corrupted staging was accepted.'
+        } catch {
+            if ($_.Exception.Message -cne 'DOWNLOAD: corrupt existing staged blob; preserve for review.'){throw}
+        }
+        if ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ine (Get-AdaptiveSha256 $badConfig)){throw 'REAL_CI: corrupt config was silently replaced.'}
+    } finally {
+        [IO.File]::WriteAllBytes($configPath,$originalConfig)
+    }
     $warm=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline -Fetch {throw 'REAL_CI: warm staging attempted network transfer.'}
     if ($warm.Status -cne 'STAGED_NOT_INSTALLED' -or $warm.NetworkPlannedBytes -ne 0 -or
         $warm.CumulativeAttemptedBytes -ne $staged.CumulativeAttemptedBytes -or
         (Get-FileHash -LiteralPath $ledgerPath -Algorithm SHA256).Hash -cne $ledgerHash){
         throw 'REAL_CI: warm staging changed transfer evidence.'
     }
-    $warmStageEvidence=[ordered]@{ManifestDigest=$manifest.Digest;InterruptedPartialBytes=$interruption.RemovedPartialBytes;RetryPlannedBytes=$staged.NetworkPlannedBytes;WarmNetworkBytes=$warm.NetworkPlannedBytes;LedgerUnchanged=$true}
+    $warmStageEvidence=[ordered]@{ManifestDigest=$manifest.Digest;SimulatedLowDiskStatus=$lowDisk.Status;CorruptConfigRejected=$true;InterruptedPartialBytes=$interruption.RemovedPartialBytes;RetryPlannedBytes=$staged.NetworkPlannedBytes;WarmNetworkBytes=$warm.NetworkPlannedBytes;LedgerUnchanged=$true}
     Write-Host 'REAL_CI: real warm staging verified without another network transfer.'
+    # Independently review a real second manifest sharing metadata layers.
+    # Never use the Q2 review or score to admit its Q4 sibling.
+    $secondaryInputs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -PrefetchNext -AlternateBatches -Discover {throw 'REAL_CI: second batch repeated discovery.'} -Enrich {
+        param($discovery,$until,$priorNames)
+        Get-AdaptiveRemoteCatalog $discovery '0.40.21' $until 1 -PriorAttemptedNames $priorNames -SkipPriorAttempted -AllowCapabilityPreflight
+    }
+    if ($secondaryInputs.BatchRole -cne 'NEXT'){throw 'REAL_CI: independent second batch was not selected.'}
+    $siblingCatalog=Read-AdaptiveRemoteCatalog $secondaryInputs.Catalog.Path $secondaryInputs.Catalog.Sha256 '0.40.21'
+    $sibling=$siblingCatalog.Candidates|Where-Object {$_.Name -ceq "$($family):$siblingTag"}
+    if ($sibling.SizeBytes -le 0 -or $sibling.SizeBytes -gt 128MB -or $sibling.Quantization -cne 'Q4_K_M' -or
+        $sibling.Digest -cnotmatch '^fd3168509652[a-f0-9]{52}$'){throw 'REAL_CI: unexpected second registry fixture.'}
+    $siblingReviews=Read-AdaptiveStageJson $secondaryInputs.Review.Path
+    if ($siblingReviews.Reviews.Count -ne 1){throw 'REAL_CI: second fixture requires independent review.'}
+    $siblingReview=$siblingReviews.Reviews[0]
+    $siblingManifest=Get-AdaptiveRegistryManifest $family $siblingTag $deadline -IncludeRaw
+    $siblingStage=Invoke-AdaptiveStagedDownload $sibling $siblingManifest.RawBytes $siblingReview $inventory $siblingReview.ContextBufferBytes $root $deadline
+    $sharedBytes=0L
+    foreach($descriptor in $siblingStage.Descriptors){
+        if ($descriptor.Digest -cin @($warm.Descriptors|ForEach-Object {$_.Digest})){$sharedBytes+=$descriptor.Bytes}
+    }
+    if ($siblingStage.Status -cne 'STAGED_NOT_INSTALLED' -or $sharedBytes -le 0 -or
+        $siblingStage.LocalReusedBytes -ne $sharedBytes -or $siblingStage.NetworkPlannedBytes -le 0 -or
+        $siblingStage.NetworkPlannedBytes+$sharedBytes -ne $siblingStage.Bytes -or
+        $siblingStage.CumulativeAttemptedBytes-$warm.CumulativeAttemptedBytes -ne $siblingStage.NetworkPlannedBytes){
+        throw 'REAL_CI: cross-manifest reuse or transfer accounting mismatch.'
+    }
+    $warmStageEvidence.SecondManifestDigest=$sibling.Digest
+    $warmStageEvidence.CrossManifestReusedBytes=$sharedBytes
+    $warmStageEvidence.SecondNetworkPlannedBytes=$siblingStage.NetworkPlannedBytes
+    $primaryAgain=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -AlternateBatches -Discover {throw 'REAL_CI: primary resume repeated discovery.'}
+    if ($primaryAgain.BatchRole -cne 'PRIMARY' -or $primaryAgain.Review.Sha256 -cne $inputRefs.Review.Sha256 -or
+        $primaryAgain.Catalog.Sha256 -cne $inputRefs.Catalog.Sha256){throw 'REAL_CI: original batch changed on resume.'}
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $port}
+    $layout=Get-AdaptivePrivateStoreLayout $root $manifest.Digest
+    try {
+        $null=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline -MoveBlob {
+            param($from,$to)
+            [IO.File]::Move($from,$to,$false)
+            throw 'REAL_CI_INJECTED_PROMOTION_INTERRUPTION'
+        }
+        throw 'REAL_CI: expected promotion interruption.'
+    } catch {
+        if ($_.Exception.Message -cne 'REAL_CI_INJECTED_PROMOTION_INTERRUPTION'){throw}
+    }
+    $moved=@(Get-ChildItem -LiteralPath $layout.Blobs -File)
+    if ($moved.Count -ne 1 -or [IO.File]::Exists($layout.Manifest) -or
+        (Read-AdaptiveStageJson (Join-Path $stageDir 'promotion.json')).State -cne 'INTENT'){
+        throw 'REAL_CI: interrupted promotion must leave one owned blob and an unpublished manifest.'
+    }
+    $movedHash=(Get-FileHash -LiteralPath $moved[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($moved[0].Name -cne "sha256-$movedHash"){throw 'REAL_CI: interrupted promotion changed blob content.'}
     $promotion=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline
     if ($promotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw "REAL_CI: promotion $($promotion.Status)"}
+    if ((Get-FileHash -LiteralPath $moved[0].FullName -Algorithm SHA256).Hash -ine $movedHash){
+        throw 'REAL_CI: promotion retry changed previously verified blob.'
+    }
+    $warmStageEvidence.RecoveredPromotionBlobSha256=$movedHash
+    # Without a verified queue retention decision the model is protected.
+    $retained=Invoke-AdaptivePrivateStoreEviction $root $manifest.Digest $protected $deadline $offline
+    if ($retained.Status -cne 'PRIVATE_STORE_PROTECTED' -or
+        (Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash -ine $manifest.Digest -or
+        (Get-FileHash -LiteralPath $moved[0].FullName -Algorithm SHA256).Hash -ine $movedHash){
+        throw 'REAL_CI: retention check changed a protected model.'
+    }
+    $warmStageEvidence.ProtectedStatus=$retained.Status
+    # The second manifest was used only to test storage. Explicitly abandon
+    # this hosted fixture, leaving the measured Q2 model protected.
+    $siblingPromotion=Invoke-AdaptivePrivateStorePromotion $root $sibling.Digest $protected $deadline $offline
+    if ($siblingPromotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw 'REAL_CI: second promotion failed.'}
+    $evidenceDir=Join-Path $root 'ci-storage-fixtures'
+    $decisionDir=Join-Path $root 'download-staging/retention-decisions'
+    $null=[IO.Directory]::CreateDirectory($decisionDir)
+    $null=[IO.Directory]::CreateDirectory($evidenceDir)
+    $relativeEvidence="ci-storage-fixtures/$($sibling.Digest).json"
+    $evidencePath=Join-Path $root $relativeEvidence
+    $evidenceBytes=Get-AdaptiveJsonBytes @{ManifestDigest=$sibling.Digest;Purpose='STORAGE_ONLY';State='ABANDONED';Commit=$env:GITHUB_SHA}
+    $evidenceSha=Get-AdaptiveSha256 $evidenceBytes
+    Write-AdaptiveAtomicBytes $evidencePath $evidenceBytes
+    Write-AdaptiveAtomicBytes (Join-Path $decisionDir "$($sibling.Digest).json") (Get-AdaptiveJsonBytes @{
+        Schema=1;ManifestDigest=$sibling.Digest;Storage='PRIVATE_STAGING_ONLY';State='ABANDONED';Protected=$false
+        PendingWork=$false;Resumable=$false;Noncompetitive=$false;LastUsedUtc=[datetime]::UtcNow.ToString('o')
+        CheckpointPath=$relativeEvidence;CheckpointSha256=$evidenceSha})
+    $siblingLayout=Get-AdaptivePrivateStoreLayout $root $sibling.Digest
+    try {
+        $null=Invoke-AdaptivePrivateStoreEviction $root $sibling.Digest $protected $deadline $offline -RemoveFile {
+            param($path)
+            if ($path -cne $siblingLayout.Manifest){throw 'REAL_CI: unexpected first eviction path.'}
+            [IO.File]::Delete($path)
+            throw 'REAL_CI_INJECTED_EVICTION_INTERRUPTION'
+        }
+        throw 'REAL_CI: expected interrupted eviction.'
+    } catch {
+        if ($_.Exception.Message -cne 'REAL_CI_INJECTED_EVICTION_INTERRUPTION'){throw}
+    }
+    if ([IO.File]::Exists($siblingLayout.Manifest) -or !(Get-ChildItem -LiteralPath $siblingLayout.Blobs -File)){
+        throw 'REAL_CI: eviction must unpublish the manifest before removing weights.'
+    }
+    $evicted=Invoke-AdaptivePrivateStoreEviction $root $sibling.Digest $protected $deadline $offline
+    if ($evicted.Status -cne 'PRIVATE_STORE_EVICTED' -or @(Get-ChildItem -LiteralPath $siblingLayout.Blobs -File).Count -or
+        (Get-FileHash -LiteralPath $evidencePath -Algorithm SHA256).Hash -ine $evidenceSha -or
+        (Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash -ine $manifest.Digest){
+        throw 'REAL_CI: resumed eviction changed protected content or left abandoned blobs.'
+    }
+    $warmStageEvidence.RecoveredEvictionManifest=$sibling.Digest
     Assert-AdaptiveAutomaticReviewStore $root $manifest.Digest $review $deadline
     Write-Host 'REAL_CI: staging, promotion and automatic review verified; starting owned server.'
     $cacheResults=[Collections.Generic.List[object]]::new()
@@ -221,6 +350,12 @@ try {
         ExpectedInputTokens=$probe.InputTarget;ExpectedOutputTokens=$probe.OutputTarget;Workload=(Get-AdaptivePolicy).PerformanceWorkload})
     # Always publish the actual failed sample diagnostics as well as success.
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-sample-diagnostics.json') (Get-AdaptiveJsonBytes $sampleDiagnostics.ToArray()) -Replace
+    # A tiny model may stop before 64 tokens. Preserve actual sample status;
+    # do not loosen the qualification policy or count invalid samples as OK.
+    if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or $result.EffectiveProfile.EffectiveKvCache -cne $cache -or
+        @($result.Samples).Count -ne 2 -or @($result.Samples|Where-Object {$_.OutputTokens -le 0 -or $_.Rate -le 0}).Count -or !@($result.Samples|Where-Object Status -ceq 'OK').Count){
+        throw "REAL_CI: no verified real CPU inference (status=$($result.Status), reason=$($result.Reason), gpuBytes=$($result.RuntimeGpuBytes), totalBytes=$($result.RuntimeBytes))."
+    }
     if ($memory.Method -cne 'SYSTEM_FREE_RAM_SAMPLED_V1' -or $memory.CalibrationStatus -cne 'OBSERVED_NOT_CALIBRATED' -or
         $memory.EstimatedWorkloadRamBytes -le 0 -or $memory.EstimatedDedicatedCreditBytes -ne 0 -or
         $memory.BeforeLoadFreeBytes -lt (Get-AdaptivePolicy).ReserveRamBytes -or $memory.MinimumActiveFreeBytes -le 0 -or
@@ -228,12 +363,6 @@ try {
         $memory.RunnerAllocationBytes -le 0 -or $memory.RunnerGpuAllocationBytes -ne 0 -or
         $memory.ObservedSystemFreeRamDropBytes -ne ($memory.BeforeLoadFreeBytes-$memory.MinimumActiveFreeBytes)){
         throw 'REAL_CI: missing or inconsistent real RAM observations.'
-    }
-    # A tiny model may stop before 64 tokens. Preserve actual sample status;
-    # do not loosen the qualification policy or count invalid samples as OK.
-    if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or $result.EffectiveProfile.EffectiveKvCache -cne $cache -or
-        @($result.Samples).Count -ne 2 -or @($result.Samples|Where-Object {$_.OutputTokens -le 0 -or $_.Rate -le 0}).Count -or !@($result.Samples|Where-Object Status -ceq 'OK').Count){
-        throw "REAL_CI: no verified real CPU inference ($($result.Status))."
     }
     $decision=Get-AdaptiveContextDecision $probe $result
     $resumed=Invoke-AdaptiveCheckpointedProbe $store $local $probe {throw 'REAL_CI: completed checkpoint was not reused.'}
@@ -253,6 +382,8 @@ try {
         [IO.Path]::GetRelativePath($layout.ModelsDirectory,$_.FullName)
     })
     $cacheResults.Add([ordered]@{Cache=$cache;Status=$result.Status;EffectiveCache=$result.EffectiveProfile.EffectiveKvCache
+        EstimatedWorkloadRamBytes=$memory.EstimatedWorkloadRamBytes;ObservedSystemFreeRamDropBytes=$memory.ObservedSystemFreeRamDropBytes
+        RunnerAllocationBytes=$memory.RunnerAllocationBytes;RunnerGpuAllocationBytes=$memory.RunnerGpuAllocationBytes
         ValidSamples=@($result.Samples|Where-Object Status -ceq 'OK').Count;CheckpointReused=$true;ServerStopped=$true;StoreEntries=$storeEntries})
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-cache-transition.json') (Get-AdaptiveJsonBytes $cacheResults.ToArray()) -Replace
     Assert-AdaptivePrivateStoreTree $layout $manifest

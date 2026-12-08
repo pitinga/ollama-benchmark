@@ -28,7 +28,7 @@ function New-AdaptivePrivateQueue {
         $digest=ConvertTo-AdaptiveDigest $item.Digest
         $review=if($digest){$reviews[$digest]}else{$null}
         $status=[string]$item.Status
-        if ($status -cnotin @('EXCLUDED_REMOTE','EXCLUDED_WEIGHT_QUANTIZATION','UNSUPPORTED_PROFILE','EXCLUDED_VERSION_REQUIREMENT')) {
+        if ($status -cnotin @('DUPLICATE_DIGEST','EXCLUDED_REMOTE','EXCLUDED_WEIGHT_QUANTIZATION','UNSUPPORTED_PROFILE','EXCLUDED_VERSION_REQUIREMENT')) {
             $status='REMOTE_METADATA_REQUIRED'
             if ($digest -and $item.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $item.Installed -eq $false -and
                 $item.Locality -ceq 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -and

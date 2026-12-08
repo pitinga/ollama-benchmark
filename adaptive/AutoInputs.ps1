@@ -43,7 +43,7 @@ function Set-AdaptiveAutomaticBatchAdvance {
     $discovery=Read-OfficialCatalogSnapshot $discoveryPath $record.DiscoverySha256
     $attempted=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($name in @($record.AttemptedNames)){if($name){$null=$attempted.Add([string]$name)}}
-    if (!@($discovery.Candidates|Where-Object {!$attempted.Contains([string]$_.Name) -and $_.Name -notmatch '(?i)(:cloud$|-cloud(?::|$)|@cloud)'}).Count){return $false}
+    if (!$record.NextBatch -and !@($discovery.Candidates|Where-Object {!$attempted.Contains([string]$_.Name) -and $_.Name -notmatch '(?i)(:cloud$|-cloud(?::|$)|@cloud)'}).Count){return $false}
     $record.AdvanceDiscovery=$true
     Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes $record) -Replace
     Write-Host '[INPUT] Current batch settled; next session can enrich unvisited tags without changing prior queue receipts.'
@@ -81,7 +81,17 @@ function Get-AdaptivePreparedBatch {
     if ([IO.FileInfo]::new($discoveryPath).Length -gt 64MB){throw 'INPUT: discovery snapshot exceeds metadata budget.'}
     $null=Read-OfficialCatalogSnapshot $discoveryPath $Record.DiscoverySha256
     $newNames=@($catalog.Candidates|Where-Object MetadataAttempted|ForEach-Object Name)
-    if (!$newNames.Count -or @($newNames|Where-Object {$_ -isnot [string] -or
+    if (!$newNames.Count){
+        $retryNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($row in $catalog.Candidates){
+            if ($row.ReviewRetryOfCatalogSha256 -cne $Record.CatalogSha256 -or !$oldNames.Contains([string]$row.Name) -or
+                !$retryNames.Add([string]$row.Name) -or !@($parent.Candidates|Where-Object {$_.MetadataAttempted -and $_.Name -ceq $row.Name -and $_.Digest -ceq $row.Digest}).Count){
+                throw 'INPUT: invalid retry-only batch.'
+            }
+        }
+        if ($retryNames.Count -notin (1..8)){throw 'INPUT: retry-only batch exceeds review bound.'}
+    }
+    if (@($newNames|Where-Object {$_ -isnot [string] -or
         $_ -cnotmatch '^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or !$oldNames.Add($_)}).Count){
         throw 'INPUT: prepared batch repeated or invalid metadata attempts.'
     }
@@ -90,8 +100,8 @@ function Get-AdaptivePreparedBatch {
 }
 function Set-AdaptiveAutomaticBatchLookahead {
     param([string]$Root,[string]$Pointer,$Record,[datetime]$Deadline,[long]$TotalRamBytes,
-        [scriptblock]$Enrich,[scriptblock]$Review,[scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
-    if ($Record.NextBatch -or $Record.AdvanceDiscovery -or $Record.DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$'){return}
+        $PrimaryCatalog,$PrimaryReview,[scriptblock]$Enrich,[scriptblock]$Review,[scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    if ($Record.NextBatch -or $Record.ReviewRetryExhausted -eq $true -or $Record.AdvanceDiscovery -or $Record.DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$'){return}
     # At most one prepared batch and 10% of the remaining session, capped
     # at 60 seconds. Never start within three minutes of the deadline.
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
@@ -103,17 +113,87 @@ function Set-AdaptiveAutomaticBatchLookahead {
     $discovery=Read-OfficialCatalogSnapshot $discoveryPath $Record.DiscoverySha256
     $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($name in @($Record.AttemptedNames)){if($name){$null=$visited.Add([string]$name)}}
-    if (!@($discovery.Candidates|Where-Object {!$visited.Contains([string]$_.Name) -and $_.Name -notmatch '(?i)(:cloud$|-cloud(?::|$)|@cloud)'}).Count){return}
-    $metadataUntil=[datetime]::UtcNow.AddSeconds(($until-[datetime]::UtcNow).TotalSeconds*0.6)
-    if ($metadataUntil -le [datetime]::UtcNow.AddSeconds(2)){return}
-    Write-Host '[INPUT] Preparing next metadata batch while current queue remains resumable.'
-    $catalog=& $Enrich $discovery $metadataUntil @($Record.AttemptedNames)
-    if (!$catalog.Candidates.Count -or !@($catalog.Candidates|Where-Object MetadataAttempted).Count){return}
+    # The current queue owns reviewed manifests, including conditional Q5.
+    # Keep each alias visible in the prepared catalog while excluding it
+    # from review and execution under a second queue identity.
+    $owned=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($entry in $PrimaryReview.Reviews){
+        $digest=ConvertTo-AdaptiveDigest $entry.ManifestDigest
+        if ($digest){$null=$owned.Add($digest)}
+    }
+    # Retry a bounded subset of previously deferred reviews alongside new
+    # metadata. Reuse only the metadata row; the new review fetches and
+    # verifies the manifest again. Never retry an already retried row.
+    $deferredNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($outcome in $PrimaryReview.Outcomes){
+        if ($outcome.Status -cin @('REMOTE_METADATA_REQUIRED','REVIEW_BUDGET_DEFERRED')){
+            $null=$deferredNames.Add([string]$outcome.Name)
+        }
+    }
+    $retryRows=@{}
+    foreach($prior in $PrimaryCatalog.Candidates){
+        if ($retryRows.Count -ge 8){break}
+        if ($prior.MetadataAttempted -and $prior.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and
+            $deferredNames.Contains([string]$prior.Name) -and !$owned.Contains((ConvertTo-AdaptiveDigest $prior.Digest))){
+            $retryRows[$prior.Name]=$prior
+        }
+    }
+    $unvisited=@($discovery.Candidates|Where-Object {!$visited.Contains([string]$_.Name) -and $_.Name -notmatch '(?i)(:cloud$|-cloud(?::|$)|@cloud)'})
+    if ($unvisited.Count){
+        $metadataUntil=[datetime]::UtcNow.AddSeconds(($until-[datetime]::UtcNow).TotalSeconds*0.6)
+        if ($metadataUntil -le [datetime]::UtcNow.AddSeconds(2)){return}
+        Write-Host '[INPUT] Preparing next metadata batch while current queue remains resumable.'
+        $catalog=& $Enrich $discovery $metadataUntil @($Record.AttemptedNames)
+        if (!$catalog.Candidates.Count -or !@($catalog.Candidates|Where-Object MetadataAttempted).Count){return}
+    }elseif($retryRows.Count){
+        $catalog=[ordered]@{}
+        foreach($key in $PrimaryCatalog.Keys){$catalog[$key]=$PrimaryCatalog[$key]}
+        $catalog.Coverage='REVIEW_RETRY_FROM_FROZEN_METADATA'
+        $catalog.ManifestAttempts=0
+        $catalog.LicenseBlobBytes=0L
+        $catalog.LicenseTexts=[ordered]@{}
+        $catalog.Candidates=@(foreach($name in @($retryRows.Keys|Sort-Object)){
+            @{Name=$name;MetadataAttempted=$false;MetadataIssue='PRIOR_BATCH_ATTEMPTED'}
+        })
+    }else{return}
+    $retainedLicenseBytes=0L
+    for($i=0;$i -lt $catalog.Candidates.Count;$i++){
+        $row=$catalog.Candidates[$i]
+        if (!$row.MetadataAttempted -and $row.MetadataIssue -ceq 'PRIOR_BATCH_ATTEMPTED' -and $retryRows.ContainsKey($row.Name)){
+            $copy=[ordered]@{}
+            foreach($key in $retryRows[$row.Name].Keys){$copy[$key]=$retryRows[$row.Name][$key]}
+            foreach($licenseDigest in $copy.LicenseDigests){
+                if (!$PrimaryCatalog.LicenseTexts -or !$PrimaryCatalog.LicenseTexts.Contains($licenseDigest)){continue}
+                if (!$catalog.LicenseTexts){$catalog.LicenseTexts=[ordered]@{}}
+                if ($catalog.LicenseTexts.Contains($licenseDigest)){continue}
+                $licenseText=$PrimaryCatalog.LicenseTexts[$licenseDigest]
+                $licenseSize=[Text.Encoding]::UTF8.GetByteCount($licenseText)
+                if ($licenseSize -gt 256KB -or $catalog.LicenseBlobBytes+$retainedLicenseBytes+$licenseSize -gt 8MB){continue}
+                $catalog.LicenseTexts[$licenseDigest]=$licenseText
+                $retainedLicenseBytes+=$licenseSize
+            }
+            $copy.MetadataAttempted=$false
+            $copy.ReviewRetryOfCatalogSha256=$Record.CatalogSha256
+            $catalog.Candidates[$i]=$copy
+        }
+    }
+    if ($retainedLicenseBytes){$catalog.RetainedLicenseBytes=$retainedLicenseBytes}
+    foreach($row in $catalog.Candidates){
+        if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $owned.Contains((ConvertTo-AdaptiveDigest $row.Digest))){
+            $row.Status='DUPLICATE_DIGEST'
+            $row.DuplicateOfCatalogSha256=$Record.CatalogSha256
+        }
+    }
     $catalogRef=Save-AdaptiveInputSnapshot (Join-Path $Root 'catalogs') $catalog 64MB
     if ($until -le [datetime]::UtcNow.AddSeconds(2) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes+64MB){return}
     $reviewData=& $Review $catalog $catalogRef.Sha256 $until $TotalRamBytes
     if ($reviewData.Schema -ne 1 -or $reviewData.CatalogSha256 -cne $catalogRef.Sha256 -or
         $reviewData.Method -cne 'BOUNDED_AUTO_REVIEW_V1' -or $reviewData.Reviews -isnot [Collections.IList]){throw 'INPUT: invalid lookahead review.'}
+    if (!$unvisited.Count -and !$reviewData.Reviews.Count){
+        $Record.ReviewRetryExhausted=$true
+        Write-AdaptiveAtomicBytes $Pointer (Get-AdaptiveJsonBytes $Record) -Replace
+        return
+    }
     $reviewRef=Save-AdaptiveInputSnapshot (Join-Path $Root 'automatic-reviews') $reviewData 4MB
     $Record.NextBatch=[ordered]@{Schema=1;ParentCatalogSha256=$Record.CatalogSha256;ParentReviewSha256=$Record.ReviewSha256
         DiscoverySha256=$Record.DiscoverySha256;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$reviewRef.Sha256}
@@ -268,7 +348,7 @@ function Get-AdaptiveAutomaticQueueInputs {
     $data=Read-AdaptiveStageJson $path
     if ($data.Schema -ne 1 -or $data.CatalogSha256 -cne $catalogRef.Sha256 -or $data.Method -cne 'BOUNDED_AUTO_REVIEW_V1'){throw 'INPUT: review/catalog binding changed.'}
     if ($PrefetchNext -and $reusedActive -and !$PinnedCatalogPath -and !$PinnedCatalogSha256 -and !$Refresh){
-        Set-AdaptiveAutomaticBatchLookahead $Root $pointer $record $Deadline $Identity.TotalRamBytes $Enrich $Review -FreeBytes $LookaheadFreeBytes
+        Set-AdaptiveAutomaticBatchLookahead $Root $pointer $record $Deadline $Identity.TotalRamBytes $catalog $data $Enrich $Review -FreeBytes $LookaheadFreeBytes
     }
     # One exclusive queue per session; persist the cursor before dispatch.
     # No new queue identity is synthesized and no receipt is transplanted.

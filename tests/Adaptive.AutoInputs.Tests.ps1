@@ -118,6 +118,59 @@ try{
     $overlap=Get-AdaptiveAutomaticQueueInputs $root $overlapIdentity $deadline -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review $sameDigestReview -PrefetchNext -AlternateBatches -LookaheadFreeBytes {8GB}
     Assert-Equal $overlap.Catalog.Sha256 $overlapPrimary.Catalog.Sha256 'shared digest blocks alternation'
     Assert-Equal $overlap.BatchRole 'PRIMARY' 'shared retention ownership remains exclusive'
+    # The prepared batch contains one alias of the primary and one new
+    # digest. The alias remains visible without blocking the new candidate.
+    $mixedIdentity=@{Schema=1;TotalRamBytes=16GB;Policy='mixed-alias'}
+    $mixedDiscover={param($until)
+        @{SchemaVersion=1;Source='https://ollama.com/library';Method='official-html-links-v1'
+            Candidates=@('a','b','c','d'|ForEach-Object {@{Name="fixture:$_"}})}
+    }
+    $firstEnrich={param($discovery,$until,$prior)
+        $licenseDigest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes('fixture license'))
+        @{LicenseTexts=@{$licenseDigest='fixture license'};SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion='0.40.21';Candidates=@(
+            @{Name='fixture:a';Digest=('a'*64);Status='REMOTE_REVIEW_REQUIRED';MetadataAttempted=$true}
+            @{Name='fixture:d';Digest=('d'*64);LicenseDigests=@($licenseDigest);Status='REMOTE_REVIEW_REQUIRED';MetadataAttempted=$true})}
+    }
+    $firstReview={param($catalog,$sha,$until,$ram)
+        @{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=@(@{ManifestDigest=('a'*64)})
+            Outcomes=@(@{Name='fixture:d';Digest=('d'*64);Status='REVIEW_BUDGET_DEFERRED'})}
+    }
+    $mixedPrimary=Get-AdaptiveAutomaticQueueInputs $root $mixedIdentity $deadline -Discover $mixedDiscover -Enrich $firstEnrich -Review $firstReview
+    $mixedEnrich={param($discovery,$until,$prior)
+        @{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion='0.40.21';Candidates=@(
+            @{Name='fixture:b';Digest=('a'*64);Status='REMOTE_REVIEW_REQUIRED';MetadataAttempted=$true}
+            @{Name='fixture:c';Digest=('b'*64);Status='REMOTE_REVIEW_REQUIRED';MetadataAttempted=$true}
+            @{Name='fixture:d';Status='REMOTE_METADATA_REQUIRED';MetadataIssue='PRIOR_BATCH_ATTEMPTED';MetadataAttempted=$false})}
+    }
+    $mixedReview={param($catalog,$sha,$until,$ram)
+        $reviews=@(foreach($row in $catalog.Candidates){if($row.Status -ceq 'REMOTE_REVIEW_REQUIRED'){@{ManifestDigest=$row.Digest}}})
+        @{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=$reviews}
+    }
+    $mixed=Get-AdaptiveAutomaticQueueInputs $root $mixedIdentity $deadline -PrefetchNext -AlternateBatches -Enrich $mixedEnrich -Review $mixedReview -LookaheadFreeBytes {8GB}
+    Assert-Equal $mixed.BatchRole 'NEXT' 'unrelated digest proceeds alongside an alias'
+    $mixedCatalog=Read-AdaptiveRemoteCatalog $mixed.Catalog.Path $mixed.Catalog.Sha256 '0.40.21'
+    Assert-Equal $mixedCatalog.Candidates[0].Status 'DUPLICATE_DIGEST' 'overlapping manifest excluded before review'
+    Assert-Equal $mixedCatalog.Candidates[0].DuplicateOfCatalogSha256 $mixedPrimary.Catalog.Sha256 'alias points to original catalog'
+    Assert-Equal $mixedCatalog.Candidates[2].ReviewRetryOfCatalogSha256 $mixedPrimary.Catalog.Sha256 'retry bound to frozen source'
+    $retriedLicense=$mixedCatalog.Candidates[2].LicenseDigests[0]
+    Assert-Equal $mixedCatalog.LicenseTexts[$retriedLicense] 'fixture license' 'retry carries license bytes for independent verification'
+    Assert-Equal $mixedCatalog.Candidates[2].MetadataAttempted $false 'review retry does not count as a metadata fetch'
+    Assert-Equal ((Read-AdaptiveStageJson $mixed.Review.Path).Reviews.Count) 2 'new and deferred manifests reviewed'
+    $finalDiscovery={param($until)
+        @{SchemaVersion=1;Source='https://ollama.com/library';Method='official-html-links-v1';Candidates=@(@{Name='fixture:a'},@{Name='fixture:d'})}
+    }
+    $finalIdentity=@{Schema=1;TotalRamBytes=16GB;Policy='last-deferred'}
+    $finalPrimary=Get-AdaptiveAutomaticQueueInputs $root $finalIdentity $deadline -Discover $finalDiscovery -Enrich $firstEnrich -Review $firstReview
+    $finalRetry=Get-AdaptiveAutomaticQueueInputs $root $finalIdentity $deadline -PrefetchNext -AlternateBatches -Enrich {throw 'no remaining tags'} -Review $mixedReview -LookaheadFreeBytes {8GB}
+    Assert-Equal $finalRetry.BatchRole 'NEXT' 'review-only batch can run after last metadata tag'
+    Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $finalPrimary @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'final retry can be promoted'
+    $activated=Get-AdaptiveAutomaticQueueInputs $root $finalIdentity $deadline -Discover {throw 'no new sweep'} -Enrich {throw 'no enrichment'}
+    Assert-Equal $activated.Review.Sha256 $finalRetry.Review.Sha256 'exact last review reused'
+    $failedIdentity=@{Schema=1;TotalRamBytes=16GB;Policy='last-deferred-fails'}
+    $failedPrimary=Get-AdaptiveAutomaticQueueInputs $root $failedIdentity $deadline -Discover $finalDiscovery -Enrich $firstEnrich -Review $firstReview
+    $null=Get-AdaptiveAutomaticQueueInputs $root $failedIdentity $deadline -PrefetchNext -Review $emptyReview -LookaheadFreeBytes {8GB}
+    $afterFailure=Get-AdaptiveAutomaticQueueInputs $root $failedIdentity $deadline -PrefetchNext -Review {throw 'no repeated failed review'} -LookaheadFreeBytes {8GB}
+    Assert-Equal $afterFailure.Catalog.Sha256 $failedPrimary.Catalog.Sha256 'empty retry preserves primary'
     $retryIdentity=@{Schema=1;TotalRamBytes=16GB;Policy='transient-review'}
     $deferredReview={param($catalog,$sha,$until,$ram)
         @{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=@();Outcomes=@(@{Status='REMOTE_METADATA_REQUIRED'})}
