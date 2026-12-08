@@ -127,7 +127,7 @@ try {
     $hw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedVerified=$false}
     $fetch={param($family,$desc,$path,$until,$guard) [IO.File]::WriteAllBytes($path,$script:fixtureBlobs[$desc.Digest])}
     $raw=[IO.File]::ReadAllBytes((Join-Path $b.Directory 'manifest.json'))
-    $download=Invoke-AdaptiveStagedDownload $candidate $raw $review $hw 1GB $root $deadline -Fetch $fetch -ResourceGuard {} -DiskFreeBytes $disk
+    $download=Invoke-AdaptiveStagedDownload $candidate $raw $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes $disk
     Assert-Equal $download.Status 'STAGED_NOT_INSTALLED' 'digest-pinned redownload'
     $out=Invoke-AdaptivePrivateStorePromotion $root $b.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
     Assert-Equal $out.Status 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED' 'promoted after redownload'

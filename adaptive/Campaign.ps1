@@ -135,7 +135,7 @@ function Invoke-AdaptivePerformanceCampaign {
         $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
             Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray()
             TraversalFinished=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE')}).Count -eq 0)
-            Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE','METADATA_REQUIRED','REMOTE_METADATA_REQUIRED','REMOTE_REVIEW_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED') -or $_.DeferredProbes -gt 0 -or $_.StopReason -eq 'UNCONFIRMED'}).Count -eq 0)
+            Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE','METADATA_REQUIRED','REMOTE_METADATA_REQUIRED','REMOTE_REVIEW_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED') -or $_.DeferredProbes -gt 0 -or $_.StopReason -in @('UNCONFIRMED','GENERATION_ERROR_DEFERRED')}).Count -eq 0)
             UpdatedUtc=[datetime]::UtcNow.ToString('o')}
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $snapshot) -Replace
         Write-AdaptiveCampaignReport $Store $snapshot $DeadlineUtc $SessionStartUtc -ExportSanitized:$ExportSanitized

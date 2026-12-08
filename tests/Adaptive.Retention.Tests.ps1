@@ -107,7 +107,7 @@ try {
     $review=@{ManifestDigest=$next.Digest;LocalUseApproved=$true;LicenseDigests=$next.Manifest.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB}
     $hw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedVerified=$false}
     $fetch={param($family,$desc,$path,$until,$guard) [IO.File]::WriteAllBytes($path,$script:blobMap[$desc.Digest])}
-    $out=Invoke-AdaptiveStagedDownload $candidate $next.Raw $review $hw 1GB $root $deadline -Fetch $fetch -ResourceGuard {} -DiskFreeBytes $pressureDisk
+    $out=Invoke-AdaptiveStagedDownload $candidate $next.Raw $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes $pressureDisk
     Assert-Equal $out.Status 'STAGED_NOT_INSTALLED' 'download admission reclaims owned staging'
     Assert-Equal (Count-Blobs $evict) 0 'pressure eviction'
     Assert-Equal (Count-Blobs $next) 3 'next model staged'

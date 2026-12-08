@@ -92,9 +92,10 @@ foreach($badEvent in @(@{response='incomplete'},@{error='failure';done=$true},@{
 Assert-AdaptiveGenerationEvent @{done=$false;response='normal'}
 Assert-AdaptiveGenerationEvent @{done=$true} -FinalLine
 $script:fail=$false;$script:events.Clear()
+$originalFixtureRequest=$request
 $generationErrorRequest={param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
     if ($path -ceq '/api/generate' -and $body.prompt){throw $typedError}
-    & $request $path $body $timeout $deadline $guard $wallBudget
+    & $originalFixtureRequest $path $body $timeout $deadline $guard $wallBudget
 }
 $d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $generationErrorRequest -FreeBytes $free
 Assert-Equal $d.Status 'GENERATION_ERROR_DEFERRED' 'typed server error deferred'
