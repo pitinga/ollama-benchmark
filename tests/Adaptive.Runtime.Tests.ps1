@@ -52,6 +52,13 @@ Assert-Equal $d.Samples[0].Rate 12 'API token counter rate'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,generate,unload,CLEARED' 'ownership and reuse'
 Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'runtime feeds ladder'
 Assert-Equal $d.MinFreeRamBytes 3GB 'sampled memory'
+Assert-Equal $d.MemoryObservation.BeforeLoadFreeBytes 3GB 'before load observation'
+Assert-Equal $d.MemoryObservation.MinimumActiveFreeBytes 3GB 'active minimum observation'
+Assert-Equal $d.MemoryObservation.AfterUnloadFreeBytes 3GB 'after unload observation'
+Assert-Equal $d.MemoryObservation.ObservedSystemFreeRamDropBytes 0 'no inferred usage from constant system RAM'
+Assert-Equal $d.MemoryObservation.RunnerAllocationBytes 2GB 'actual runner allocation kept separate'
+Assert-Equal $d.MemoryObservation.RunnerGpuAllocationBytes 0 'CPU placement actual'
+Assert-Equal $d.MemoryObservation.CalibrationStatus 'OBSERVED_NOT_CALIBRATED' 'not a calibrated prediction'
 Assert-Equal $d.Samples[0].Workload 'RAW_CODE_CONTINUATION_V1' 'workload recorded'
 Assert-Equal ($d.Samples[0].PromptSha256 -cne $d.Samples[1].PromptSha256) $true 'repeat identities distinct'
 Assert-Equal $script:performancePrompts[0] (New-AdaptivePerformancePrompt $p.InputTarget 0) 'fixed prompt across equivalent settings'
@@ -69,8 +76,20 @@ Assert-Equal (Get-AdaptiveContextDecision $p $d).RateEvidenceValid $false 'short
 Assert-Equal (Get-AdaptiveContextDecision $p $d).Prune $false 'short output cannot prune'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'short output safely unloads without retrieval'
 $script:shortGeneration=$false
-$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) { @{Status='RAM_ADMISSION_DEFERRED'} } $journal -Request {throw 'must not request'} -FreeBytes $free
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) { @{Status='RAM_ADMISSION_DEFERRED'} } $journal -Request {throw 'must not request'} -FreeBytes $free -RamAdmissionDelay {}
 Assert-Equal $d.Status 'RAM_ADMISSION_DEFERRED' 'preflight denial'
+$script:ramRetryCount=0;$script:events.Clear()
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) {
+    $script:ramRetryCount++
+    if ($script:ramRetryCount -eq 1){return @{Status='RAM_ADMISSION_DEFERRED'}}
+    @{Status='PENDING';RequiredRamBytes=2GB;DedicatedCreditBytes=0}
+} $journal -Request $request -FreeBytes {if($script:loaded){2GB}else{3GB}} -RamAdmissionDelay {}
+Assert-Equal $script:ramRetryCount 2 'temporary RAM denial retried before load'
+Assert-Equal $d.Status 'OK' 'recovered RAM permits normal measurement'
+Assert-Equal $d.MemoryObservation.EstimatedWorkloadRamBytes 2GB 'estimate recorded separately'
+Assert-Equal $d.MemoryObservation.ObservedSystemFreeRamDropBytes 1GB 'sampled system-wide delta'
+Assert-Equal $d.MemoryObservation.AfterUnloadFreeBytes 3GB 'recovery captured'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,generate,unload,CLEARED' 'exactly one load after admission retry'
 $script:events.Clear();$script:fail=$true
 $failed=$false
 try {Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free|Out-Null}catch{$failed=$true}

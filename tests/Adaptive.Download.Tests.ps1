@@ -41,9 +41,14 @@ try {
     $null=[IO.Directory]::CreateDirectory($root)
     $fetch={param($family,$descriptor,$path,$until,$guard);$script:calls++;[IO.File]::WriteAllBytes($path,$blobMap[$descriptor.Digest])}
     $deadline=[datetime]::UtcNow.AddMinutes(5)
-    $lowLive=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch {throw 'low live RAM must not transfer'} -FreeBytes {1GB} -ResourceGuard {} -DiskFreeBytes {100GB}
+    $lowLive=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch {throw 'low live RAM must not transfer'} -FreeBytes {1GB} -RamAdmissionDelay {} -ResourceGuard {} -DiskFreeBytes {100GB}
     Assert-Equal $lowLive.Status 'RAM_ADMISSION_DEFERRED' 'current physical memory overrides stale inventory'
-    $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
+    $emergency=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch {throw 'emergency RAM must not transfer'} -FreeBytes {400MB} -RamAdmissionDelay {throw 'emergency must not wait'} -DiskFreeBytes {100GB}
+    Assert-Equal $emergency.Status 'RAM_ADMISSION_DEFERRED' 'emergency before any mutation of ledger'
+    Assert-Equal ([IO.File]::Exists((Join-Path $root 'download-staging/ledger.json'))) $false 'no ledger charge for denied RAM'
+    $script:stagingRam=1GB;$script:stagingWaits=0
+    $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {$script:stagingRam} -RamAdmissionDelay {$script:stagingWaits++;$script:stagingRam=10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
+    Assert-Equal $script:stagingWaits 1 'temporary staging pressure recovered without duplicate transfer'
     Assert-Equal $out.Status 'STAGED_NOT_INSTALLED' 'no installed claim'
     Assert-Equal $out.CumulativeAttemptedBytes $m.SizeBytes 'precharged entire transfer'
     Assert-Equal $script:calls 3 'one per distinct blob'

@@ -120,6 +120,19 @@ try {
     if ($manifest.Digest -cne $candidate.Digest){throw 'REAL_CI: model manifest changed.'}
     $staged=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline
     if ($staged.Status -cne 'STAGED_NOT_INSTALLED'){throw "REAL_CI: staging $($staged.Status)"}
+    # Real, digest-verified cold transfer followed by a warm staging retry.
+    # Fail the test if the retry attempts any network transfer or charges
+    # the ledger again. The production path verifies each existing blob.
+    $ledgerPath=Join-Path $root 'download-staging/ledger.json'
+    $ledgerHash=(Get-FileHash -LiteralPath $ledgerPath -Algorithm SHA256).Hash
+    $warm=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline -Fetch {throw 'REAL_CI: warm staging attempted network transfer.'}
+    if ($warm.Status -cne 'STAGED_NOT_INSTALLED' -or $warm.NetworkPlannedBytes -ne 0 -or
+        $warm.CumulativeAttemptedBytes -ne $staged.CumulativeAttemptedBytes -or
+        (Get-FileHash -LiteralPath $ledgerPath -Algorithm SHA256).Hash -cne $ledgerHash){
+        throw 'REAL_CI: warm staging changed transfer evidence.'
+    }
+    $warmStageEvidence=[ordered]@{ManifestDigest=$manifest.Digest;ColdNetworkBytes=$staged.NetworkPlannedBytes;WarmNetworkBytes=$warm.NetworkPlannedBytes;LedgerUnchanged=$true}
+    Write-Host 'REAL_CI: real warm staging verified without another network transfer.'
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $port}
     $promotion=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline
     if ($promotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw "REAL_CI: promotion $($promotion.Status)"}
@@ -169,10 +182,19 @@ try {
     [ordered]@{Stage='RUNTIME_PROBE';Status=$result.Status;ProfileStatus=$result.EffectiveProfile.Status;
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention;
         SampleCount=@($result.Samples).Count;Admission=$result.Admission.Status}|ConvertTo-Json -Compress
-    $sampleDiagnostics.Add([ordered]@{Cache=$cache;Status=$result.Status;Profile=$result.EffectiveProfile;Samples=@($result.Samples)
+    $memory=$result.MemoryObservation
+    $sampleDiagnostics.Add([ordered]@{Cache=$cache;Status=$result.Status;Profile=$result.EffectiveProfile;MemoryObservation=$memory;Samples=@($result.Samples)
         ExpectedInputTokens=$probe.InputTarget;ExpectedOutputTokens=$probe.OutputTarget;Workload=(Get-AdaptivePolicy).PerformanceWorkload})
     # Always publish the actual failed sample diagnostics as well as success.
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-sample-diagnostics.json') (Get-AdaptiveJsonBytes $sampleDiagnostics.ToArray()) -Replace
+    if ($memory.Method -cne 'SYSTEM_FREE_RAM_SAMPLED_V1' -or $memory.CalibrationStatus -cne 'OBSERVED_NOT_CALIBRATED' -or
+        $memory.EstimatedWorkloadRamBytes -le 0 -or $memory.EstimatedDedicatedCreditBytes -ne 0 -or
+        $memory.BeforeLoadFreeBytes -lt (Get-AdaptivePolicy).ReserveRamBytes -or $memory.MinimumActiveFreeBytes -le 0 -or
+        $memory.MinimumActiveFreeBytes -gt $memory.BeforeLoadFreeBytes -or $memory.AfterUnloadFreeBytes -lt (Get-AdaptivePolicy).ReserveRamBytes -or
+        $memory.RunnerAllocationBytes -le 0 -or $memory.RunnerGpuAllocationBytes -ne 0 -or
+        $memory.ObservedSystemFreeRamDropBytes -ne ($memory.BeforeLoadFreeBytes-$memory.MinimumActiveFreeBytes)){
+        throw 'REAL_CI: missing or inconsistent real RAM observations.'
+    }
     # A tiny model may stop before 64 tokens. Preserve actual sample status;
     # do not loosen the qualification policy or count invalid samples as OK.
     if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or $result.EffectiveProfile.EffectiveKvCache -cne $cache -or
@@ -595,7 +617,7 @@ public static class AdaptiveHostedFault {
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention
         MeasurementStatus=$result.Status;QualificationStatus=$decision.Status;ContextQualified=$decision.ContextQualified
         Samples=@($result.Samples|ForEach-Object { @{Status=$_.Status;Tokens=$_.OutputTokens;Rate=$_.Rate;PromptRate=$_.PromptRate}})
-        CheckpointReused=$true;ServerStopped=$true;MinFreeRamBytes=$result.MinFreeRamBytes;CacheTransition=$cacheResults.ToArray();Recovery=$recoveryResults}
+        CheckpointReused=$true;ServerStopped=$true;MinFreeRamBytes=$result.MinFreeRamBytes;MemoryObservation=$result.MemoryObservation;WarmStage=$warmStageEvidence;CacheTransition=$cacheResults.ToArray();Recovery=$recoveryResults}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-ci-receipt.json') (Get-AdaptiveJsonBytes $receipt)
     $receipt|ConvertTo-Json -Depth 8
     $passed=$true

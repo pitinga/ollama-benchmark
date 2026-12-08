@@ -90,6 +90,7 @@ function Invoke-AdaptiveRuntimeProbe {
         [Parameter(Mandatory)][scriptblock]$Journal,
         [scriptblock]$Request={param($path,$body,$timeout,$deadline,$guard,$wallBudget=0) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline $guard -GenerationWallBudgetSec $wallBudget},
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
+        [scriptblock]$RamAdmissionDelay={Start-Sleep -Milliseconds 1000},
         [scriptblock]$ProfileStart,
         [scriptblock]$ProfileVerify,
         $ReviewCase
@@ -102,18 +103,20 @@ function Invoke-AdaptiveRuntimeProbe {
         $Candidate.TextGeneration -ne $true -or !(ConvertTo-AdaptiveDigest $Candidate.Digest) -or
         $Candidate.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {throw 'ADMISSION: exact local installed model required.'}
     if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(60)) {return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='TIME_DEFERRED';Samples=@();Stable=$false;RetrievalPassed=$false}}
-    $stats=@{Minimum=[long]::MaxValue}
+    $stats=@{Minimum=[long]::MaxValue;Last=$null;BeforeLoad=$null;ActiveMinimum=$null;AfterUnload=$null;Active=$false}
     $guard={
         $free=[long](& $FreeBytes)
         if ($free -lt 0) {throw 'RAM_MONITOR: invalid sample.'}
+        $stats.Last=$free
         $stats.Minimum=[math]::Min($stats.Minimum,$free)
+        if ($stats.Active){$stats.ActiveMinimum=[math]::Min($stats.ActiveMinimum,$free)}
         if ($free -lt $policy.EmergencyRamBytes) {throw 'RAM_EMERGENCY: request cancelled.'}
     }
     $reserve={
         & $guard
-        if ([long](& $FreeBytes) -lt $policy.ReserveRamBytes) {throw 'RAM_RESERVE: no new workload.'}
+        if ($stats.Last -lt $policy.ReserveRamBytes) {throw 'RAM_RESERVE: no new workload.'}
     }
-    $admission=& $Admit $Candidate $Probe
+    $admission=Invoke-AdaptiveRamAdmissionRetry -AdmissionOperation {& $Admit $Candidate $Probe} -AdmissionDeadline $DeadlineUtc -ReadAvailableRam $FreeBytes -AdmissionDelay $RamAdmissionDelay -MinimumRemainingSeconds 60
     if ($admission.Status -cne 'PENDING') {
         return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$admission.Status;Samples=@();Stable=$false;RetrievalPassed=$false;Admission=$admission}
     }
@@ -132,8 +135,9 @@ function Invoke-AdaptiveRuntimeProbe {
     try {
         & $reserve
         if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
+        $stats.BeforeLoad=$stats.Last;$stats.ActiveMinimum=$stats.BeforeLoad
         $null=& $Journal 'OWNED_INTENT' $Candidate $Probe
-        $owned=$true
+        $owned=$true;$stats.Active=$true
         $opts=Get-AdaptiveRuntimeOptions $Probe $Probe.OutputTarget
         $payload=@{model=$Candidate.Name;prompt='';options=$opts;stream=$false;keep_alive='5m'}
         if ('thinking' -cin @($show.Data.capabilities)) {$payload.think=$false}
@@ -283,6 +287,7 @@ function Invoke-AdaptiveRuntimeProbe {
         $timeDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cin @('TIME_BUDGET: no request time remaining.','TIME_BUDGET: campaign deadline reached.') -and [datetime]::UtcNow -ge $DeadlineUtc)
     } finally {
         if ($owned) {
+            $stats.Active=$false
             # Only precisely classified recoverable errors may continue
             # after exact identity, unload and RAM recovery are proved.
             try {
@@ -291,10 +296,14 @@ function Invoke-AdaptiveRuntimeProbe {
             if ($running) {$null=& $Request '/api/generate' @{model=$Candidate.Name;prompt='';keep_alive=0;stream=$false} 15 $cleanupDeadline $null}
             do {
                 $running=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 5 $cleanupDeadline $null) $Candidate
-                if (!$running -and [long](& $FreeBytes) -ge $policy.ReserveRamBytes) {break}
+                $stats.AfterUnload=[long](& $FreeBytes)
+                if (!$running -and $stats.AfterUnload -ge $policy.ReserveRamBytes) {break}
                 Start-Sleep -Milliseconds 250
             } while ([datetime]::UtcNow -lt $cleanupDeadline)
-            if ($running -or [long](& $FreeBytes) -lt $policy.ReserveRamBytes) {throw 'CLEANUP: unload or RAM recovery unverified; preserve ownership journal.'}
+            # Recheck immediately before clearing ownership, independently of
+            # the previous successful poll. Preserve the original safety gate.
+            $stats.AfterUnload=[long](& $FreeBytes)
+            if ($running -or $stats.AfterUnload -lt $policy.ReserveRamBytes) {throw 'CLEANUP: unload or RAM recovery unverified; preserve ownership journal.'}
             if (!$failure -or $placementRejected -or $generationDeferred -or $timeDeferred) {$null=& $Journal 'CLEARED' $Candidate $Probe}
             else {$null=& $Journal 'REVIEW_REQUIRED' $Candidate $Probe}
             } catch {
@@ -318,7 +327,17 @@ function Invoke-AdaptiveRuntimeProbe {
     if (@($samples|Where-Object Status -ne 'OK').Count) {$status='INVALID_SAMPLE'}
     $orderedTtft=@($samples.TtftSec|Sort-Object)
     $orderedPrompt=@($samples.PromptRate|Sort-Object)
+    # System-wide RAM observations are advisory, not isolated runner RAM.
+    # Shared iGPU allocation must not be added to the physical RAM delta.
+    # Persist this telemetry inside the same hash-bound measurement, never
+    # use it as a new admission credit or a reason to lower the reserve.
+    $memoryObservation=[ordered]@{Schema=1;Method='SYSTEM_FREE_RAM_SAMPLED_V1';CalibrationStatus='OBSERVED_NOT_CALIBRATED'
+        EstimatedWorkloadRamBytes=$admission.RequiredRamBytes;EstimatedDedicatedCreditBytes=$admission.DedicatedCreditBytes
+        BeforeLoadFreeBytes=$stats.BeforeLoad;MinimumActiveFreeBytes=$stats.ActiveMinimum;AfterUnloadFreeBytes=$stats.AfterUnload
+        ObservedSystemFreeRamDropBytes=[long][math]::Max(0,($stats.BeforeLoad-$stats.ActiveMinimum))
+        RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$allocation.size_vram}
+    Write-Host ("[RAM] {0} | pre-load {1:N2} GiB | active min {2:N2} GiB | after unload {3:N2} GiB" -f $Probe.Id,($stats.BeforeLoad/1GB),($stats.ActiveMinimum/1GB),($stats.AfterUnload/1GB))
     [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
-        MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
+        Admission=$admission;MemoryObservation=$memoryObservation;MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
         LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
 }

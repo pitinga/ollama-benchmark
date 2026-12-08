@@ -39,6 +39,30 @@ function Get-AdaptiveRamAction {
     if ($AvailableBytes -lt $policy.ReserveRamBytes) { return 'NO_NEW_WORK' }
     return 'ADMIT_IF_OTHER_GUARDS_PASS'
 }
+# A RAM deferral is transient, not proof of hardware incompatibility.
+# Re-run the full admission callback rather than trusting an older estimate.
+# The callback must be read-only; no load, transfer, eviction or journal intent
+# is allowed here. Emergency pressure, other denials and deadline stop retry.
+function Invoke-AdaptiveRamAdmissionRetry {
+    param([Parameter(Mandatory)][scriptblock]$AdmissionOperation,
+        [Parameter(Mandatory)][datetime]$AdmissionDeadline,
+        [Parameter(Mandatory)][scriptblock]$ReadAvailableRam,
+        [scriptblock]$AdmissionDelay={Start-Sleep -Milliseconds 1000},
+        [ValidateRange(0,3)][int]$MaxRetries=3,
+        [ValidateRange(0,300)][int]$MinimumRemainingSeconds=90)
+    $admissionDecision=& $AdmissionOperation
+    for($retry=0;$retry -lt $MaxRetries;$retry++){
+        if ($admissionDecision.Status -cne 'RAM_ADMISSION_DEFERRED' -or
+            $AdmissionDeadline -le [datetime]::UtcNow.AddSeconds($MinimumRemainingSeconds+1)){break}
+        if ((Get-AdaptiveRamAction ([long](& $ReadAvailableRam))) -ceq 'CANCEL_AND_RECOVER'){break}
+        if ($retry -eq 0){Write-Host '[RAM] Temporary admission pressure; checking again with at most three one-second waits before deferring.'}
+        $null=& $AdmissionDelay
+        if ($AdmissionDeadline -le [datetime]::UtcNow.AddSeconds($MinimumRemainingSeconds) -or
+            (Get-AdaptiveRamAction ([long](& $ReadAvailableRam))) -ceq 'CANCEL_AND_RECOVER'){break}
+        $admissionDecision=& $AdmissionOperation
+    }
+    $admissionDecision
+}
 function Get-AdaptiveRateDecision {
     param(
         [object[]]$Samples = @(),

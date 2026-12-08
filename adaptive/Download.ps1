@@ -257,6 +257,7 @@ function Invoke-AdaptiveStagedDownload {
         [Parameter(Mandatory)][long]$ContextBufferBytes,[Parameter(Mandatory)][string]$BenchmarkRoot,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
+        [scriptblock]$RamAdmissionDelay={Start-Sleep -Milliseconds 1000},
         [scriptblock]$Fetch={param($family,$descriptor,$destination,$until,$guard) Receive-AdaptivePinnedBlob $family $descriptor $destination $until $guard},
         [scriptblock]$ResourceGuard,$ConditionalQ5,[string]$ProtectedModelsDirectory,[scriptblock]$AssertOffline,
         [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
@@ -273,6 +274,22 @@ function Invoke-AdaptiveStagedDownload {
         # Reclamation must be possible even below the disk floor; use a
         # separate guard without a disk-space assertion until admission.
         $retentionGuard=if($ResourceGuard){$ResourceGuard}else{{if ($DeadlineUtc -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt $p.ReserveRamBytes) {throw 'RETENTION: resource/deadline guard.'}}}
+        if ($DeadlineUtc -le [datetime]::UtcNow){return @{Status='TIME_DEFERRED'}}
+        $inventory=[ordered]@{}
+        foreach($k in $Hardware.Keys){$inventory[$k]=$Hardware[$k]}
+        # Staging is on the benchmark/report volume, not necessarily the
+        # existing user's model volume. Query the real target under lock.
+        $inventory.SharedDiskVolume=$true
+        # First validate identity, license, RAM, and current disk floors.
+        # A temporarily denied candidate may be rechecked before any
+        # retention mutation, ledger access, or transfer intent.
+        $staging=Invoke-AdaptiveRamAdmissionRetry -AdmissionDeadline $DeadlineUtc -ReadAvailableRam $FreeBytes -AdmissionDelay $RamAdmissionDelay -AdmissionOperation {
+            $inventory.AvailableRamBytes=[long](& $FreeBytes)
+            $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
+            $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+            New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0 -ConditionalQ5 $ConditionalQ5
+        }
+        if ($staging.Status -cnotin @('STAGING_ADMITTED','DISK_ADMISSION_DEFERRED')) {return $staging}
         & $retentionGuard
         $ledgerPath=Assert-AdaptiveStagePath (Join-Path $root 'ledger.json') -MayNotExist
         $ledger=if([IO.File]::Exists($ledgerPath)){
@@ -286,18 +303,6 @@ function Invoke-AdaptiveStagedDownload {
                 [decimal](($data.Attempts|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum) -ne [decimal]$total) {throw 'DOWNLOAD: invalid persistent transfer ledger.'}
             [ordered]@{Schema=2;AttemptedBytes=[long]$total;Attempts=@($data.Attempts)}
         }else{[ordered]@{Schema=2;AttemptedBytes=0L;Attempts=@()}}
-        $inventory=[ordered]@{}
-        foreach($k in $Hardware.Keys){$inventory[$k]=$Hardware[$k]}
-        # Staging is on the benchmark/report volume, not necessarily the
-        # existing user's model volume. Query the real target under lock.
-        $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
-        $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
-        $inventory.SharedDiskVolume=$true
-        $inventory.AvailableRamBytes=[long](& $FreeBytes)
-        # First validate identity, license, RAM, and current disk floors.
-        # Calculate additional bytes only after verifying existing blobs.
-        $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0 -ConditionalQ5 $ConditionalQ5
-        if ($staging.Status -cnotin @('STAGING_ADMITTED','DISK_ADMISSION_DEFERRED')) {return $staging}
         # Validated candidate identity and RAM first. No current-target eviction.
         $targetDigest=ConvertTo-AdaptiveDigest $Candidate.Digest
         $promotionPath=Assert-AdaptiveStagePath (Join-Path $root "$targetDigest/promotion.json") -MayNotExist

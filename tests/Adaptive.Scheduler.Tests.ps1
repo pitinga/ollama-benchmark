@@ -78,4 +78,30 @@ Assert-Equal (Get-AdaptiveNextCandidate $orderedNodes @('a')).Name 'b:3b' 'order
 $smallFirst=@([ordered]@{Name='aaa:3b';Family='aaa';ParametersB=3;Status='PENDING'},[ordered]@{Name='zzz:135m';Family='zzz';ParametersB=0.135;Status='PENDING'})
 Assert-Equal (Get-AdaptiveNextCandidate $smallFirst).Name 'zzz:135m' 'smallest among equally unserved families'
 Assert-Equal (Get-AdaptiveNextCandidate $smallFirst @('zzz')).Name 'aaa:3b' 'family fairness precedes size'
+# Retry only transient RAM decisions; no wait under emergency, permanent
+# denial, disk denial, or when insufficient campaign time remains.
+$script:admissionAttempts=0;$script:waits=0
+$operation={ $script:admissionAttempts++;@{Status='RAM_ADMISSION_DEFERRED'} }
+$waitFixture={ $script:waits++ }
+$deadline=[datetime]::UtcNow.AddMinutes(5)
+$retry=Invoke-AdaptiveRamAdmissionRetry $operation $deadline {2GB} -AdmissionDelay $waitFixture
+Assert-Equal $retry.Status 'RAM_ADMISSION_DEFERRED' 'persistent pressure remains retryable'
+Assert-Equal $script:admissionAttempts 4 'bounded initial plus three attempts'
+Assert-Equal $script:waits 3 'bounded wait count'
+$script:admissionAttempts=0;$script:waits=0
+$retry=Invoke-AdaptiveRamAdmissionRetry $operation $deadline {400MB} -AdmissionDelay $waitFixture
+Assert-Equal $script:admissionAttempts 1 'emergency no new retry'
+Assert-Equal $script:waits 0 'emergency no wait'
+$retry=Invoke-AdaptiveRamAdmissionRetry $operation ([datetime]::UtcNow.AddSeconds(60)) {2GB} -AdmissionDelay $waitFixture
+Assert-Equal $script:admissionAttempts 2 'deadline only initial read-only admission'
+Assert-Equal $script:waits 0 'deadline no delay'
+$script:admissionAttempts=0;$script:waits=0;$script:retryFree=2GB
+$retry=Invoke-AdaptiveRamAdmissionRetry $operation $deadline {$script:retryFree} -AdmissionDelay {$script:waits++;$script:retryFree=400MB}
+Assert-Equal $retry.Status 'RAM_ADMISSION_DEFERRED' 'pressure becoming emergency remains deferred'
+Assert-Equal $script:admissionAttempts 1 'no admission retry after emergency transition'
+Assert-Equal $script:waits 1 'emergency stops immediately after first wait'
+foreach($denial in @('HARDWARE_INELIGIBLE','DISK_ADMISSION_DEFERRED','METADATA_REQUIRED','PENDING')){
+    $retry=Invoke-AdaptiveRamAdmissionRetry {@{Status=$denial}} $deadline {throw 'non-RAM must not sample'} -AdmissionDelay {throw 'non-RAM must not wait'}
+    Assert-Equal $retry.Status $denial 'non-RAM admission unchanged'
+}
 Write-Host "$script:Checks hardware and scheduler assertions passed."
