@@ -49,6 +49,20 @@ try {
     Assert-Equal (Read-AdaptiveStageJson (Join-Path $a.Directory 'staged.json')).Status 'PROMOTED' 'stage receipt accurate'
     $again=Invoke-AdaptivePrivateStorePromotion $root $a.Digest $protected $deadline $offline -DiskFreeBytes $disk -FreeBytes $free
     Assert-Equal $again.TransactionId $out.TransactionId 'idempotent replay'
+    # A second manifest may reuse exact blobs from an already promoted store.
+    # It still needs its own review, full disk space and independent files.
+    $reuseFixture=New-StageFixture 'reuse'
+    $reuseRaw=[IO.File]::ReadAllBytes((Join-Path $reuseFixture.Directory 'manifest.json'))
+    foreach($file in [IO.Directory]::EnumerateFiles($reuseFixture.Directory,'sha256-*')){[IO.File]::Delete($file)}
+    [IO.File]::Delete((Join-Path $reuseFixture.Directory 'staged.json'))
+    $reuseCandidate=@{Name='fixture:reuse';Family='fixture';Tag='reuse';Status='REMOTE_REVIEW_REQUIRED';Installed=$false;Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';TextGeneration=$true;ModelFormat='gguf';Quantization='Q4_K_M';Digest=$reuseFixture.Digest;SizeBytes=$reuseFixture.Manifest.SizeBytes}
+    $reuseReview=@{ManifestDigest=$reuseFixture.Digest;LocalUseApproved=$true;LicenseDigests=$reuseFixture.Manifest.LicenseDigests;GeometryVerified=$true;Context=2048;ContextBufferBytes=1GB}
+    $reuseHw=@{TotalRamBytes=16GB;AvailableRamBytes=10GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedVerified=$false}
+    $reuseFetch={param($family,$desc,$path,$until,$guard) if($desc.MediaType -cne 'application/vnd.ollama.image.model'){throw 'shared promoted blob fetched unnecessarily'};[IO.File]::WriteAllBytes($path,$script:fixtureBlobs[$desc.Digest])}
+    $reused=Invoke-AdaptiveStagedDownload $reuseCandidate $reuseRaw $reuseReview $reuseHw 1GB $root $deadline -Fetch $reuseFetch -FreeBytes $free -ResourceGuard {} -DiskFreeBytes $disk -ProtectedModelsDirectory $protected -AssertOffline $offline
+    Assert-Equal $reused.Status 'STAGED_NOT_INSTALLED' 'reuse promoted content'
+    Assert-Equal ($reused.LocalReusedBytes -gt 0) $true 'local transfer measured'
+    Assert-Equal @(Get-ChildItem -LiteralPath $layout.Blobs -File).Count 3 'source model preserved'
     $metadata=Join-Path $layout.ModelsDirectory 'metadata'
     $null=[IO.Directory]::CreateDirectory($metadata)
     $modelDesc=@($a.Manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')[0]

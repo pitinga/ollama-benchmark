@@ -4,6 +4,13 @@ $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../packaging/bootstrap.ps1'),[ref]$tokens,[ref]$errors)
 if ($errors.Count){throw 'Bootstrap syntax invalid.'}
+foreach($entryPath in @('../packaging/bootstrap.ps1','../Start-Ollama-V38RC.ps1')){
+    $entryTokens=$null;$entryErrors=$null
+    $entryAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $entryPath),[ref]$entryTokens,[ref]$entryErrors)
+    if ($entryErrors.Count -or $entryAst.ScriptRequirements.RequiredPSVersion -ne [version]'7.6'){throw "Portable LTS #requires regression: $entryPath"}
+    $entryText=$entryAst.Extent.Text
+    if (!$entryText.Contains("@('7.6.10','7.7.0')")){throw "Portable supported-version gate regression: $entryPath"}
+}
 foreach($fn in $ast.FindAll({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst]},$false)){
     . ([scriptblock]::Create($fn.Extent.Text))
 }

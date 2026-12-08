@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.6
 # Generated single-file Ollama Benchmark V3.8 distribution.
 [CmdletBinding()]
 param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,[switch]$WithFunctional,

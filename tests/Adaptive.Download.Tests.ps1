@@ -49,6 +49,23 @@ try {
     Assert-Equal $script:calls 3 'one per distinct blob'
     $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
     Assert-Equal $script:calls 3 'verified existing staging reused'
+    # An independent manifest shares config and weights but has a new license.
+    $otherLicense=FixtureDescriptor 'Second synthetic license.' 'application/vnd.ollama.image.license'
+    $otherRaw=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json';config=$cfg;layers=@($weights,$otherLicense)}
+    $otherManifest=ConvertFrom-AdaptiveRegistryManifest $otherRaw
+    $otherCandidate=@{}+$c;$otherCandidate.Digest=$otherManifest.Digest;$otherCandidate.SizeBytes=$otherManifest.SizeBytes
+    $otherReview=@{}+$review;$otherReview.ManifestDigest=$otherManifest.Digest;$otherReview.LicenseDigests=$otherManifest.LicenseDigests
+    $otherOut=Invoke-AdaptiveStagedDownload $otherCandidate $otherRaw $otherReview $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
+    Assert-Equal $otherOut.Status 'STAGED_NOT_INSTALLED' 'different manifest staged with reused content'
+    Assert-Equal $otherOut.LocalReusedBytes ($cfg.size+$weights.size) 'exact shared blobs reused'
+    Assert-Equal $otherOut.NetworkPlannedBytes $otherLicense.size 'only new blob fetched'
+    Assert-Equal $script:calls 4 'no duplicate network transfer'
+    $otherPath=Join-Path $root "download-staging/$($otherManifest.Digest)/sha256-$(ConvertTo-AdaptiveDigest $weights.digest)"
+    $originalPath=Join-Path $root "download-staging/$($m.Digest)/sha256-$(ConvertTo-AdaptiveDigest $weights.digest)"
+    [IO.File]::WriteAllText($otherPath,'different copy')
+    Assert-Equal (Get-FileHash -LiteralPath $originalPath -Algorithm SHA256).Hash.ToLowerInvariant() (ConvertTo-AdaptiveDigest $weights.digest) 'no shared writable hardlink'
+    # Keep the separate corrupt fixture out of the historical transfer tests.
+    [IO.File]::Delete((Join-Path $root "download-staging/$($otherManifest.Digest)/staged.json"))
     # Historical ledger above 43 GiB does not block further transfers.
     $ledgerPath=Join-Path $root 'download-staging/ledger.json'
     Write-AdaptiveAtomicBytes $ledgerPath (Get-AdaptiveJsonBytes @{Schema=1;BudgetBytes=43GB;ChargedBytes=43GB;Attempts=@(@{ManifestDigest=('a'*64);Bytes=43GB})}) -Replace

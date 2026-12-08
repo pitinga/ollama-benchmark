@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.6
 [CmdletBinding()]
 param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $PSScriptRoot 'quality-data/tasks.json'),[string]$StateParent=$PSScriptRoot,
     [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly,[switch]$WithFunctional)

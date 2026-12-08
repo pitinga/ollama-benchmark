@@ -167,6 +167,87 @@ function Receive-AdaptivePinnedBlob {
         $hash.Dispose();$client.Dispose();$cts.Dispose()
     }
 }
+# Only under the staging lock, after reclamation and target admission.
+# Reuse content, not another candidate's approval, result, or manifest.
+# Never consult the user's model store or share writable hardlinks.
+function Find-AdaptiveReusableBlobSources {
+    param([string]$StageRoot,[string]$TargetDigest,[object[]]$Missing,[datetime]$DeadlineUtc,[scriptblock]$Guard,
+        [string]$ProtectedModelsDirectory,[scriptblock]$AssertOffline)
+    $sources=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    if (!$Missing.Count){return ,$sources}
+    $benchmarkRoot=[IO.Path]::GetDirectoryName($StageRoot)
+    if ($ProtectedModelsDirectory -and $AssertOffline){
+        $null=Assert-AdaptiveSeparateStorePath $benchmarkRoot $ProtectedModelsDirectory
+        if ((& $AssertOffline $null) -ne $true){throw 'DOWNLOAD: offline proof required for private blob reuse.'}
+    }
+    foreach($directory in @([IO.Directory]::EnumerateDirectories($StageRoot)|Sort-Object)){
+        if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(2)){break}
+        & $Guard
+        $digest=[IO.Path]::GetFileName($directory)
+        if ($digest -cnotmatch '^[a-f0-9]{64}$' -or $digest -ceq $TargetDigest){continue}
+        $null=Assert-AdaptiveStagePath $directory
+        $receiptPath=Assert-AdaptiveStagePath (Join-Path $directory 'staged.json') -MayNotExist
+        if (![IO.File]::Exists($receiptPath)){continue}
+        $receipt=Read-AdaptiveStageJson $receiptPath
+        if ($receipt.Schema -ne 1 -or $receipt.ManifestDigest -cne $digest -or $receipt.Status -cnotin @('STAGED_NOT_INSTALLED','PROMOTED')){continue}
+        $manifest=Get-AdaptiveStageOwnership $directory $digest
+        if (!$manifest -or $receipt.Bytes -ne $manifest.SizeBytes){continue}
+        if ([IO.File]::Exists((Join-Path $directory 'private-eviction.json')) -or
+            [IO.File]::Exists((Join-Path $directory 'eviction.json'))){continue}
+        $decision=Get-AdaptiveStageRetentionDecision $StageRoot $digest
+        if ($decision -and $decision.Decision.State -cin @('REJECTED','ABANDONED')){continue}
+        $sourceDir=$directory;$private=$false
+        $promotionPath=Join-Path $directory 'promotion.json'
+        if ($receipt.Status -ceq 'PROMOTED'){
+            if (!$ProtectedModelsDirectory -or !$AssertOffline){continue}
+            $promotion=Read-AdaptiveStageJson $promotionPath
+            if ($promotion.Schema -ne 1 -or $promotion.State -cne 'DONE' -or $promotion.ManifestDigest -cne $digest -or
+                $promotion.ModelName -cne 'benchmark-model:latest' -or $promotion.TransactionId -cnotmatch '^[a-f0-9]{32}$'){continue}
+            $layout=Get-AdaptivePrivateStoreLayout $benchmarkRoot $digest
+            $null=Assert-AdaptiveSeparateStorePath $layout.Directory $ProtectedModelsDirectory
+            if ((& $AssertOffline $layout.ModelsDirectory) -ne $true){throw 'DOWNLOAD: source private store is not verified offline.'}
+            $owner=Read-AdaptiveStageJson $layout.Owner
+            if ($owner.Schema -ne 1 -or $owner.Storage -cne 'PRIVATE_SINGLE_DIGEST' -or $owner.ManifestDigest -cne $digest -or
+                $owner.TransactionId -cne $promotion.TransactionId -or $owner.ModelName -cne $layout.ModelName){throw 'DOWNLOAD: source private store identity mismatch.'}
+            $null=Assert-AdaptiveStagePath $layout.Manifest
+            if ((Get-FileHash -LiteralPath $layout.Manifest -Algorithm SHA256).Hash -ine $digest){throw 'DOWNLOAD: source private manifest mismatch.'}
+            Assert-AdaptivePrivateStoreTree $layout $manifest
+            $sourceDir=$layout.Blobs;$private=$true
+        } elseif ([IO.File]::Exists($promotionPath)){continue}
+        foreach($desc in $Missing){
+            if ($sources.ContainsKey([string]$desc.Digest)){continue}
+            if (!@($manifest.Descriptors|Where-Object {$_.Digest -ceq $desc.Digest -and $_.Bytes -eq $desc.Bytes -and $_.MediaType -ceq $desc.MediaType}).Count){continue}
+            $path=Assert-AdaptiveStagePath (Join-Path $sourceDir "sha256-$($desc.Digest)") -MayNotExist
+            if (![IO.File]::Exists($path)){continue}
+            if ([IO.FileInfo]::new($path).Length -ne $desc.Bytes){throw 'DOWNLOAD: reusable source blob size mismatch.'}
+            $sources.Add([string]$desc.Digest,@{Path=$path;ManifestDigest=$digest;Private=$private;ModelsDirectory=if($private){$layout.ModelsDirectory}else{$null}})
+        }
+        if ($sources.Count -eq $Missing.Count){break}
+    }
+    return ,$sources
+}
+function Copy-AdaptiveReusableBlob {
+    param($Source,$Descriptor,[string]$Destination,[datetime]$DeadlineUtc,[scriptblock]$Guard,[scriptblock]$AssertOffline)
+    $from=$null;$to=$null;$total=0L
+    try {
+        if ($Source.Private -and (!$AssertOffline -or (& $AssertOffline $Source.ModelsDirectory) -ne $true)){throw 'DOWNLOAD: private reuse source not offline.'}
+        $from=[IO.FileStream]::new((Assert-AdaptiveStagePath $Source.Path),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        if ($from.Length -ne $Descriptor.Bytes){throw 'DOWNLOAD: reusable blob size changed.'}
+        $to=[IO.FileStream]::new($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $buffer=[byte[]]::new(1MB)
+        while (($n=$from.Read($buffer,0,$buffer.Length)) -gt 0){
+            if ($DeadlineUtc -le [datetime]::UtcNow -or $total+$n -gt $Descriptor.Bytes){throw 'DOWNLOAD: reusable copy deadline or size violation.'}
+            & $Guard $n
+            $to.Write($buffer,0,$n);$total+=$n
+        }
+        if ($total -ne $Descriptor.Bytes){throw 'DOWNLOAD: incomplete reusable blob copy.'}
+        $to.Flush($true)
+        if ($Source.Private -and (& $AssertOffline $Source.ModelsDirectory) -ne $true){throw 'DOWNLOAD: private reuse offline proof changed.'}
+    } finally {
+        if ($to){$to.Dispose()}
+        if ($from){$from.Dispose()}
+    }
+}
 function Invoke-AdaptiveStagedDownload {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)][byte[]]$RawManifest,
         [Parameter(Mandatory)]$Reviewed,[Parameter(Mandatory)]$Hardware,
@@ -174,10 +255,9 @@ function Invoke-AdaptiveStagedDownload {
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$Fetch={param($family,$descriptor,$destination,$until,$guard) Receive-AdaptivePinnedBlob $family $descriptor $destination $until $guard},
-        [scriptblock]$ResourceGuard,$ConditionalQ5,
+        [scriptblock]$ResourceGuard,$ConditionalQ5,[string]$ProtectedModelsDirectory,[scriptblock]$AssertOffline,
         [scriptblock]$DiskFreeBytes={param($directory) [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).AvailableFreeSpace})
-    # This service is intentionally not called by the production pilot yet.
-    # The caller must hold both campaign locks and pass the real disk/physical
+    # Caller holds both campaign locks and supplies real disk/physical
     # inventory. Separate staging root, no direct Ollama storage modification.
     $p=Get-AdaptivePolicy
     $root=Assert-AdaptiveStagePath (Join-Path $BenchmarkRoot 'download-staging') -MayNotExist
@@ -237,6 +317,7 @@ function Invoke-AdaptiveStagedDownload {
         $null=Invoke-AdaptiveStageReclamationLocked $root 0 $targetDigest $DeadlineUtc $DiskFreeBytes $retentionGuard
         $inventory.ModelDiskFreeBytes=[long](& $DiskFreeBytes $root)
         $inventory.ReportDiskFreeBytes=$inventory.ModelDiskFreeBytes
+        $inventory.AvailableRamBytes=[long](& $FreeBytes)
         $staging=New-AdaptiveStagingPlan $Candidate $RawManifest $Reviewed $inventory $ContextBufferBytes -AdditionalDiskBytes 0 -ConditionalQ5 $ConditionalQ5
         if ($staging.Status -cne 'STAGING_ADMITTED') {return $staging}
         $directory=Assert-AdaptiveStagePath (Join-Path $root $staging.ManifestDigest) -MayNotExist
@@ -269,11 +350,14 @@ function Invoke-AdaptiveStagedDownload {
         }
         if ($admission.Status -cne 'STAGING_ADMITTED') {return $admission}
         Initialize-AdaptiveStageOwnership $directory $staging.ManifestDigest $RawManifest
-        # Record expected transfer bytes before the attempt for telemetry.
-        # This counter never limits new downloads or retries.
-        if ($charge -gt 0) {
-            $ledger.AttemptedBytes=[long]$ledger.AttemptedBytes+$charge
-            $ledger.Attempts=@($ledger.Attempts)+@([ordered]@{ManifestDigest=$staging.ManifestDigest;Bytes=$charge;Utc=[datetime]::UtcNow.ToString('o')})
+        $reuse=Find-AdaptiveReusableBlobSources $root $targetDigest $missing.ToArray() $DeadlineUtc $guard $ProtectedModelsDirectory $AssertOffline
+        $networkCharge=0L;$reusedBytes=0L
+        foreach($descriptor in $missing){if (!$reuse.ContainsKey([string]$descriptor.Digest)){$networkCharge+=[long]$descriptor.Bytes}}
+        # Full missing bytes remain reserved on disk, even for local copies.
+        # Only bytes planned for network transfer are charged to the ledger.
+        if ($networkCharge -gt 0) {
+            $ledger.AttemptedBytes=[long]$ledger.AttemptedBytes+$networkCharge
+            $ledger.Attempts=@($ledger.Attempts)+@([ordered]@{ManifestDigest=$staging.ManifestDigest;Bytes=$networkCharge;Utc=[datetime]::UtcNow.ToString('o')})
             Write-AdaptiveAtomicBytes $ledgerPath (Get-AdaptiveJsonBytes $ledger) -Replace
         }
         foreach($descriptor in $missing) {
@@ -285,10 +369,17 @@ function Invoke-AdaptiveStagedDownload {
             $temp="$path.$([guid]::NewGuid().ToString('N')).partial"
             Start-AdaptiveStageTransferIntent $directory $staging.ManifestDigest $descriptor $temp
             try {
-                $null=& $Fetch $Candidate.Family $descriptor $temp $DeadlineUtc $guard
+                if ($reuse.ContainsKey([string]$descriptor.Digest)){
+                    $source=$reuse[[string]$descriptor.Digest]
+                    Copy-AdaptiveReusableBlob $source $descriptor $temp $DeadlineUtc $guard $AssertOffline
+                } else {$null=& $Fetch $Candidate.Family $descriptor $temp $DeadlineUtc $guard}
                 $null=Assert-AdaptiveStagePath $temp
                 if ((Get-AdaptiveStagedBlobHash $temp $descriptor.Bytes $DeadlineUtc $guard) -cne $descriptor.Digest) {throw 'DOWNLOAD: staged blob digest mismatch.'}
                 [IO.File]::Move($temp,$path,$false)
+                if ($reuse.ContainsKey([string]$descriptor.Digest)){
+                    $reusedBytes+=[long]$descriptor.Bytes
+                    Write-Host "[DOWNLOAD] Reused verified local blob $($descriptor.Digest) ($($descriptor.Bytes) bytes)."
+                }
             } finally {
                 # Only our exact random temporary file; no model/blob deletion
                 # from an existing Ollama store or a foreign staging attempt.
@@ -304,7 +395,7 @@ function Invoke-AdaptiveStagedDownload {
         if (![IO.File]::Exists($manifestPath)) {Write-AdaptiveAtomicBytes $manifestPath $RawManifest}
         if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ine $staging.ManifestDigest) {throw 'DOWNLOAD: staged manifest changed.'}
         $receipt=[ordered]@{Schema=1;Status='STAGED_NOT_INSTALLED';ManifestDigest=$staging.ManifestDigest;Bytes=$staging.ReservedBytes
-            Descriptors=$staging.Descriptors;CumulativeAttemptedBytes=$ledger.AttemptedBytes}
+            Descriptors=$staging.Descriptors;CumulativeAttemptedBytes=$ledger.AttemptedBytes;LocalReusedBytes=$reusedBytes;NetworkPlannedBytes=$networkCharge}
         Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $receipt) -Replace
         $receipt
     } finally {$lock.Dispose()}

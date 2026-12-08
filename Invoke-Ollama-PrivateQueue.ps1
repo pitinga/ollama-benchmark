@@ -197,7 +197,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         $disk=Get-AdaptiveDiskBytes $root
         $inventory=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes);ModelDiskFreeBytes=$disk
             ReportDiskFreeBytes=$disk;SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
-        $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5
+        $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5 -ProtectedModelsDirectory $ProtectedModelsDirectory -AssertOffline $offline
         # First staging tries exact missing bytes and staging reclamation.
         # Only then reclaim installed private stores. Recheck real disk space
         # and retry at most twice (initial floor then exact missing bytes).
@@ -205,7 +205,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             $required=if($null -ne $staged.AdditionalDiskBytes){[long]$staged.AdditionalDiskBytes}else{[long]$queueNode.SizeBytes+$fresh.RawBytes.Length+1MB}
             $reclaimed=Invoke-AdaptivePrivateQueueReclamation $root $nodes $queueId $queueNode.Digest $required $until $evictForSpace -VerifyCompletedQuality $verifyCompletedQuality
             if ($reclaimed.Status -cne 'SPACE_AVAILABLE'){break}
-            $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5
+            $staged=Invoke-AdaptiveStagedDownload $queueNode.Candidate $fresh.RawBytes $queueNode.Review $inventory $queueNode.Review.ContextBufferBytes $root $until -ConditionalQ5 $conditionalQ5 -ProtectedModelsDirectory $ProtectedModelsDirectory -AssertOffline $offline
         }
         if ($staged.Status -cne 'STAGED_NOT_INSTALLED') {
             if ($staged.RamAdmission){
