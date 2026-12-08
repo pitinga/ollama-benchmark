@@ -3,7 +3,11 @@
 **Last updated:** 2026-12-08  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current integration branch:** `feature/v3.8-adaptive` — [draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), `main` currently `f6b2d35` (unrelated ROADMAP.md change since e4573b3); use `work/v3.8-adaptive` for intermediate changes.
-**Latest validated hosted implementation:** `7a5d01f` completed Phase 3. See the acceptance record below for results and remaining physical validation.
+**Latest validated hosted implementation:** `fbd59b7` completed Phase 4 in hosted scope. See the acceptance record below for results and remaining physical validation.
+
+## Candidate selection follow-up — owner decisions and Phase 4 hosted acceptance (2026-12-08)
+
+Exact `fbd59b7` CI completed successfully: [PowerShell](https://github.com/pitinga/ollama-benchmark/actions/runs/48178802738), [real Ollama](https://github.com/pitinga/ollama-benchmark/actions/runs/48178802749). E08–E10 hosted acceptance; E01–E10 = 10/15 in their respective analytical/hosted scopes. Physical notebook and full functional evaluation remain pending. Owner confirmed functional scope general-purpose and coding only, owing to programming-oriented test corpus; dynamic catalog, no fixed model allowlist; license restrictive denylist direction, unknown not excluded from candidate inventory; actual exclusion conditions and developer filter pending joint review. Attached catalog snapshot 278 families, 7713 tags, 0 issues, 307.335 s. See [CAT-01–CAT-08 plan](docs/V3.8-CATALOG-SELECTION-PLAN.md) for findings and next steps. Consulted PowerShell parallelism/performance, governance plan, Bash review (workflow trigger review) and AI evaluation; pinned governance/evaluation skill blobs verified. No scripts modified, no local PowerShell runtime execution, no new CI required for documentation-only work. Preserve historical CI on exact code SHA; future implementation must revalidate regular CI. No 30/60-minute soak, merge or release.
 
 ## Phase 4 — first implementation cycle (2026-12-08)
 
