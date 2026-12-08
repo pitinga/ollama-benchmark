@@ -45,12 +45,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.15'
       - name: Build single-file portable release candidate
         shell: pwsh
         run: |
@@ -83,7 +83,7 @@ jobs:
             Expand-Archive -LiteralPath $zip -DestinationPath $Destination
             Remove-Item -LiteralPath $zip
           }
-          Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.7.0' 'PowerShell-7.7.0-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
+          Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.6.10' 'PowerShell-7.6.10-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
           Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.21' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-ollama')
           Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.20' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-incompatible-ollama')
       - name: Validate exact generated artifact extraction and reuse
@@ -203,7 +203,7 @@ jobs:
               [ordered]@{Path=[IO.Path]::GetRelativePath($root,$_.FullName);Directory=$_.PSIsContainer;Attributes=[string]$_.Attributes;Bytes=if(!$_.PSIsContainer){$_.Length}else{0}}
             }|ConvertTo-Json -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-store-diagnostics.json')
           }
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: real-ollama-ci-receipt
@@ -217,7 +217,7 @@ jobs:
             ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success()
         with:
           name: Ollama-Benchmark-V3.8-hosted-e2e-candidate

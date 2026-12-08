@@ -25,7 +25,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Parse every PowerShell script
         shell: pwsh
         run: |
@@ -179,6 +179,70 @@ jobs:
           Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -RequiredVersion 1.24.0
           $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error)
           if ($findings.Count) { $findings | Format-Table -AutoSize | Out-String | Write-Host; throw 'PSScriptAnalyzer errors' }
+      - name: Verify exact target PowerShell 7.6.10 (LTS)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'PowerShell-7.6.10-win-x64.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'pwsh-7.6.10'
+          Invoke-WebRequest -Uri 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.zip' -OutFile $zip
+          $expected = '7d871531806eb1646264e4bbabd9f0c30c23355591bc756bb9909448c29ae166'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine $expected) { throw 'PowerShell archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $exe = Join-Path $dir 'pwsh.exe'
+          & $exe -NoProfile -Command '$PSVersionTable; if ($PSVersionTable.PSVersion.ToString() -ne "7.6.10") { exit 1 }; $files = @(Get-ChildItem -Recurse -File -Filter "*.ps1"); foreach ($file in $files) { $tokens = $null; $errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors); if ($errors.Count) { $errors | Format-List; exit 1 }; Write-Host "Parsed: $($file.Name)" }'
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version parser validation failed' }
+          & $exe -NoProfile -File tests/Smoke.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version behavioral tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Policy.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version adaptive policy tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Catalog.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version catalog tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Scheduler.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version scheduler tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Metadata.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version metadata tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Qualification.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version qualification tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Functional.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version functional handoff tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Compression.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version compression tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Runtime.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version runtime tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Checkpoint.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version checkpoint tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Campaign.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version campaign tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Advanced.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version advanced profile tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Heuristic.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version heuristic tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Reports.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version report tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.RemoteCatalog.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version remote catalog tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Download.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version staging tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Retention.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version staging retention tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.PrivateStore.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version private store tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.OwnedServer.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version owned server controls failed' }
+          & $exe -NoProfile -File tests/Adaptive.PrivateQueue.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version private queue tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.PrivateQuality.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version private quality replay tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.PrivateBroker.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version private functional broker tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.AutoReview.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version automatic review tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.AutoInputs.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version automatic input tests failed' }
+          & $exe -NoProfile -File tests/Package.Prerequisites.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version package prerequisite tests failed' }
+
       - name: Verify exact target PowerShell 7.7.0
         shell: pwsh
         run: |

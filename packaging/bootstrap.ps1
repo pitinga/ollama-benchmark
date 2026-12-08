@@ -6,7 +6,7 @@ param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,[switch]$With
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference=$false
-if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'Windows and PowerShell 7.7.0 required.'}
+if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cnotin @('7.6.10','7.7.0')){throw 'Windows and PowerShell 7.6.10 (LTS) or the previously tested 7.7.0 required.'}
 if (@(@($ExtractOnly,$CheckOnly,$PrepareOnly)|Where-Object {$_}).Count -gt 1){throw 'Choose one preparation/check mode.'}
 $expected='__BUNDLE_SHA256__'
 $payload=@'

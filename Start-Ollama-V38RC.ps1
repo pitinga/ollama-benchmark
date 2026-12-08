@@ -4,7 +4,7 @@ param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $
     [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly,[switch]$WithFunctional)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cne '7.7.0'){throw 'RC requires Windows and PowerShell 7.7.0.'}
+if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cnotin @('7.6.10','7.7.0')){throw 'RC requires Windows and PowerShell 7.6.10 (LTS) or the previously tested 7.7.0.'}
 if (!$OllamaExecutable){
     $command=Get-Command ollama.exe -CommandType Application -All -ErrorAction Stop|Where-Object {[IO.File]::Exists($_.Source)}|Select-Object -First 1
     if (!$command){throw 'RC requires pre-installed Ollama 0.40.21.'}

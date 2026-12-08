@@ -3,7 +3,7 @@
 param([Parameter(Mandatory)][string]$OllamaExecutable,[string]$IncompatibleOllamaExecutable,[string]$CrashRoot,[string]$CrashCampaign,[ValidateSet('START_INTENT','WRAPPER_ASSIGNED','CHILD_IDENTIFIED')][string]$CrashStage)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
-    $PSVersionTable.PSVersion.ToString() -cne '7.7.0') {throw 'REAL_CI: dedicated hosted Windows validation only.'}
+    $PSVersionTable.PSVersion.ToString() -cne '7.6.10') {throw 'REAL_CI: dedicated hosted Windows validation only.'}
 $repository=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')) {
     . (Join-Path $repository "adaptive/$module.ps1")
