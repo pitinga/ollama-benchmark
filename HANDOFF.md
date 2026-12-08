@@ -3,7 +3,20 @@
 **Last updated:** 2026-12-08  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current integration branch:** `feature/v3.8-adaptive` — [draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), `main` currently `f6b2d35` (unrelated ROADMAP.md change since e4573b3); use `work/v3.8-adaptive` for intermediate changes.
-**Latest fully green hosted V3.8 baseline:** `49f27ff`, [PowerShell](https://github.com/pitinga/ollama-benchmark/actions/runs/48142455858) and [real E2E](https://github.com/pitinga/ollama-benchmark/actions/runs/48142455760); 50/50 valid samples, two attempted models, three recorded profiles. New alternating-session cycle pending exact-SHA CI; no release or full physical acceptance.
+**Latest validated hosted implementation:** `7a5d01f` completed Phase 3. See the acceptance record below for results and remaining physical validation.
+
+## Phase 3 — hosted acceptance (2026-12-08)
+
+E05–E07 passed on Windows at implementation `7a5d01fa836c7325ad53455be5a79c8c08480c7f`. [PowerShell regression suite](https://github.com/pitinga/ollama-benchmark/actions/runs/48171736931), [real Ollama integration](https://github.com/pitinga/ollama-benchmark/actions/runs/48171736975), [diagnostics and receipts](https://github.com/pitinga/ollama-benchmark/actions/runs/48171736975/artifacts/16224186945).
+
+| Gate | Verified result |
+| --- | --- |
+| E05 | The 2K component estimated 1,229,760,189 bytes. Ollama reported CPU allocations of 114,850,527 bytes with q8_0 and 103,054,047 bytes with q4_0. The portable test also checked estimate coverage on measured CPU probes. System-wide free-RAM deltas are recorded separately. Physical Iris Xe and hybrid calibration remain pending. |
+| E06 | Two independently reviewed official manifests exercised primary, secondary and resumed primary selection. Deterministic tests passed for aliases and bounded review retries. The 15-minute portable campaign recorded three cache profiles across two models: SmolLM completed both profiles and SmolLM2 retained one pending profile. |
+| E07 | Interrupted a real transfer after 31,421 bytes. Warm retry planned zero network bytes. A different Q4 manifest reused 12,159 bytes and planned 105,454,708 bytes of network transfer. Corrupt configuration, simulated low disk, promotion interruption, eviction interruption and protection of the primary model passed. |
+
+The earlier placement rejection on 4b9fb54 remains recorded. Its rerun succeeded, and this implementation passed both workflows on the first attempt. The next stabilization package is Phase 4 (E08–E10). The hosted run does not qualify the physical GPU, complete all model profiles or authorize a release or extended soak.
+
 
 > **Start here when continuing this project in another chat, agent, or development session.** This document records decisions, evidence, current implementation, limitations, and the next actions. It is a living handoff, not a release announcement. Update it after meaningful work. Verify the latest main commit, active PRs and CI before acting; the pinned implementation commit above is the snapshot described here. The README-only conflict was resolved while preserving the validated source tree; real-machine migration was subsequently confirmed (131 imported checkpoints). The exhaustive V3.7 campaign is now intended to be retired incomplete.
 
