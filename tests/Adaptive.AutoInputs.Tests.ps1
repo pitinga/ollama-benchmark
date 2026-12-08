@@ -118,6 +118,15 @@ try{
     $overlap=Get-AdaptiveAutomaticQueueInputs $root $overlapIdentity $deadline -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review $sameDigestReview -PrefetchNext -AlternateBatches -LookaheadFreeBytes {8GB}
     Assert-Equal $overlap.Catalog.Sha256 $overlapPrimary.Catalog.Sha256 'shared digest blocks alternation'
     Assert-Equal $overlap.BatchRole 'PRIMARY' 'shared retention ownership remains exclusive'
+    $retryIdentity=@{Schema=1;TotalRamBytes=16GB;Policy='transient-review'}
+    $deferredReview={param($catalog,$sha,$until,$ram)
+        @{Schema=1;CatalogSha256=$sha;Method='BOUNDED_AUTO_REVIEW_V1';Reviews=@();Outcomes=@(@{Status='REMOTE_METADATA_REQUIRED'})}
+    }
+    $deferred=Get-AdaptiveAutomaticQueueInputs $root $retryIdentity $deadline -Discover $discover -Enrich $enrich -Review $deferredReview
+    $retry=Get-AdaptiveAutomaticQueueInputs $root $retryIdentity $deadline -Discover {throw 'unexpected crawl'} -Enrich {throw 'unexpected enrichment'} -Review $deferredReview
+    Assert-Equal $retry.Catalog.Sha256 $deferred.Catalog.Sha256 'transient review retries frozen catalog once'
+    $next=Get-AdaptiveAutomaticQueueInputs $root $retryIdentity $deadline -Discover {throw 'unexpected crawl'} -Enrich $enrich -Review $review
+    Assert-Equal ($next.Catalog.Sha256 -cne $deferred.Catalog.Sha256) $true 'persistent remote failure permits next metadata batch'
     $tamperIdentity=[ordered]@{Schema=1;TotalRamBytes=16GB;Policy='tampered-discovery'}
     $tamper=Get-AdaptiveAutomaticQueueInputs $root $tamperIdentity $deadline -Discover $discover -Enrich $enrich -Review $review
     Assert-Equal (Set-AdaptiveAutomaticBatchAdvance $root $tamper @(@{InitialStatus='PENDING';Status='PERFORMANCE_RECORDED'})) $true 'tamper fixture can rotate'

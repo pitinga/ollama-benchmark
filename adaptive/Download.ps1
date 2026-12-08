@@ -389,14 +389,9 @@ function Invoke-AdaptiveStagedDownload {
                     Write-Host "[DOWNLOAD] Reused verified local blob $($descriptor.Digest) ($($descriptor.Bytes) bytes)."
                 }
             } finally {
-                # Only our exact random temporary file; no model/blob deletion
-                # from an existing Ollama store or a foreign staging attempt.
-                if ([IO.File]::Exists($temp)) {
-                    $null=Assert-AdaptiveStagePath $temp
-                    [IO.File]::Delete($temp)
-                }
-                # If the process terminates before this receipt, the next
-                # lock owner recovers the exact partial recorded in INTENT.
+                # The intent binds the exact random path, digest and maximum
+                # length. Use the same cleanup (and byte accounting) as crash
+                # recovery. If the guard denies cleanup the intent stays live.
                 Clear-AdaptiveStageTransferIntent $directory $staging.ManifestDigest $DeadlineUtc $retentionGuard
             }
         }

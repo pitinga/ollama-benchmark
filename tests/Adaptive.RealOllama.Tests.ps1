@@ -118,6 +118,40 @@ try {
         $review.CapabilityPreflight -cne 'LOCAL_SHOW_REQUIRED' -or $review.ConfigDigest -cne $candidate.ConfigDigest){throw 'REAL_CI: provisional legacy path not exercised.'}
     $manifest=Get-AdaptiveRegistryManifest $family $tag $deadline -IncludeRaw
     if ($manifest.Digest -cne $candidate.Digest){throw 'REAL_CI: model manifest changed.'}
+    # Abort after the first real weight chunk has been written. Keep the
+    # production transfer, disk/RAM guards, ownership journal and retry path.
+    $interruptFetch={
+        param($familyName,$item,$destination,$until,$productionGuard)
+        if ($item.MediaType -cne 'application/vnd.ollama.image.model'){
+            Receive-AdaptivePinnedBlob $familyName $item $destination $until $productionGuard
+            return
+        }
+        $progress=@{FirstWriteBytes=0L}
+        $interruptGuard={
+            param([long]$upcoming=0)
+            & $productionGuard $upcoming
+            if ($upcoming -gt 0){
+                if ($progress.FirstWriteBytes -gt 0){throw 'REAL_CI_INJECTED_STREAM_INTERRUPTION'}
+                $progress.FirstWriteBytes=$upcoming
+            }
+        }
+        Receive-AdaptivePinnedBlob $familyName $item $destination $until $interruptGuard
+    }
+    try {
+        $null=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline -Fetch $interruptFetch
+        throw 'REAL_CI: expected weight transfer interruption.'
+    } catch {
+        if ($_.Exception.Message -cne 'REAL_CI_INJECTED_STREAM_INTERRUPTION'){throw}
+    }
+    $stageDir=Join-Path $root "download-staging/$($manifest.Digest)"
+    $interruption=Read-AdaptiveStageJson (Join-Path $stageDir 'transfer-intent.json')
+    if ($interruption.State -cne 'CLEARED' -or $interruption.BlobDigest -cne $review.ModelBlobDigest -or
+        $interruption.RemovedPartialBytes -le 0 -or $interruption.RemovedPartialBytes -ge $interruption.MaximumBytes -or
+        [IO.File]::Exists((Join-Path $stageDir $interruption.TemporaryName)) -or
+        [IO.File]::Exists((Join-Path $stageDir "sha256-$($interruption.BlobDigest)")) -or
+        [IO.File]::Exists((Join-Path $stageDir 'staged.json'))){
+        throw 'REAL_CI: incomplete transfer was not correctly recorded and cleared.'
+    }
     $staged=Invoke-AdaptiveStagedDownload $candidate $manifest.RawBytes $review $inventory $review.ContextBufferBytes $root $deadline
     if ($staged.Status -cne 'STAGED_NOT_INSTALLED'){throw "REAL_CI: staging $($staged.Status)"}
     # Real, digest-verified cold transfer followed by a warm staging retry.
@@ -131,7 +165,7 @@ try {
         (Get-FileHash -LiteralPath $ledgerPath -Algorithm SHA256).Hash -cne $ledgerHash){
         throw 'REAL_CI: warm staging changed transfer evidence.'
     }
-    $warmStageEvidence=[ordered]@{ManifestDigest=$manifest.Digest;ColdNetworkBytes=$staged.NetworkPlannedBytes;WarmNetworkBytes=$warm.NetworkPlannedBytes;LedgerUnchanged=$true}
+    $warmStageEvidence=[ordered]@{ManifestDigest=$manifest.Digest;InterruptedPartialBytes=$interruption.RemovedPartialBytes;RetryPlannedBytes=$staged.NetworkPlannedBytes;WarmNetworkBytes=$warm.NetworkPlannedBytes;LedgerUnchanged=$true}
     Write-Host 'REAL_CI: real warm staging verified without another network transfer.'
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $port}
     $promotion=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline

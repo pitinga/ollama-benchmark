@@ -152,6 +152,7 @@ function Get-AdaptiveAutomaticQueueInputs {
     $pointer=Assert-AdaptiveStagePath (Join-Path $dir "$selection.json") -MayNotExist
     $catalogDir=Join-Path $Root 'catalogs';$reviewDir=Join-Path $Root 'automatic-reviews'
     $catalogRef=$null;$reviewRef=$null;$priorAttemptedNames=@();$discoverySha=$null;$batchAttemptedNames=@();$reusedActive=$false
+    $retryingReview=$false
     $inputBudget=[math]::Max(4,($Deadline-[datetime]::UtcNow).TotalSeconds-90)
     if ([IO.File]::Exists($pointer) -and !$Refresh){
         $record=Read-AdaptiveStageJson $pointer
@@ -191,6 +192,7 @@ function Get-AdaptiveAutomaticQueueInputs {
                 Write-Host '[INPUT] New bounded metadata batch. Historical snapshots and queue identities preserved.'
             }
         } else {
+            $retryingReview=$record.RetryReview -eq $true
             $reusedActive=($null -ne $reviewRef)
             Write-Host '[INPUT] Reusing immutable catalog snapshot.'
         }
@@ -251,7 +253,10 @@ function Get-AdaptiveAutomaticQueueInputs {
         if ($reviewData.Reviews.Count){
             Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$reviewRef.Sha256;DiscoverySha256=$discoverySha;AttemptedNames=$batchAttemptedNames})) -Replace
         } elseif (!$PinnedCatalogPath -and !$PinnedCatalogSha256){
-            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null;RetryDiscovery=$true;DiscoverySha256=$discoverySha;AttemptedNames=$batchAttemptedNames})) -Replace
+            # Give transient metadata failures one review of the same frozen
+            # catalog next session. A second empty review advances discovery.
+            $retryReview=!$retryingReview -and @($reviewData.Outcomes|Where-Object {$_.Status -cin @('REMOTE_METADATA_REQUIRED','REVIEW_BUDGET_DEFERRED')}).Count -gt 0
+            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null;RetryReview=$retryReview;RetryDiscovery=(!$retryReview);DiscoverySha256=$discoverySha;AttemptedNames=$batchAttemptedNames})) -Replace
         }
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] Approved manifests: {1}" -f (Get-Date),$reviewData.Reviews.Count)
         foreach($reviewGroup in @($reviewData.Outcomes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){
