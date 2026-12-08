@@ -110,7 +110,7 @@ function Repair-AdaptiveOfflineServerReceipts {
             }
             if (@(Get-AdaptivePrivatePortListeners $record.Port).Count){throw 'RECOVERY: private listener still active; no process stopped.'}
             $processes=@(Get-CimInstance Win32_Process -ErrorAction Stop)
-            if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
+            if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.Name -like 'llama-server*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
                 throw 'RECOVERY: close Ollama and other benchmark sessions normally, then retry; no process stopped.'
             }
             $childPath=Assert-AdaptiveStagePath (Join-Path $dir 'child.json') -MayNotExist
@@ -153,7 +153,7 @@ function Repair-AdaptiveOfflineProbeJournals {
     if (!$pending.Count){return}
     if (!(Test-AdaptivePrivatePilotOffline $BenchmarkRoot 11435 -IgnorePreferredListener)){throw 'RECOVERY: server not proven offline.'}
     $processes=@(Get-CimInstance Win32_Process -ErrorAction Stop)
-    if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
+    if (@($processes|Where-Object {$_.Name -like 'ollama*' -or $_.Name -like 'llama-server*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'}).Count){
         throw 'RECOVERY: cannot prove prior private runner offline while Ollama/wrapper processes exist; no process stopped.'
     }
     foreach($item in $pending){

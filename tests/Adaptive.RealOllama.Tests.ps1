@@ -34,8 +34,18 @@ if ($CrashRoot -or $CrashCampaign){
         if ($workerLoaded.Data.done -ne $true){throw 'REAL_CI: worker load not acknowledged.'}
         $workerRunner=Get-AdaptiveOwnedRunner (Invoke-AdaptiveOwnedServerRequest $workerSession '/api/ps' $null 15 $workerDeadline) $workerCandidate
         Assert-AdaptiveRunnerProfile $workerRunner $workerProbe
+        # Record live runner process identities from the actual private job.
+        # The controller waits on exact handles, not process names or reused PIDs.
+        $workerChildren=@(foreach($childInfo in Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object ParentProcessId -eq $workerSession.Process.Id){
+            $childProcess=Get-Process -Id $childInfo.ProcessId -ErrorAction Stop
+            try {
+                if (!$workerSession.Job.Contains($childProcess)){throw 'REAL_CI: runner outside owned job.'}
+                @{Pid=$childProcess.Id;StartedUtcTicks=$childProcess.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture)}
+            } finally {$childProcess.Dispose()}
+        })
+        if (!$workerChildren.Count){throw 'REAL_CI: no live runner child identified.'}
         Write-AdaptiveAtomicBytes (Join-Path $workerRoot 'crash-ready.json') (Get-AdaptiveJsonBytes @{ParentPid=$PID;Nonce=$workerSession.Nonce;Port=$workerSession.Port
-            ServerPid=$workerSession.Process.Id;WrapperPid=$workerSession.Wrapper.Id;Campaign=$CrashCampaign;Probe=$workerProbe.Id;RunnerLoaded=$true})
+            ServerPid=$workerSession.Process.Id;WrapperPid=$workerSession.Wrapper.Id;Campaign=$CrashCampaign;Probe=$workerProbe.Id;RunnerLoaded=$true;RunnerChildren=$workerChildren})
         # The controller kills this exact parent; timeout is a failing test.
         Start-Sleep -Seconds 45
         throw 'REAL_CI: crash controller did not terminate worker.'
@@ -191,6 +201,7 @@ try {
     foreach($arg in @('-NoProfile','-NonInteractive','-File',$PSCommandPath,'-OllamaExecutable',$exe,'-CrashRoot',$root,'-CrashCampaign',$crashCampaign)){$crashInfo.ArgumentList.Add($arg)}
     $crashParent=[Diagnostics.Process]::Start($crashInfo)
     $crashServer=$null;$crashWrapper=$null
+    $crashRunnerHandles=[Collections.Generic.List[object]]::new()
     try {
         $crashUntil=[datetime]::UtcNow.AddSeconds(100)
         while (![IO.File]::Exists($crashMarker)){
@@ -208,6 +219,12 @@ try {
         $crashWrapper=Get-Process -Id $crashRecord.WrapperPid -ErrorAction Stop
         if ($crashServer.StartTime.ToUniversalTime().ToString('o') -cne $crashRecord.StartedUtc -or
             $crashWrapper.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture) -cne $crashRecord.WrapperStartedUtcTicks){throw 'REAL_CI: crash process identity changed.'}
+        if (!@($crashEvidence.RunnerChildren).Count){throw 'REAL_CI: no recorded runner child.'}
+        foreach($childIdentity in $crashEvidence.RunnerChildren){
+            $childHandle=Get-Process -Id $childIdentity.Pid -ErrorAction Stop
+            $crashRunnerHandles.Add($childHandle)
+            if ($childHandle.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture) -cne $childIdentity.StartedUtcTicks){throw 'REAL_CI: runner child identity changed.'}
+        }
         $journalBefore=Get-FileHash -LiteralPath $store.Journal -Algorithm SHA256
         $receiptBefore=Get-FileHash -LiteralPath $crashReceipt -Algorithm SHA256
         if ((Read-AdaptiveStageJson $store.Journal).State -cne 'OWNED_INTENT'){throw 'REAL_CI: missing interrupted probe intent.'}
@@ -216,18 +233,20 @@ try {
         if (!$crashParent.WaitForExit(10000) -or !$crashServer.WaitForExit(15000) -or !$crashWrapper.WaitForExit(15000)){
             throw 'REAL_CI: owned job survived abrupt parent termination.'
         }
+        foreach($childHandle in $crashRunnerHandles){if (!$childHandle.WaitForExit(15000)){throw 'REAL_CI: runner child survived parent crash.'}}
         if (!(Wait-AdaptivePrivatePortRelease $crashRecord.Port 15)){throw 'REAL_CI: listener survived parent crash.'}
     } finally {
         if (!$crashParent.HasExited){$crashParent.Kill();$null=$crashParent.WaitForExit(10000)}
         if ($crashServer){$crashServer.Dispose()}
         if ($crashWrapper){$crashWrapper.Dispose()}
+        foreach($childHandle in $crashRunnerHandles){$childHandle.Dispose()}
         $crashParent.Dispose()
     }
     $locks=Enter-AdaptiveCampaignLocks (Join-Path $root 'locks')
     # Job close may complete descendant exit slightly after parent exit.
     $crashUntil=[datetime]::UtcNow.AddSeconds(20)
     do {
-        $remaining=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {$_.Name -like 'ollama*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'})
+        $remaining=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {$_.Name -like 'ollama*' -or $_.Name -like 'llama-server*' -or $_.CommandLine -like '*OwnedServerChild.ps1*'})
         if (!$remaining.Count){break}
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $crashUntil)
@@ -244,7 +263,7 @@ try {
     $replayed=Invoke-AdaptiveCheckpointedProbe $store $local $completedProbe {throw 'REAL_CI: prior completed probe was rerun.'}
     if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replayed)) -cne $completedHash){throw 'REAL_CI: prior checkpoint changed.'}
     Write-Host 'REAL_CI: abrupt parent death, orphan cleanup, recovery and unchanged checkpoint verified.'
-    $recoveryResults=[ordered]@{ParentCrashRecovered=$true;PreviousCheckpointPreserved=$true;ArchivedReceiptSha256=$receiptBefore.Hash
+    $recoveryResults=[ordered]@{ParentCrashRecovered=$true;PreviousCheckpointPreserved=$true;RunnerChildrenExited=$crashRunnerHandles.Count;ArchivedReceiptSha256=$receiptBefore.Hash
         ArchivedJournalSha256=$journalBefore.Hash;ServerRestarted=$false}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
     # Resume the interrupted probe, force the exact owned server to exit

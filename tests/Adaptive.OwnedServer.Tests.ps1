@@ -38,6 +38,8 @@ try {
         function Get-CimInstance {param($ClassName);@{Name='ollama.exe';ProcessId=123}}
         Assert-Throws {Repair-AdaptiveOfflineServerReceipts $root} 'active Ollama blocks recovery'
         Assert-Equal (Test-Path $receipt) $true 'unresolved receipt preserved'
+        function Get-CimInstance {param($ClassName);@{Name='llama-server.exe';ProcessId=456}}
+        Assert-Throws {Repair-AdaptiveOfflineServerReceipts $root} 'live llama runner blocks recovery'
     }
     & {
         $script:attempts=0
