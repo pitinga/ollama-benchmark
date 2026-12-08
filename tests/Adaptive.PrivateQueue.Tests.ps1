@@ -53,6 +53,10 @@ Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'one:4b'}).Status 'QUALITY_PENDI
 $script:events.Clear()
 Invoke-AdaptivePrivateQueue (New-AdaptivePrivateQueue $catalog $review) ([datetime]::UtcNow.AddSeconds(5)) $prepare $run $save $evaluate $reject
 Assert-Equal $script:events.Count 0 'absolute deadline prevents new work'
+$historyFixture=[Collections.Generic.List[string]]::new();$historyFixture.Add('one')
+Invoke-AdaptivePrivateQueue (New-AdaptivePrivateQueue $catalog $review) ([datetime]::UtcNow.AddMinutes(5)) $prepare $run $save $evaluate $reject -FamilyHistory $historyFixture
+Assert-Equal $script:events[0] 'prepare:two:3b' 'prior session family cursor prevents starvation'
+Assert-Equal ($historyFixture.ToArray() -join ',') 'two,one' 'bounded latest-use history preserved'
 # Real file-backed profile linkage and two-profile rejection logic, with
 # synthetic measurements only. No actual model or network activity.
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}

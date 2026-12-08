@@ -12,6 +12,30 @@ function Save-AdaptiveInputSnapshot {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha){throw 'INPUT: immutable snapshot changed.'}
     [ordered]@{Path=$path;Sha256=$sha}
 }
+# Advance only after the current immutable queue's admitted candidates
+# are settled. Incomplete/conditional/quality work stays resumable under
+# its original identity. Do not transplant profile receipts between queues.
+function Set-AdaptiveAutomaticBatchAdvance {
+    param([string]$Root,$Inputs,[object[]]$Nodes)
+    $admitted=@($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})
+    if (!$admitted.Count -or @($admitted|Where-Object {$_.Status -cnotin @('PERFORMANCE_RECORDED','CONFIRMED_REJECTED','QUALITY_COMPLETED','LOCAL_CAPABILITY_UNSUPPORTED')}).Count){return $false}
+    if ($Inputs.Selection -cnotmatch '^[a-f0-9]{64}$'){throw 'INPUT: invalid selection identity.'}
+    $pointer=Assert-AdaptiveStagePath (Join-Path $Root "automatic-inputs/$($Inputs.Selection).json")
+    $record=Read-AdaptiveStageJson $pointer
+    if ($record.Schema -ne 1 -or $record.Selection -cne $Inputs.Selection -or
+        $record.CatalogSha256 -cne $Inputs.Catalog.Sha256 -or $record.ReviewSha256 -cne $Inputs.Review.Sha256){throw 'INPUT: current batch binding changed.'}
+    if ($record.DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$'){return $false}
+    $discoveryPath=Assert-AdaptiveStagePath (Join-Path $Root "discovery-snapshots/$($record.DiscoverySha256).json")
+    if ([IO.FileInfo]::new($discoveryPath).Length -gt 64MB){throw 'INPUT: discovery snapshot exceeds metadata budget.'}
+    $discovery=Read-OfficialCatalogSnapshot $discoveryPath $record.DiscoverySha256
+    $attempted=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($name in @($record.AttemptedNames)){if($name){$null=$attempted.Add([string]$name)}}
+    if (!@($discovery.Candidates|Where-Object {!$attempted.Contains([string]$_.Name) -and $_.Name -notmatch '(?i)(:cloud$|-cloud(?::|$)|@cloud)'}).Count){return $false}
+    $record.AdvanceDiscovery=$true
+    Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes $record) -Replace
+    Write-Host '[INPUT] Current batch settled; next session can enrich unvisited tags without changing prior queue receipts.'
+    return $true
+}
 function Get-AdaptiveAutomaticQueueInputs {
     param([string]$Root,$Identity,[datetime]$Deadline,[switch]$Refresh,
         [string]$PinnedCatalogPath,[string]$PinnedCatalogSha256,
@@ -23,21 +47,32 @@ function Get-AdaptiveAutomaticQueueInputs {
     $null=[IO.Directory]::CreateDirectory($dir)
     $pointer=Assert-AdaptiveStagePath (Join-Path $dir "$selection.json") -MayNotExist
     $catalogDir=Join-Path $Root 'catalogs';$reviewDir=Join-Path $Root 'automatic-reviews'
-    $catalogRef=$null;$reviewRef=$null;$priorAttemptedNames=@()
+    $catalogRef=$null;$reviewRef=$null;$priorAttemptedNames=@();$discoverySha=$null;$batchAttemptedNames=@()
     $inputBudget=[math]::Max(4,($Deadline-[datetime]::UtcNow).TotalSeconds-90)
     if ([IO.File]::Exists($pointer) -and !$Refresh){
         $record=Read-AdaptiveStageJson $pointer
         if ($record.Schema -ne 1 -or $record.Selection -cne $selection -or
             $record.CatalogSha256 -cnotmatch '^[a-f0-9]{64}$' -or
-            ($record.ReviewSha256 -and $record.ReviewSha256 -cnotmatch '^[a-f0-9]{64}$')){throw 'INPUT: invalid saved selection.'}
+            ($record.ReviewSha256 -and $record.ReviewSha256 -cnotmatch '^[a-f0-9]{64}$') -or
+            ($record.DiscoverySha256 -and $record.DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$') -or
+            ($null -ne $record.AttemptedNames -and ($record.AttemptedNames -isnot [Collections.IList] -or @($record.AttemptedNames).Count -gt 100000 -or
+                @($record.AttemptedNames|Where-Object {$_ -isnot [string] -or $_ -cnotmatch '^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*$'}).Count))){throw 'INPUT: invalid saved selection.'}
         if ($PinnedCatalogSha256 -and $record.CatalogSha256 -cne $PinnedCatalogSha256){throw 'INPUT: pinned catalog changed.'}
         $catalogRef=@{Path=(Join-Path $catalogDir "$($record.CatalogSha256).json");Sha256=$record.CatalogSha256}
         if ($record.ReviewSha256){$reviewRef=@{Path=(Join-Path $reviewDir "$($record.ReviewSha256).json");Sha256=$record.ReviewSha256}}
-        if ($record.RetryDiscovery -eq $true -and !$PinnedCatalogPath -and !$PinnedCatalogSha256 -and !$reviewRef){
+        $discoverySha=$record.DiscoverySha256
+        $batchAttemptedNames=@($record.AttemptedNames|Where-Object {$_})
+        if (!$PinnedCatalogPath -and !$PinnedCatalogSha256 -and (($record.RetryDiscovery -eq $true -and !$reviewRef) -or ($record.AdvanceDiscovery -eq $true -and $reviewRef))){
             $previousCatalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $catalogRef.Path) $catalogRef.Sha256 '0.40.21'
-            $priorAttemptedNames=@($previousCatalog.Candidates|Where-Object MetadataAttempted|ForEach-Object Name)
-            $catalogRef=$null
-            Write-Host '[INPUT] Previous discovery admitted no candidate; new bounded metadata batch. Historical snapshots preserved.'
+            if ($reviewRef){
+                $priorReviewPath=Assert-AdaptiveStagePath $reviewRef.Path
+                if ([IO.FileInfo]::new($priorReviewPath).Length -gt 4MB -or (Get-FileHash -LiteralPath $priorReviewPath -Algorithm SHA256).Hash -ine $reviewRef.Sha256){throw 'INPUT: previous review snapshot changed.'}
+                $priorReview=Read-AdaptiveStageJson $priorReviewPath
+                if ($priorReview.CatalogSha256 -cne $catalogRef.Sha256 -or $priorReview.Schema -ne 1 -or $priorReview.Method -cne 'BOUNDED_AUTO_REVIEW_V1'){throw 'INPUT: previous review/catalog binding changed.'}
+            }
+            $priorAttemptedNames=@(@($batchAttemptedNames)+@($previousCatalog.Candidates|Where-Object MetadataAttempted|ForEach-Object Name)|Sort-Object -CaseSensitive -Unique)
+            $catalogRef=$null;$reviewRef=$null
+            Write-Host '[INPUT] New bounded metadata batch. Historical snapshots and queue identities preserved.'
         } else {Write-Host '[INPUT] Reusing immutable catalog snapshot.'}
     }
     if (!$catalogRef){
@@ -53,14 +88,34 @@ function Get-AdaptiveAutomaticQueueInputs {
             $until=[datetime]::UtcNow.AddSeconds([math]::Min(1200,$inputBudget*0.4))
             if ($until -gt $Deadline.AddSeconds(-90)){$until=$Deadline.AddSeconds(-90)}
             if ($until -le [datetime]::UtcNow.AddSeconds(2)){throw 'INPUT: insufficient discovery budget.'}
-            $half=[datetime]::UtcNow.AddSeconds(($until-[datetime]::UtcNow).TotalSeconds/2)
-            $discovery=& $Discover $half
+            $discovery=$null
+            if ($discoverySha){
+                $discoveryPath=Assert-AdaptiveStagePath (Join-Path $Root "discovery-snapshots/$discoverySha.json")
+                if ([IO.FileInfo]::new($discoveryPath).Length -gt 64MB){throw 'INPUT: discovery snapshot exceeds metadata budget.'}
+                $discovery=Read-OfficialCatalogSnapshot $discoveryPath $discoverySha
+                $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach($name in $priorAttemptedNames){$null=$visited.Add($name)}
+                if (!@($discovery.Candidates|Where-Object {!$visited.Contains([string]$_.Name) -and $_.Name -notmatch '(?i)(:cloud$|-cloud(?::|$)|@cloud)'}).Count){
+                    # An empty-review cycle may retry after the observed tags
+                    # have been visited. This is not evidence of exhaustion
+                    # of the official registry. Start a new bounded sweep.
+                    $discovery=$null;$priorAttemptedNames=@()
+                }else{Write-Host '[INPUT] Reusing verified discovery snapshot for incremental enrichment.'}
+            }
+            if (!$discovery){
+                $half=[datetime]::UtcNow.AddSeconds(($until-[datetime]::UtcNow).TotalSeconds/2)
+                $discovery=& $Discover $half
+                if ($discovery.SchemaVersion -ne 1 -or $discovery.Source -cne 'https://ollama.com/library' -or $discovery.Method -cne 'official-html-links-v1' -or $discovery.Candidates -isnot [Collections.IList]){throw 'INPUT: invalid discovery snapshot.'}
+                $discoveryRef=Save-AdaptiveInputSnapshot (Join-Path $Root 'discovery-snapshots') $discovery 64MB
+                $discoverySha=$discoveryRef.Sha256
+            }
             if (!$discovery.Candidates.Count){Write-Warning '[INPUT] No tags observed; attempting independently reviewed bootstrap only.'}
             $catalog=& $Enrich $discovery $until $priorAttemptedNames
             if (!$catalog.Candidates.Count){throw 'INPUT: empty enriched catalog.'}
             $catalogRef=Save-AdaptiveInputSnapshot $catalogDir $catalog 64MB
+            $batchAttemptedNames=@(@($priorAttemptedNames)+@($catalog.Candidates|Where-Object MetadataAttempted|ForEach-Object Name)|Sort-Object -CaseSensitive -Unique)
         }
-        Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null})) -Replace
+        Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null;DiscoverySha256=$discoverySha;AttemptedNames=$batchAttemptedNames})) -Replace
     }
     $catalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $catalogRef.Path) $catalogRef.Sha256 '0.40.21'
     if (!$reviewRef){
@@ -74,9 +129,9 @@ function Get-AdaptiveAutomaticQueueInputs {
         $reviewRef=Save-AdaptiveInputSnapshot $reviewDir $reviewData 4MB
         # Useful partial review remains frozen; empty reviews can retry.
         if ($reviewData.Reviews.Count){
-            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$reviewRef.Sha256})) -Replace
+            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$reviewRef.Sha256;DiscoverySha256=$discoverySha;AttemptedNames=$batchAttemptedNames})) -Replace
         } elseif (!$PinnedCatalogPath -and !$PinnedCatalogSha256){
-            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null;RetryDiscovery=$true})) -Replace
+            Write-AdaptiveAtomicBytes $pointer (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Selection=$selection;CatalogSha256=$catalogRef.Sha256;ReviewSha256=$null;RetryDiscovery=$true;DiscoverySha256=$discoverySha;AttemptedNames=$batchAttemptedNames})) -Replace
         }
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] Approved manifests: {1}" -f (Get-Date),$reviewData.Reviews.Count)
         foreach($reviewGroup in @($reviewData.Outcomes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){

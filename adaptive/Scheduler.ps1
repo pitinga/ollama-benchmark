@@ -56,8 +56,9 @@ function Get-AdaptiveNextCandidate {
     $groups=@(foreach($family in $byFamily.Keys){
         $last=-1
         for($i=0;$i -lt $FamilyHistory.Count;$i++){if($FamilyHistory[$i] -ceq $family){$last=$i}}
-        [pscustomobject]@{Name=$family;Last=$last;Candidates=$byFamily[$family].ToArray()}
+        $smallest=($byFamily[$family].ToArray()|ForEach-Object {if ($null -eq $_.ParametersB -or $_.ParametersB -le 0){[double]::PositiveInfinity}else{[double]$_.ParametersB}}|Measure-Object -Minimum).Minimum
+        [pscustomobject]@{Name=$family;Last=$last;Smallest=$smallest;Candidates=$byFamily[$family].ToArray()}
     })
-    $groups=@($groups|Sort-Object Last,Name)
+    $groups=@($groups|Sort-Object Last,Smallest,Name)
     $groups[0].Candidates | Sort-Object -Property @{Expression={if ($null -eq $_.ParametersB -or $_.ParametersB -le 0){[double]::PositiveInfinity}else{[double]$_.ParametersB}}},@{Expression={switch ($_.Quantization) {'Q4_K_M'{0} 'Q3_K_M'{1} 'Q2_K'{2} 'Q5_K_M'{3} default{4}}}},@{Expression={[string]$_.Name}} | Select-Object -First 1
 }

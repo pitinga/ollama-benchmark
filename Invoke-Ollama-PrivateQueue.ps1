@@ -80,11 +80,21 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     if ((Get-FileHash -LiteralPath $idPath -Algorithm SHA256).Hash -ine $queueId){throw 'QUEUE: identity changed.'}
     $summaryPath=Join-Path $directory 'queue-summary.json'
     $conditionalQ5=@{Root=$root;Nodes=$nodes;QueueIdentity=$queueId}
+    $queueFamilyHistory=[Collections.Generic.List[string]]::new()
     if ([IO.File]::Exists($summaryPath)) {
         # Resume only same immutable identity. Re-run incomplete profiles
         # from their own checkpoints; completed profiles are hash-verified.
         $prior=Read-AdaptiveStageJson $summaryPath
         if ($prior.Queue -cne $queueId -or @($prior.Candidates).Count -ne $nodes.Count) {throw 'QUEUE: resume identity mismatch.'}
+        $knownFamilies=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($node in $nodes){$null=$knownFamilies.Add([string]$node.Family)}
+        if ($null -ne $prior.FamilyHistory){
+            if ($prior.FamilyHistory -isnot [Collections.IList] -or @($prior.FamilyHistory).Count -gt $knownFamilies.Count){throw 'QUEUE: invalid family history.'}
+            foreach($family in $prior.FamilyHistory){
+                if ($family -isnot [string] -or !$knownFamilies.Contains($family) -or $queueFamilyHistory.Contains($family)){throw 'QUEUE: invalid family history entry.'}
+                $queueFamilyHistory.Add($family)
+            }
+        }
         foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'PENDING'})) {
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
@@ -131,7 +141,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
             Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
-            GlobalCoverageComplete=$false;QualityComplete=$false;FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
+            GlobalCoverageComplete=$false;QualityComplete=$false;FamilyHistory=$queueFamilyHistory.ToArray();FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
             WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
     }
     $reject={
@@ -239,7 +249,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory
+    if ($Discover -and $inputs){$null=Set-AdaptiveAutomaticBatchAdvance $root $inputs $nodes}
     $attemptedCount=@($nodes|Where-Object Attempted).Count
     $profileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count}
     Write-Host ("[{0:HH:mm:ss}] [SUMMARY] Discovered: {1} | Initially admitted: {2} | Attempted this run: {3} | Recorded profiles (including resumed): {4}" -f (Get-Date),$nodes.Count,$initialAdmitted,$attemptedCount,$profileCount)

@@ -129,10 +129,10 @@ function Invoke-AdaptivePrivateQueue {
     param([Parameter(Mandatory)]$Nodes,[Parameter(Mandatory)][datetime]$DeadlineUtc,
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
-        [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional)
+        [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional,
+        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new())
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
-    $history=[Collections.Generic.List[string]]::new()
     & $Save $Nodes
     # Resume quality of previously qualified candidates without re-running
     # their complete performance traversal.
@@ -151,9 +151,9 @@ function Invoke-AdaptivePrivateQueue {
             $null=& $ResolveConditional $Nodes
             $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
         }
-        $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $history.ToArray()
+        $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $FamilyHistory.ToArray()
         if (!$node) {break}
-        $node.Attempted=$true;$history.Add($node.Family)
+        $node.Attempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
         Write-Host ("[{0:HH:mm:ss}] [MODEL] {1} | {2} | {3:N1} MiB | preparing verified private store" -f (Get-Date),$node.Name,$node.Quantization,($node.SizeBytes/1MB))
         & $Save $Nodes
         $prepared=& $Prepare $node $DeadlineUtc

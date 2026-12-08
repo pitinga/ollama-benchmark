@@ -143,7 +143,7 @@ function Get-AdaptiveKnownBootstrapReview {
 }
 function Get-AdaptiveDiscoveryPriority {
     param($Item,$BootstrapReview,[Collections.Generic.HashSet[string]]$PriorAttempts)
-    if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name){return -1.0}
+    if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name -and (!$PriorAttempts -or !$PriorAttempts.Contains([string]$Item.Name))){return -1.0}
     $rank=100002.0
     $sizeMatch=[regex]::Match([string]$Item.Tag,'(?i)(?:^|[-_])(?<number>[0-9]+(?:\.[0-9]+)?)(?<unit>[mb])(?:[-_]|$)')
     $n=0.0
@@ -167,13 +167,13 @@ function Get-AdaptiveAutomaticRemoteCatalog {
         $inputDiscovery.Coverage='OBSERVED_PAGES_PLUS_REVIEWED_BOOTSTRAP'
         Write-Host '[METADATA] Adding independently reviewed bootstrap tag absent from observed pages.'
     }
-    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight
+    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,5000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
-        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight)
+        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -207,6 +207,7 @@ function Get-AdaptiveRemoteCatalog {
             foreach($key in $original.Keys){$row[$key]=$original[$key]}
             $row.Installed=$false;$row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataAttempted=$false
             if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
+            if ($SkipPriorAttempted -and $priorAttemptSet.Contains([string]$row.Name)){$row.MetadataIssue='PRIOR_BATCH_ATTEMPTED';$rows.Add($row);continue}
             if ($attempts -ge $MaximumManifests -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)) {$rows.Add($row);continue}
             $attempts++;$row.MetadataAttempted=$true
             Write-Host ("[{0:HH:mm:ss}] [METADATA] {1}/{2}: {3}" -f (Get-Date),$attempts,$MaximumManifests,$row.Name)

@@ -95,4 +95,8 @@ $null=Get-AdaptiveRemoteCatalog $priority '0.40.21' ([datetime]::UtcNow.AddMinut
 Assert-Equal $script:requested[0] 'aaa:70b-q4_k_m' 'retry prioritizes unattempted'
 $seed=Get-AdaptiveKnownBootstrapReview
 Assert-Equal $seed.ManifestDigest '888e2e49aff1c1ff0c073a0c46afa26f54f4fad02f31bb5ad911b0124830852b' 'immutable bootstrap identity'
+$script:requested.Clear()
+$skippedBatch=Get-AdaptiveRemoteCatalog $priority '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 10 -PriorAttemptedNames @('zzz:135m-instruct-q2_K') -SkipPriorAttempted -ManifestFetcher {param($f,$t,$u);$script:requested.Add("$($f):$t");throw 'fixture'}
+Assert-Equal ($script:requested -ccontains 'zzz:135m-instruct-q2_K') $false 'prior batch tag not fetched again'
+Assert-Equal ($skippedBatch.Candidates|Where-Object Name -ceq 'zzz:135m-instruct-q2_K').MetadataIssue 'PRIOR_BATCH_ATTEMPTED' 'previous metadata attempt remains visible'
 Write-Host 'Remote metadata and merge tests passed.'
