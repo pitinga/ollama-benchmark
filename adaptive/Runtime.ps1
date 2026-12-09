@@ -75,11 +75,23 @@ function Get-AdaptiveOwnedRunner {
     }
     $rows[0]
 }
+function Get-AdaptiveEffectiveGpuBytes {
+    param($Runner,$Probe,$EffectiveProfile)
+    $e=$EffectiveProfile.CpuAmxEvidence
+    if ($EffectiveProfile.Status -ceq 'VERIFIED' -and $e.Method -ceq 'OLLAMA_0_40_21_CPU_AMX_V1' -and
+        $e.Status -ceq 'CPU_AMX_BUFFERS_VERIFIED' -and $e.LaunchCount -eq 1 -and !$e.PositiveGpuOffload -and
+        $e.UnknownBufferCount -eq 0 -and $e.AcceleratorBufferCount -eq 0 -and $e.CpuModel -eq $true -and $e.CpuKv -eq $true -and $e.CpuCompute -eq $true -and
+        $e.AmxBytes -gt 0 -and $Runner.size_vram -eq $e.AmxBytes -and (($Probe.Gpu -eq 0 -and $e.ExplicitCpu -eq $true) -or $Probe.Gpu -ne 0)) {
+        return 0L
+    }
+    $Runner.size_vram
+}
 function Assert-AdaptiveRunnerProfile {
-    param($Runner,$Probe,$Previous)
+    param($Runner,$Probe,$Previous,$EffectiveProfile)
     if (!$Runner -or $Runner.context_length -ne $Probe.Context -or $Runner.size -le 0 -or
         $null -eq $Runner.size_vram -or $Runner.size_vram -lt 0 -or $Runner.size_vram -gt $Runner.size) {throw 'PROFILE: missing or mismatched runtime allocation.'}
-    if (($Probe.Gpu -eq 0 -and $Runner.size_vram -ne 0) -or ($Probe.Gpu -gt 0 -and $Runner.size_vram -eq 0)) {throw 'PROFILE: requested CPU/GPU placement not respected.'}
+    $gpuBytes=Get-AdaptiveEffectiveGpuBytes $Runner $Probe $EffectiveProfile
+    if (($Probe.Gpu -eq 0 -and $gpuBytes -ne 0) -or ($Probe.Gpu -gt 0 -and $gpuBytes -eq 0)) {throw 'PROFILE: requested CPU/GPU placement not respected.'}
     if ($Previous -and ($Runner.size -ne $Previous.size -or $Runner.size_vram -ne $Previous.size_vram)) {throw 'PROFILE: allocation changed within probe.'}
 }
 function Invoke-AdaptiveRuntimeProbe {
@@ -131,7 +143,7 @@ function Invoke-AdaptiveRuntimeProbe {
     if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
     $samples=[Collections.Generic.List[object]]::new()
     $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
-    $profileCursor=$null;$effectiveProfile=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
+    $profileCursor=$null;$effectiveProfile=$null;$initialEffectiveGpuBytes=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
     $generationRequestActive=$false
     try {
         & $reserve
@@ -148,10 +160,11 @@ function Invoke-AdaptiveRuntimeProbe {
         if ($load.Data.done -ne $true) {throw 'PROFILE: model load not acknowledged.'}
         $loadSec=$load.WallSec
         $allocation=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
-        Assert-AdaptiveRunnerProfile $allocation $Probe
+        if ($ProfileVerify) {$effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor}
+        Assert-AdaptiveRunnerProfile $allocation $Probe -EffectiveProfile $effectiveProfile
+        $initialEffectiveGpuBytes=Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile
         & $reserve
         if ($ProfileVerify) {
-            $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
             if ($effectiveProfile.Status -cne 'VERIFIED') {
                 return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=@();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
             }
@@ -163,11 +176,13 @@ function Invoke-AdaptiveRuntimeProbe {
             $payload.stream=$true
             $review=& $Request '/api/generate' $payload 420 $DeadlineUtc $guard
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
-            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation $effectiveProfile
             & $reserve
             if ($ProfileVerify) {
                 $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
                 if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during review.'}
+            Assert-AdaptiveRunnerProfile $allocation $Probe -EffectiveProfile $effectiveProfile
+            if ((Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile) -ne $initialEffectiveGpuBytes) {throw 'PROFILE: GPU accounting changed within probe.'}
             }
             if ($ProfileVerify -and $null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $effectiveProfile 1)){
                 return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=@();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
@@ -209,7 +224,7 @@ function Invoke-AdaptiveRuntimeProbe {
             }
             $m=$r.Data
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
-            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation $effectiveProfile
             $rate=if($m.eval_count -gt 0 -and $m.eval_duration -gt 0){[double]$m.eval_count/($m.eval_duration/1e9)}else{0}
             $promptRate=if($m.prompt_eval_count -gt 0 -and $m.prompt_eval_duration -gt 0){[double]$m.prompt_eval_count/($m.prompt_eval_duration/1e9)}else{0}
             $invalidReasons=[Collections.Generic.List[string]]::new()
@@ -261,6 +276,8 @@ function Invoke-AdaptiveRuntimeProbe {
         if ($ProfileVerify) {
             $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
             if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during generation.'}
+            Assert-AdaptiveRunnerProfile $allocation $Probe -EffectiveProfile $effectiveProfile
+            if ((Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile) -ne $initialEffectiveGpuBytes) {throw 'PROFILE: GPU accounting changed within probe.'}
         }
         if ($ProfileVerify -and $null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $effectiveProfile $Probe.Repeats)) {
             return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Samples=$samples.ToArray();Stable=$false;RetrievalPassed=$false;EffectiveProfile=$effectiveProfile}
@@ -277,7 +294,7 @@ function Invoke-AdaptiveRuntimeProbe {
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
             $generationRequestActive=$false
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
-            Assert-AdaptiveRunnerProfile $current $Probe $allocation
+            Assert-AdaptiveRunnerProfile $current $Probe $allocation $effectiveProfile
             $retrieval=($r.Data.done -eq $true -and $r.Data.done_reason -ceq 'stop' -and !$r.ThinkingObserved -and
                 $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
                 $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
@@ -286,6 +303,8 @@ function Invoke-AdaptiveRuntimeProbe {
         if ($ProfileVerify) {
             $effectiveProfile=& $ProfileVerify $Candidate $Probe $profileCursor
             if ($effectiveProfile.Status -cne 'VERIFIED') {throw 'PROFILE: runner evidence changed during retrieval.'}
+            Assert-AdaptiveRunnerProfile $allocation $Probe -EffectiveProfile $effectiveProfile
+            if ((Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile) -ne $initialEffectiveGpuBytes) {throw 'PROFILE: GPU accounting changed within probe.'}
         }
     } catch {
         $failure=$_
@@ -326,14 +345,15 @@ function Invoke-AdaptiveRuntimeProbe {
     }
     if ($placementRejected){
         Write-Warning "[PROFILE] $($Probe.Id): requested CPU/GPU placement not respected; requested GPU=$($Probe.Gpu), observed GPU bytes=$($allocation.size_vram), total bytes=$($allocation.size); verified idle, skipping configuration."
-        return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Reason='PLACEMENT_NOT_HONORED';Samples=@();Stable=$false;RetrievalPassed=$false;RuntimeGpuBytes=$allocation.size_vram;RuntimeBytes=$allocation.size}
+        return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Reason='PLACEMENT_NOT_HONORED';Samples=@();Stable=$false;RetrievalPassed=$false;RuntimeGpuBytes=$allocation.size_vram;RuntimeReportedGpuBytes=$allocation.size_vram;RuntimeBytes=$allocation.size;EffectiveProfile=$effectiveProfile}
     }
     if ($generationDeferred -or $timeDeferred){
         $deferredStatus=if($timeDeferred){'TIME_DEFERRED'}else{'GENERATION_ERROR_DEFERRED'}
         Write-Warning "[PROBE] $($Probe.Id): $($failure.Exception.Message); verified idle, deferring configuration."
         # No incomplete probe counts as qualification or reusable checkpoint.
         return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$deferredStatus;Reason=$failure.Exception.Message
-            Samples=@();Stable=$false;RetrievalPassed=$false;MinFreeRamBytes=$stats.Minimum;EffectiveProfile=$effectiveProfile}
+            Samples=@();Stable=$false;RetrievalPassed=$false;MinFreeRamBytes=$stats.Minimum;EffectiveProfile=$effectiveProfile
+            RuntimeBytes=$allocation.size;RuntimeReportedGpuBytes=$allocation.size_vram;RuntimeGpuBytes=if($allocation){Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile}else{$null}}
     }
     if ($failure) {throw $failure}
     if (@($samples|Where-Object Status -ne 'OK').Count) {$status='INVALID_SAMPLE'}
@@ -343,13 +363,15 @@ function Invoke-AdaptiveRuntimeProbe {
     # Shared iGPU allocation must not be added to the physical RAM delta.
     # Persist this telemetry inside the same hash-bound measurement, never
     # use it as a new admission credit or a reason to lower the reserve.
+    $effectiveGpuBytes=Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile
     $memoryObservation=[ordered]@{Schema=1;Method='SYSTEM_FREE_RAM_SAMPLED_V1';CalibrationStatus='OBSERVED_NOT_CALIBRATED'
         EstimatedWorkloadRamBytes=$admission.RequiredRamBytes;EstimatedDedicatedCreditBytes=$admission.DedicatedCreditBytes
         BeforeLoadFreeBytes=$stats.BeforeLoad;MinimumActiveFreeBytes=$stats.ActiveMinimum;AfterUnloadFreeBytes=$stats.AfterUnload
         ObservedSystemFreeRamDropBytes=[math]::Max(0L,([long]$stats.BeforeLoad-[long]$stats.ActiveMinimum))
-        RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$allocation.size_vram}
+        RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$effectiveGpuBytes;RunnerReportedGpuAllocationBytes=$allocation.size_vram
+        GpuAccounting=if($effectiveGpuBytes -ne $allocation.size_vram){'CPU_AMX_RECONCILED'}else{'API_REPORTED'}}
     Write-Host ("[RAM] {0} | pre-load {1:N2} GiB | active min {2:N2} GiB | after unload {3:N2} GiB" -f $Probe.Id,($stats.BeforeLoad/1GB),($stats.ActiveMinimum/1GB),($stats.AfterUnload/1GB))
     [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
         Admission=$admission;MemoryObservation=$memoryObservation;MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
-        LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
+        LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$effectiveGpuBytes;RuntimeReportedGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
 }

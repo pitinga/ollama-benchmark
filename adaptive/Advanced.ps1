@@ -30,6 +30,58 @@ function Get-AdaptiveControlledServerEnvironment {
     }
     $environment
 }
+# Ollama 0.40.21 (llama.cpp b12973) isGPUBuffer counts AMX as GPU,
+# but AMX belongs to the CPU backend. Reconcile only exact, fresh log evidence.
+# Unknown names and accelerator buffers are never normalized to CPU.
+function Get-AdaptiveCpuAmxEvidence {
+    param([AllowEmptyString()][string]$FreshLog)
+    $result=[ordered]@{Method='OLLAMA_0_40_21_CPU_AMX_V1';Status='UNVERIFIED';Reason='LOG_INCOMPLETE'
+        LaunchCount=0;ExplicitCpu=$false;PositiveGpuOffload=$false;BufferNames=@();BufferCount=0
+        AmxBytes=0L;UnknownBufferCount=0;AcceleratorBufferCount=0;CpuModel=$false;CpuKv=$false;CpuCompute=$false}
+    $launches=@($FreshLog -split '\r?\n'|Where-Object {$_ -match 'msg="starting llama-server"'})
+    $result.LaunchCount=$launches.Count
+    if($launches.Count -ne 1){$result.Reason='AMBIGUOUS_LAUNCH';return $result}
+    $command=Get-AdaptiveRunnerCommand $FreshLog
+    if(!$command){$result.Reason='MISSING_COMMAND';return $result}
+    $flags=[regex]::Matches($command,'(?:^|\s)(?:-ngl|--gpu-layers|--n-gpu-layers)\s+(\S+)')
+    $result.ExplicitCpu=($flags.Count -eq 1 -and $flags[0].Groups[1].Value -ceq '0')
+    if($command -match '(?:^|\s)--spec-(?:draft-model|type)(?:\s|$)'){$result.Reason='SPECULATIVE_PROFILE';return $result}
+    $offload=[regex]::Matches($FreshLog,'offloaded\s+(\d+)/(\d+)\s+layers to GPU')
+    foreach($m in $offload){if($m.Groups[1].Value -cnotmatch '^0+$'){$result.PositiveGpuOffload=$true}}
+    if($result.PositiveGpuOffload){$result.Reason='GPU_OFFLOAD_OBSERVED';return $result}
+    # No offload summary is emitted when llama_supports_gpu_offload() is false.
+    # Require positive CPU model/KV/compute evidence, not absence alone.
+    $buffers=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $pattern='(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB'
+    foreach($m in [regex]::Matches($FreshLog,$pattern)){
+        $component=$m.Groups[1].Value;$name=$m.Groups[2].Value;$kind=$m.Groups[3].Value
+        if($name -cnotmatch '^[A-Za-z0-9_]{1,64}$'){$result.UnknownBufferCount++;continue}
+        $mib=0.0
+        if(![double]::TryParse($m.Groups[4].Value,[Globalization.NumberStyles]::AllowDecimalPoint,[cultureinfo]::InvariantCulture,[ref]$mib) -or
+            ![double]::IsFinite($mib) -or $mib -lt 0 -or $mib -gt 1048576){$result.UnknownBufferCount++;continue}
+        $bytes=[long][math]::Floor($mib*1MB)
+        $knownCpu=$name -cin @('CPU','CPU_Mapped','CPU_REPACK','CPU_KLEIDIAI','BLAS','AMX')
+        if(!$knownCpu){
+            if($name -cmatch '^(?:CUDA|ROCm|Vulkan|MTL|SYCL|OpenCL|RPC|CANN|Metal)'){$result.AcceleratorBufferCount++}
+            else{$result.UnknownBufferCount++}
+        }
+        $buffers["$component|$name|$kind"]=@{Name=$name;Kind=$kind;Bytes=$bytes;Cpu=$knownCpu}
+    }
+    $result.BufferCount=$buffers.Count
+    $result.BufferNames=@($buffers.Values|ForEach-Object {$_.Name}|Sort-Object -Unique -CaseSensitive)
+    foreach($buffer in $buffers.Values){
+        if($buffer.Name -ceq 'AMX'){$result.AmxBytes+=$buffer.Bytes}
+        if($buffer.Cpu -and $buffer.Bytes -gt 0){
+            if($buffer.Kind -ceq 'model'){$result.CpuModel=$true}
+            if($buffer.Kind -ceq 'KV'){$result.CpuKv=$true}
+            if($buffer.Kind -ceq 'compute'){$result.CpuCompute=$true}
+        }
+    }
+    if($result.UnknownBufferCount -or $result.AcceleratorBufferCount){$result.Reason='NON_CPU_OR_UNKNOWN_BUFFER';return $result}
+    if(!$result.CpuModel -or !$result.CpuKv -or !$result.CpuCompute -or $result.AmxBytes -le 0){return $result}
+    $result.Status='CPU_AMX_BUFFERS_VERIFIED';$result.Reason='EXACT_BUFFER_RECONCILIATION_REQUIRED'
+    $result
+}
 function Get-AdaptiveRunnerLaunchEvidence {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$FreshLog,
         [ValidateSet('q8_0','q4_0')][string]$RequestedCache,$Probe)
@@ -37,7 +89,8 @@ function Get-AdaptiveRunnerLaunchEvidence {
     # probe, after confirmed idle. Do not trust old/server-config lines.
     $launches=@($FreshLog -split '\r?\n'|Where-Object {$_ -match 'msg="starting llama-server"'})
     $out=[ordered]@{Status='UNVERIFIED';LaunchCount=$launches.Count;RequestedCache=$RequestedCache
-        LaunchCache=$null;EffectiveKvCache=$null;FlashAttention=$null;LoadMode=$null;MMapEnabled=$null;MMapForced=$null;DraftTokens=$null;SpecType=$null;DraftState='UNVERIFIED';DraftCache=$null;DraftObservations=0;DraftGenerated=0L;DraftAccepted=0L}
+        LaunchCache=$null;EffectiveKvCache=$null;FlashAttention=$null;LoadMode=$null;MMapEnabled=$null;MMapForced=$null;DraftTokens=$null;SpecType=$null;DraftState='UNVERIFIED';DraftCache=$null;DraftObservations=0;DraftGenerated=0L;DraftAccepted=0L
+        CpuAmxEvidence=(Get-AdaptiveCpuAmxEvidence $FreshLog)}
     if ($launches.Count -ne 1) {return $out}
     $launch=$launches[0]
     $k=[regex]::Match($launch,'(?:^|\s)--cache-type-k\s+(q8_0|q4_0|f16)(?=\s|["]|$)')

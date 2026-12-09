@@ -127,3 +127,42 @@ foreach($mode in @('EXTERNAL_STANDARD','EXTERNAL_EAGLE3')){
     Assert-Equal (Test-AdaptiveDraftEvidence $p $ev 2) $false "$mode evidence tied to exact draft"
 }
 Write-Host 'External runner evidence controls passed.'
+
+# Pinned upstream AMX accounting discrepancy; synthetic log is not live CI evidence.
+$cpuAmxLog=@'
+time=x level=INFO msg="starting llama-server" cmd="llama-server -ngl 0 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on"
+load_tensors: CPU_Mapped model buffer size = 80.00 MiB
+load_tensors: AMX model buffer size = 51.31 MiB
+llama_kv_cache: CPU KV buffer size = 4.00 MiB
+llama_context: CPU compute buffer size = 23.00 MiB
+llama_kv_cache: type_k = 'q8_0', type_v = 'q8_0'
+llama_context: flash_attn = 1
+'@
+$cpuPlacement=@{Gpu=0;Context=2048}
+$cpuProfile=Get-AdaptiveRunnerLaunchEvidence $cpuAmxLog q8_0 -Probe $cpuPlacement
+Assert-Equal $cpuProfile.Status 'VERIFIED' 'CPU cache evidence'
+Assert-Equal $cpuProfile.CpuAmxEvidence.Status 'CPU_AMX_BUFFERS_VERIFIED' 'positive AMX evidence'
+Assert-Equal $cpuProfile.CpuAmxEvidence.AmxBytes 53802434 'same truncation as Go parser'
+$apiRunner=@{context_length=2048;size=166136379;size_vram=53802434}
+Assert-Equal (Get-AdaptiveEffectiveGpuBytes $apiRunner $cpuPlacement $cpuProfile) 0 'exact CPU AMX reconciliation'
+Assert-AdaptiveRunnerProfile $apiRunner $cpuPlacement -EffectiveProfile $cpuProfile
+$nl=[Environment]::NewLine
+foreach($invalidLog in @(
+    ($cpuAmxLog -replace '-ngl 0','-ngl 1'),
+    ($cpuAmxLog+$nl+'load_tensors: CUDA0 model buffer size = 1.00 MiB'),
+    ($cpuAmxLog+$nl+'load_tensors: UnknownBackend model buffer size = 1.00 MiB'),
+    ($cpuAmxLog+$nl+'load_tensors: offloaded 1/30 layers to GPU'),
+    ($cpuAmxLog -replace 'CPU compute buffer size = 23.00 MiB','CPU other buffer size = 23.00 MiB'),
+    ($cpuAmxLog+$nl+$cpuAmxLog))){
+    $badProfile=Get-AdaptiveRunnerLaunchEvidence $invalidLog q8_0 -Probe $cpuPlacement
+    Assert-Equal (Get-AdaptiveEffectiveGpuBytes $apiRunner $cpuPlacement $badProfile) 53802434 'no reconciliation without positive unambiguous CPU evidence'
+}
+$wrongBytes=@{}+$apiRunner;$wrongBytes.size_vram++
+Assert-Equal (Get-AdaptiveEffectiveGpuBytes $wrongBytes $cpuPlacement $cpuProfile) 53802435 'unexplained residual VRAM stays raw'
+Assert-Equal (Get-AdaptiveEffectiveGpuBytes $apiRunner $cpuPlacement $null) 53802434 'missing logs preserve strict gate'
+$gpuPlacement=@{Gpu=12;Context=2048}
+$gpuRejected=$false
+try{Assert-AdaptiveRunnerProfile $apiRunner $gpuPlacement -EffectiveProfile $cpuProfile}catch{$gpuRejected=$true}
+Assert-Equal $gpuRejected $true 'AMX-only cannot qualify as GPU'
+$repeated=$cpuAmxLog -replace 'load_tensors: AMX model buffer size = 51.31 MiB',('load_tensors: AMX model buffer size = 1.00 MiB'+$nl+'load_tensors: AMX model buffer size = 51.31 MiB')
+Assert-Equal (Get-AdaptiveCpuAmxEvidence $repeated).AmxBytes 53802434 'last component/backend/kind wins'

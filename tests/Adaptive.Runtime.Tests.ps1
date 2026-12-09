@@ -232,3 +232,55 @@ Assert-Equal $d.Samples.Count 1 'unverified response not counted'
 Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $false 'missing evidence never qualifies'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'missing observation safely unloaded'
 Write-Host 'Speculative runtime controls passed.'
+
+# Integration of fresh evidence into the actual runtime probe; raw API bytes
+# are not discarded, and a wrong byte count cannot create a sample.
+$p=New-AdaptiveProbe 'cpu-amx-fixture' 0 8 4096
+$script:loaded=$false;$script:events.Clear()
+$script:amxRaw=53802434
+$amxRequest={param($path,$body,$timeout,$deadline,$guard,$wallBudget=0)
+    $response=& $originalFixtureRequest $path $body $timeout $deadline $guard $wallBudget
+    if($path -ceq '/api/ps' -and $script:loaded){$response.Data.models[0].size_vram=$script:amxRaw}
+    $response
+}
+$amxLog=@'
+time=x level=INFO msg="starting llama-server" cmd="llama-server -ngl 0 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on"
+load_tensors: CPU_Mapped model buffer size = 80.00 MiB
+load_tensors: AMX model buffer size = 51.31 MiB
+llama_kv_cache: CPU KV buffer size = 4.00 MiB
+llama_context: CPU compute buffer size = 23.00 MiB
+llama_kv_cache: type_k = 'q8_0', type_v = 'q8_0'
+llama_context: flash_attn = 1
+'@
+$amxStart={param($candidate,$probe) 'fixture-cursor'}
+$amxVerify={param($candidate,$probe,$cursor) Get-AdaptiveRunnerLaunchEvidence $amxLog q8_0 -Probe $probe}
+$amxResult=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $amxRequest -FreeBytes $free -ProfileStart $amxStart -ProfileVerify $amxVerify
+Assert-Equal $amxResult.Status 'OK' 'verified CPU AMX probe'
+Assert-Equal $amxResult.RuntimeGpuBytes 0 'effective CPU allocation'
+Assert-Equal $amxResult.RuntimeReportedGpuBytes 53802434 'raw API allocation retained'
+Assert-Equal $amxResult.MemoryObservation.RunnerReportedGpuAllocationBytes 53802434 'raw memory telemetry retained'
+Assert-Equal $amxResult.MemoryObservation.GpuAccounting 'CPU_AMX_RECONCILED' 'explicit accounting method'
+$script:amxRaw++
+$script:events.Clear()
+$badAmx=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $amxRequest -FreeBytes $free -ProfileStart $amxStart -ProfileVerify $amxVerify
+Assert-Equal $badAmx.Status 'PROFILE_UNVERIFIED' 'unexplained bytes rejected'
+Assert-Equal $badAmx.Samples.Count 0 'no incorrect sample'
+Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,unload,CLEARED' 'safe cleanup after unreconciled bytes'
+
+# The auto-placement result cannot silently change from reconciled CPU to
+# reported GPU when fresh accounting evidence disappears between checks.
+$p=New-AdaptiveProbe 'auto-amx-fixture' -1 8 4096
+$script:amxRaw=53802434
+$script:events.Clear()
+$script:amxVerifyCalls=0
+$changingAmxVerify={param($candidate,$probe,$cursor)
+    $script:amxVerifyCalls++
+    if($script:amxVerifyCalls -eq 1){Get-AdaptiveRunnerLaunchEvidence $amxLog q8_0 -Probe $probe}
+    else{@{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true}}
+}
+$accountingFailed=$false
+try{Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $amxRequest -FreeBytes $free -ProfileStart $amxStart -ProfileVerify $changingAmxVerify|Out-Null}
+catch{$accountingFailed=$_.Exception.Message -ceq 'PROFILE: GPU accounting changed within probe.'}
+Assert-Equal $accountingFailed $true 'changed auto accounting fails closed'
+Assert-Equal $script:loaded $false 'accounting failure unloads owned runner'
+Write-Host 'CPU AMX reconciliation controls passed.'

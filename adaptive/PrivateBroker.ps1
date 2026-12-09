@@ -40,8 +40,8 @@ function Invoke-AdaptivePrivateBrokerFrame {
     $verifyRunner={
         param($allocation)
         if ($State.Owned) {
-            Assert-AdaptiveRunnerProfile $allocation $Probe $State.Allocation
             $effective=& $ProfileVerify $Candidate $Probe $State.Cursor
+            Assert-AdaptiveRunnerProfile $allocation $Probe $State.Allocation $effective
             if ($effective.Status -cne 'VERIFIED' -or $effective.EffectiveKvCache -cne $Cache -or $effective.FlashAttention -ne $true -or
                 ($null -ne $Probe.UseMMap -and ($effective.MMapEnabled -isnot [bool] -or $effective.MMapEnabled -ne $Probe.UseMMap)) -or
                 ($null -ne $Probe.DraftNumPredict -and !(Test-AdaptiveDraftEvidence $Probe $effective))) {throw 'BROKER: effective runner changed.'}
@@ -112,7 +112,7 @@ function Invoke-AdaptivePrivateBrokerFrame {
             $load=& $Request '/api/generate' $loadBody 180 $DeadlineUtc $guard
             if ($load.Data.done -ne $true){throw 'BROKER: load not acknowledged.'}
             $State.Allocation=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
-            Assert-AdaptiveRunnerProfile $State.Allocation $Probe
+            & $verifyRunner $State.Allocation
         }
         & $runner
         & $reserve

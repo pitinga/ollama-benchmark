@@ -48,10 +48,12 @@ if ($CrashRoot -or $CrashCampaign){
         Set-AdaptiveOwnershipJournal $workerStore OWNED_INTENT $workerCandidate $workerProbe -SessionNonce $workerSession.Nonce
         $workerPayload=@{model=$workerCandidate.Name;prompt='';options=(Get-AdaptiveRuntimeOptions $workerProbe $workerProbe.OutputTarget);stream=$false;keep_alive='5m'}
         if ('thinking' -cin @($workerSession.Show.capabilities)){$workerPayload.think=$false}
+        $workerCursor=New-AdaptiveLogCursor $workerSession
         $workerLoaded=Invoke-AdaptiveOwnedServerRequest $workerSession '/api/generate' $workerPayload 180 $workerDeadline
         if ($workerLoaded.Data.done -ne $true){throw 'REAL_CI: worker load not acknowledged.'}
         $workerRunner=Get-AdaptiveOwnedRunner (Invoke-AdaptiveOwnedServerRequest $workerSession '/api/ps' $null 15 $workerDeadline) $workerCandidate
-        Assert-AdaptiveRunnerProfile $workerRunner $workerProbe
+        $workerEffective=Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $workerSession $workerCursor) $workerIdentity.RuntimeProfile.RequestedKvCache -Probe $workerProbe
+        Assert-AdaptiveRunnerProfile $workerRunner $workerProbe -EffectiveProfile $workerEffective
         Write-AdaptiveOperationalEvent 'RUNNER_LOADED' @{Campaign=$workerStore.IdentityHash;Digest=$workerCandidate.Digest;Probe=$workerProbe.Id}
         # Record live runner process identities from the actual private job.
         # The controller waits on exact handles, not process names or reused PIDs.
@@ -309,9 +311,10 @@ try {
     $failureResult=Invoke-AdaptiveCheckpointedProbe $failureStore $failureCandidate $failureProbe $failureMeasure
     # Persist pre-failure evidence before enforcing the same real HTTP gate.
     $negativeDiagnostic=[ordered]@{Stage='NEGATIVE_GENERATION';ManifestDigest=$sibling.Digest;CpuOnly=$session.CpuOnly;Status=$failureResult.Status;Reason=$failureResult.Reason
-        MalformedRequests=$negativeRequests['Count'];RuntimeGpuBytes=$failureResult.RuntimeGpuBytes;RuntimeBytes=$failureResult.RuntimeBytes;Samples=@($failureResult.Samples).Count}
+        MalformedRequests=$negativeRequests['Count'];RuntimeGpuBytes=$failureResult.RuntimeGpuBytes;RuntimeReportedGpuBytes=$failureResult.RuntimeReportedGpuBytes;RuntimeBytes=$failureResult.RuntimeBytes;Samples=@($failureResult.Samples).Count
+        CpuAmxEvidence=$failureResult.EffectiveProfile.CpuAmxEvidence}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $negativeDiagnostic)
-    $negativeDiagnostic|ConvertTo-Json -Compress|Write-Host
+    $negativeDiagnostic|ConvertTo-Json -Compress -Depth 8|Write-Host
     if ($negativeRequests['Count'] -ne 1 -or $failureResult.Status -cne 'GENERATION_ERROR_DEFERRED' -or $failureResult.Reason -cne 'HTTP_ERROR: 400 from /api/generate' -or
         @($failureResult.Samples).Count -ne 0 -or (Get-AdaptiveContextDecision $failureProbe $failureResult).Prune -or
         @(Get-ChildItem -LiteralPath (Join-Path $failureStore.Directory 'probes') -Filter '*.json' -File).Count -or
@@ -322,7 +325,8 @@ try {
     Stop-AdaptiveOwnedServer $session;$session=$null
     if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: failed candidate server not offline.'}
     $failureEvidence=[ordered]@{FailedManifest=$sibling.Digest;Status=$failureResult.Status;Reason=$failureResult.Reason
-        CheckpointWritten=$false;Samples=0;MalformedRequests=$negativeRequests['Count'];CpuOnly=$true;OwnedRunnerCleared=$true;ServerStopped=$true;FollowingManifest=$manifest.Digest;FollowingValidSamples=0}
+        CheckpointWritten=$false;Samples=0;MalformedRequests=$negativeRequests['Count'];CpuOnly=$true;OwnedRunnerCleared=$true;ServerStopped=$true;FollowingManifest=$manifest.Digest;FollowingValidSamples=0
+        PlacementEvidence=$negativeDiagnostic}
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $failureEvidence) -Replace
     Write-Host 'REAL_CI: real HTTP 400 isolated; next independently reviewed candidate will measure.'
     $evidenceDir=Join-Path $root 'ci-storage-fixtures'
@@ -444,7 +448,7 @@ try {
     })
     $cacheResults.Add([ordered]@{Cache=$cache;Status=$result.Status;EffectiveCache=$result.EffectiveProfile.EffectiveKvCache
         EstimatedWorkloadRamBytes=$memory.EstimatedWorkloadRamBytes;ObservedSystemFreeRamDropBytes=$memory.ObservedSystemFreeRamDropBytes
-        RunnerAllocationBytes=$memory.RunnerAllocationBytes;RunnerGpuAllocationBytes=$memory.RunnerGpuAllocationBytes
+        RunnerAllocationBytes=$memory.RunnerAllocationBytes;RunnerGpuAllocationBytes=$memory.RunnerGpuAllocationBytes;RunnerReportedGpuAllocationBytes=$memory.RunnerReportedGpuAllocationBytes;GpuAccounting=$memory.GpuAccounting
         ValidSamples=@($result.Samples|Where-Object Status -ceq 'OK').Count;CheckpointReused=$true;ServerStopped=$true;StoreEntries=$storeEntries})
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-cache-transition.json') (Get-AdaptiveJsonBytes $cacheResults.ToArray()) -Replace
     Assert-AdaptivePrivateStoreTree $layout $manifest
