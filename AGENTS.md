@@ -2,6 +2,10 @@
 
 Read [HANDOFF.md](HANDOFF.md), current main, active PRs, current workflow definitions and the owner's global engineering policy in the private repository `pitinga/pitinga-development`, `docs/CI-DEVELOPMENT-CYCLES.md`, before making changes. If the private policy is not accessible, follow the rules below; do not assume other private access.
 
+## Mandatory durable handoff before responding (owner, 2026-12-09)
+
+Before **every user-facing substantive response** about this project, including status-only checks, failed/blocked/partial work, CI outcomes, decisions and completed work, persist the latest factual checkpoint to HANDOFF.md in the current authorized branch and verify the remote commit/readback. Do not defer this to the next turn or assume chat history survives. During long work, checkpoint material milestones and before any context-limit risk; progress notices alone are not durable evidence. Record reference SHA (not the self-referential commit SHA), branch, authorized scope, completed and pending work, decisions, tests and exact evidence, blockers, and the next concrete action. If a checkpoint already records the exact unchanged state, verify it remotely; do not make meaningless duplicate commits. Preserve historical evidence and canonical issue state. If a write is explicitly prohibited, access fails, or the authorized branch changes, state the blocker honestly and provide a compact recovery checkpoint in the response; never claim persistence. Documentation-only checkpoints must not trigger heavy CI or change release/merge authorization. Apply this rule even for read-only status inquiries unless the owner explicitly prohibits writes.
+
 ## PowerShell CSV convention (owner, 2026-12-08)
 
 Never use the obsolete `-NoTypeInformation` parameter in PowerShell scripts. CSV export already omits type information by default. Use `-IncludeTypeInformation` only when the output contract explicitly requires it. Remove obsolete occurrences during review rather than suppressing the warning; preserve existing CSV encoding, delimiter and schema.
