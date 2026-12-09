@@ -31,6 +31,10 @@ $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddM
 Assert-Equal ($script:requested -join ',') 'one:latest,two:latest' 'fair family budget'
 Assert-Equal $catalog.Candidates.Count 4 'unvisited tags retained'
 Assert-Equal $catalog.LicenseTexts.Count 1 'license stored only once per digest'
+Assert-Equal $catalog.ConfigCacheHits 1 'config deduplicated by exact digest'
+Assert-Equal $catalog.ConfigCacheBytes $cfg.Length 'bounded cache byte accounting'
+Assert-Equal $catalog.ThrottleLimit 1 'fixture callback stays serial'
+Assert-Equal $catalog.MetadataSweepComplete $false 'incomplete budget explicit'
 Assert-Equal $catalog.LicenseBlobBytes $fixtureLicenseBytes.Length 'deduplicated license metadata budget'
 Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'REMOTE_REVIEW_REQUIRED'}).Count) 2 'verified config candidates'
 Assert-Equal (@($catalog.Candidates|Where-Object {$_.Status -eq 'REMOTE_METADATA_REQUIRED'}).Count) 1 'budget unknown retained'
@@ -81,6 +85,12 @@ foreach($caps in @(@{capabilities=@('embedding')},@{capabilities='completion'},@
 $single=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c)}
 $bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {throw 'private url'} 
 Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_MANIFEST_UNAVAILABLE_OR_INVALID' 'manifest category without raw exception'
+Assert-Equal ($bad.Candidates[0].MetadataErrorSha256 -cmatch '^[a-f0-9]{64}$') $true 'safe hashed diagnostic'
+Assert-Equal ((ConvertTo-Json $bad -Depth 20) -match 'private url') $false 'raw exception absent'
+$noWeights=@{}+$manifest;$noWeights.HasLocalWeightLayer=$false
+$noLocal=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$noWeights}
+Assert-Equal $noLocal.Candidates[0].Status 'UNSUPPORTED_PROFILE' 'unknown local layer not labeled cloud'
+Assert-Equal $noLocal.Candidates[0].MetadataIssue 'NO_RECOGNIZED_LOCAL_WEIGHT_LAYER' 'locality diagnosis'
 $bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$manifest} -BlobFetcher {throw 'private url'}
 Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_CONFIG_FETCH_UNAVAILABLE_OR_INVALID' 'config category without raw exception'
 $script:requested.Clear()

@@ -244,3 +244,11 @@ Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt
 $hw.AvailableRamBytes=12GB;$remote.Quantization='Q5_K_M'
 Assert-Equal (New-AdaptiveStagingPlan $remote $rawManifest $receipt $hw $receipt.ContextBufferBytes).Status 'UNSUPPORTED_STAGING_MANIFEST' 'external Q5 not authorized by Q4 review'
 Write-Host 'External staging review controls passed.'
+
+# A lower-bound RAM rejection exposes operands without fetching weights.
+$ramFixture=@{Candidates=@(@{Name='fixture:large-q4_K_M';Family='fixture';Tag='large-q4_K_M';Status='REMOTE_REVIEW_REQUIRED';Digest=('a'*64);Quantization='Q4_K_M';SizeBytes=8GB})}
+$ramReview=New-AdaptiveAutomaticReviews $ramFixture ('b'*64) ([datetime]::UtcNow.AddSeconds(10)) 8GB -ManifestFetcher {throw 'unexpected network request'}
+Assert-Equal $ramReview.Outcomes[0].Status 'HARDWARE_INELIGIBLE' 'lower bound rejected'
+Assert-Equal $ramReview.Outcomes[0].RequiredRamBytes 9GB 'exact RAM operands'
+Assert-Equal $ramReview.Outcomes[0].DeficitBytes 1GB 'exact RAM deficit'
+Assert-Equal $ramReview.ManifestAttempts 0 'ineligible model no network'

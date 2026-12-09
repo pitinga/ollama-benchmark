@@ -343,19 +343,23 @@ function New-AdaptiveAutomaticReviews {
     $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
     foreach($item in $reviewOrder){
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1} | {2:N1} MiB | {3}" -f (Get-Date),$item.Name,($item.SizeBytes/1MB),$item.Quantization)
-        $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED'}
+        $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED';WeightQuantization=$item.Quantization
+            ModelBytes=$item.SizeBytes;TotalRamBytes=$TotalRamBytes;ReserveBytes=(Get-AdaptivePolicy).ReserveRamBytes;Context=2048}
         $rows.Add($row)
         if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
-        if ($item.SizeBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
+        if ($item.SizeBytes+$row.ReserveBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';$row.RequiredRamBytes=$item.SizeBytes+$row.ReserveBytes;$row.DeficitBytes=$row.RequiredRamBytes-$TotalRamBytes;$row.EstimateMethod='WEIGHTS_PLUS_RESERVE_LOWER_BOUND';continue}
         if ($attempts -ge $MaximumCandidates -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
         $attempts++
+        $reviewPhase='MANIFEST'
         try {
             & $guard
             $manifest=& $ManifestFetcher $item.Family $item.Tag $Deadline
             if ($manifest.Digest -cne $item.Digest -or $manifest.SizeBytes -ne $item.SizeBytes -or
                 (@($manifest.LicenseDigests|Sort-Object -Unique) -join ',') -cne (@($item.LicenseDigests|Sort-Object -Unique) -join ',')){$row.Status='REMOTE_MANIFEST_CHANGED';continue}
+            $reviewPhase='LICENSE'
             $license=Get-AdaptiveApprovedLicense $Catalog $manifest
             if (!$license){$row.Status='LICENSE_REVIEW_REQUIRED';continue}
+            $reviewPhase='MODEL_DESCRIPTOR'
             $model=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
             if ($model.Count -ne 1 -or $model[0].Bytes -lt 24){$row.Status='UNSUPPORTED_STAGING_MANIFEST';continue}
             $draft=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.draft'})
@@ -389,11 +393,16 @@ function New-AdaptiveAutomaticReviews {
             }
             if ($charge -gt $MaximumPrefixBytes-$charged){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
             $charged+=$charge
+            $reviewPhase='GGUF_PREFIX'
             $prefix=& $PrefixFetcher $item.Family $model[0] $Deadline $guard
             if ($prefix -isnot [byte[]] -or $prefix.Length -ne $charge){throw 'REVIEW: prefix length mismatch.'}
+            $reviewPhase='GGUF_GEOMETRY'
             $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $item
-            if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';continue}
-            if ($item.SizeBytes+$geometry.ContextBufferBytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
+            if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';$row.ReviewIssue='GGUF_GEOMETRY_UNVERIFIED';continue}
+            $row.ContextBufferBytes=$geometry.ContextBufferBytes;$row.Architecture=$geometry.Architecture
+            $row.RequiredRamBytes=$item.SizeBytes+$geometry.ContextBufferBytes+$row.ReserveBytes
+            $row.DeficitBytes=[math]::Max(0,$row.RequiredRamBytes-$TotalRamBytes);$row.EstimateMethod='VERIFIED_PREFIX_ESTIMATE_NO_VRAM_CREDIT'
+            if ($row.RequiredRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
             $pair=if(!$capabilityPending){Get-AdaptiveRemotePairEvidence $item $manifest $geometry}
             $approved=[ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
                 GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
@@ -401,7 +410,7 @@ function New-AdaptiveAutomaticReviews {
             if ($capabilityPending){$approved.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$approved.ConfigDigest=$item.ConfigDigest}
             $reviews.Add($approved)
             $row.Status=if($item.Quantization -ceq 'Q5_K_M'){'AUTO_REVIEWED_WAITING_Q4_EVIDENCE'}else{'AUTO_REVIEWED'}
-        } catch {$row.Status='REMOTE_METADATA_REQUIRED'} finally {
+        } catch {$row.Status='REMOTE_METADATA_REQUIRED';$row.ReviewIssue='REVIEW_'+$reviewPhase+'_FAILED';$row.ErrorType=$_.Exception.GetType().FullName;$row.ErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))} finally {
             Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1}: {2}" -f (Get-Date),$row.Name,$row.Status)
         }
     }

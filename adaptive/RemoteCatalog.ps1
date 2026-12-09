@@ -102,9 +102,10 @@ function ConvertFrom-AdaptiveRemoteConfig {
     $row.Locality='UNVERIFIED'
     $row.LicenseStatus='REVIEW_REQUIRED'
     $row.Status='REMOTE_METADATA_REQUIRED'
-    if ($data.remote_host -or $data.remote_model -or 'cloud' -cin $row.ConfigCapabilities -or !$Manifest.HasLocalWeightLayer) {
+    if ($data.remote_host -or $data.remote_model -or 'cloud' -cin $row.ConfigCapabilities) {
         $row.Status='EXCLUDED_REMOTE';return $row
     }
+    if (!$Manifest.HasLocalWeightLayer) {$row.Status='UNSUPPORTED_PROFILE';$row.MetadataIssue='NO_RECOGNIZED_LOCAL_WEIGHT_LAYER';return $row}
     if ($row.Quantization -and $row.Quantization -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {$row.Status='EXCLUDED_WEIGHT_QUANTIZATION';return $row}
     if ($row.TextGeneration -eq $false) {$row.Status='UNSUPPORTED_PROFILE';return $row}
     if ($data.model_format -and $data.model_format -cne 'gguf') {$row.Status='UNSUPPORTED_PROFILE';return $row}
@@ -171,9 +172,10 @@ function Get-AdaptiveAutomaticRemoteCatalog {
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
-        [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,5000)][int]$MaximumManifests=250,
+        [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,100000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
-        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted)
+        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
+        [ValidateRange(1,64)][int]$ThrottleLimit=16)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -196,7 +198,10 @@ function Get-AdaptiveRemoteCatalog {
     $families=@($families|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $byFamily[$_][0] $LegacyCompletionReview $priorAttemptSet}},@{Expression={$_}})
     Write-Host ("[{0:HH:mm:ss}] [METADATA] {1} tags; manifest budget: {2}" -f (Get-Date),$Discovery.Candidates.Count,$MaximumManifests)
     # Preserve every discovered row, including metadata not attempted.
+    $started=[datetime]::UtcNow
     $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{}
+    $configCache=@{};$configCacheBytes=0L;$configCacheHits=0
+    $work=[Collections.Generic.List[object]]::new()
     for($round=0;$round -lt $roundCount;$round++) {
         foreach($family in $families) {
             if ($round -ge $byFamily[$family].Count) {continue}
@@ -208,23 +213,98 @@ function Get-AdaptiveRemoteCatalog {
             $row.Installed=$false;$row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataAttempted=$false
             if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
             if ($SkipPriorAttempted -and $priorAttemptSet.Contains([string]$row.Name)){$row.MetadataIssue='PRIOR_BATCH_ATTEMPTED';$rows.Add($row);continue}
-            if ($attempts -ge $MaximumManifests -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)) {$rows.Add($row);continue}
+            $work.Add($row)
+        }
+    }
+    # Keep windows small even for full-catalog runs. Default network path
+    # uses isolated runspaces; injected fixture fetchers remain serial.
+    $parallel=($ThrottleLimit -gt 1 -and !$PSBoundParameters.ContainsKey('ManifestFetcher') -and !$PSBoundParameters.ContainsKey('BlobFetcher'))
+    $moduleRoot=$PSScriptRoot
+    $windowSize=if($parallel){$ThrottleLimit}else{1}
+    for($offset=0;$offset -lt $work.Count;$offset+=$windowSize){
+        $count=[math]::Min($windowSize,$work.Count-$offset)
+        $window=@($work.GetRange($offset,$count).ToArray())
+        $take=[math]::Min($count,$MaximumManifests-$attempts)
+        if($Deadline -le [datetime]::UtcNow.AddSeconds(1)){$take=0}
+        if($take -le 0){foreach($row in $window){$row.MetadataIssue='METADATA_BUDGET_DEFERRED';$rows.Add($row)};continue}
+        $requests=@($window|Select-Object -First $take)
+        $prefetched=@{}
+        if($parallel){
+            $results=@($requests|ForEach-Object -Parallel {
+                $ErrorActionPreference='Stop'
+                $root=$using:moduleRoot
+                $until=$using:Deadline
+                $item=$_
+                try{
+                    . (Join-Path $root 'Metadata.ps1')
+                    $manifest=Get-AdaptiveRegistryManifest $item.Family $item.Tag $until
+                    [ordered]@{Name=$item.Name;Manifest=$manifest;ErrorType=$null;ErrorHash=$null}
+                }catch{
+                    [ordered]@{Name=$item.Name;Manifest=$null;ErrorType=$_.Exception.GetType().FullName;ErrorHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))).ToLowerInvariant()}
+                }
+            } -ThrottleLimit $ThrottleLimit)
+            foreach($result in $results){$prefetched[$result.Name]=$result}
+            # Configs are immutable by digest; fetch at most one per window
+            # and never trust a cache entry until ConvertFrom validates it.
+            $blobRequests=@{}
+            foreach($item in $requests){
+                $m=$prefetched[$item.Name].Manifest
+                if(!$m -or !$m.HasLocalWeightLayer){continue}
+                $d=@($m.Descriptors|Where-Object {$_.Digest -ceq $m.ConfigDigest -and $_.MediaType -ceq 'application/vnd.docker.container.image.v1+json'})
+                if($d.Count -ne 1 -or $configCache.ContainsKey($m.ConfigDigest) -or $blobRequests.ContainsKey($m.ConfigDigest)){continue}
+                $blobRequests[$m.ConfigDigest]=[ordered]@{Family=$item.Family;Descriptor=$d[0]}
+            }
+            $blobs=@($blobRequests.Values|ForEach-Object -Parallel {
+                $ErrorActionPreference='Stop'
+                $root=$using:moduleRoot
+                $until=$using:Deadline
+                $request=$_
+                try{
+                    foreach($module in @('Metadata','Checkpoint','RemoteCatalog')){. (Join-Path $root "$module.ps1")}
+                    $bytes=Get-AdaptiveRegistryMetadataBlob $request.Family $request.Descriptor $until
+                    [ordered]@{Digest=$request.Descriptor.Digest;Bytes=$bytes}
+                }catch{[ordered]@{Digest=$request.Descriptor.Digest;Bytes=$null}}
+            } -ThrottleLimit $ThrottleLimit)
+            # The persistent per-call cache is bounded. This small window
+            # also keeps large simultaneous metadata buffers bounded.
+            $windowConfigs=@{}
+            foreach($blob in $blobs){
+                if($blob.Bytes -isnot [byte[]]){continue}
+                $windowConfigs[$blob.Digest]=$blob.Bytes
+                if($configCacheBytes+$blob.Bytes.Length -le 8MB -and !$configCache.ContainsKey($blob.Digest)){
+                    $configCache[$blob.Digest]=$blob.Bytes;$configCacheBytes+=$blob.Bytes.Length
+                }
+            }
+        }
+        $requestNames=@($requests|ForEach-Object {$_.Name})
+        foreach($row in $window){
+            if($row.Name -cnotin $requestNames){$row.MetadataIssue='METADATA_BUDGET_DEFERRED';$rows.Add($row);continue}
             $attempts++;$row.MetadataAttempted=$true
             Write-Host ("[{0:HH:mm:ss}] [METADATA] {1}/{2}: {3}" -f (Get-Date),$attempts,$MaximumManifests,$row.Name)
             $metadataPhase='MANIFEST'
             try {
-                $manifest=& $ManifestFetcher $row.Family $row.Tag $Deadline
+                if($parallel){
+                    $result=$prefetched[$row.Name]
+                    if(!$result -or !$result.Manifest){
+                        $row.MetadataErrorType=$result.ErrorType;$row.MetadataErrorSha256=$result.ErrorHash
+                        throw 'METADATA: parallel manifest request failed.'
+                    }
+                    $manifest=$result.Manifest
+                }else{$manifest=& $ManifestFetcher $row.Family $row.Tag $Deadline}
                 if (!(ConvertTo-AdaptiveDigest $manifest.Digest) -or $manifest.SizeBytes -le 0) {throw 'METADATA: invalid manifest evidence.'}
                 $row.Digest=$manifest.Digest;$row.SizeBytes=$manifest.SizeBytes
                 $row.ConfigDigest=$manifest.ConfigDigest;$row.LicenseDigests=@($manifest.LicenseDigests)
-                if (!$manifest.HasLocalWeightLayer) {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
+                if (!$manifest.HasLocalWeightLayer) {$row.Status='UNSUPPORTED_PROFILE';$row.MetadataIssue='NO_RECOGNIZED_LOCAL_WEIGHT_LAYER';$rows.Add($row);continue}
                 $metadataPhase='CONFIG_DESCRIPTOR'
                 $config=@($manifest.Descriptors|Where-Object {$_.Digest -ceq $manifest.ConfigDigest -and $_.MediaType -ceq 'application/vnd.docker.container.image.v1+json'})
                 if ($config.Count -ne 1) {throw 'METADATA: missing exact config descriptor.'}
                 $metadataPhase='CONFIG_FETCH'
-                $bytes=& $BlobFetcher $row.Family $config[0] $Deadline
+                if($configCache.ContainsKey($manifest.ConfigDigest)){$bytes=$configCache[$manifest.ConfigDigest];$configCacheHits++}
+                elseif($parallel -and $windowConfigs.ContainsKey($manifest.ConfigDigest)){$bytes=$windowConfigs[$manifest.ConfigDigest];$configCacheHits++}
+                else{$bytes=& $BlobFetcher $row.Family $config[0] $Deadline}
                 $metadataPhase='CONFIG_VALIDATE'
                 $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight
+                if(!$configCache.ContainsKey($manifest.ConfigDigest) -and $configCacheBytes+$bytes.Length -le 8MB){$configCache[$manifest.ConfigDigest]=$bytes;$configCacheBytes+=$bytes.Length}
                 if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
                     $metadataPhase='LICENSE_FETCH'
                     $licenses=[Collections.Generic.List[object]]::new()
@@ -244,6 +324,7 @@ function Get-AdaptiveRemoteCatalog {
                 }
             } catch {
                 $row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataIssue='REGISTRY_'+$metadataPhase+'_UNAVAILABLE_OR_INVALID'
+                if(!$row.MetadataErrorType){$row.MetadataErrorType=$_.Exception.GetType().FullName;$row.MetadataErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))}
             } finally {
                 Write-Host ("[{0:HH:mm:ss}] [METADATA] {1}: {2} {3}" -f (Get-Date),$row.Name,$row.Status,$row.MetadataIssue)
             }
@@ -252,7 +333,9 @@ function Get-AdaptiveRemoteCatalog {
     }
     [ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion=$OllamaVersion
         DiscoveryCoverage=$Discovery.Coverage;Coverage='OBSERVED_REMOTE_METADATA_ONLY';DiscoveredTags=$rows.Count
-        ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})}
+        ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})
+        ThrottleLimit=if($parallel){$ThrottleLimit}else{1};ElapsedSeconds=([datetime]::UtcNow-$started).TotalSeconds;ConfigCacheBytes=$configCacheBytes;ConfigCacheHits=$configCacheHits
+        MetadataSweepComplete=($attempts -eq $work.Count -and !@($rows|Where-Object {$_.Status -ceq 'REMOTE_METADATA_REQUIRED'}).Count)}
 }
 function Read-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Sha256,[Parameter(Mandatory)][string]$OllamaVersion)

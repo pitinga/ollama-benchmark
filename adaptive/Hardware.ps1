@@ -12,7 +12,9 @@ function Get-AdaptiveHardwareAdmission {
         if ($null -eq $Hardware.$field -or [long]$Hardware.$field -lt 0) { throw "Missing or invalid hardware field: $field" }
     }
     if ($Hardware.AvailableRamBytes -gt $Hardware.TotalRamBytes -or $ContextBufferBytes -lt 0 -or $AdditionalDiskBytes -lt -1) { throw 'Invalid memory inventory or allocation estimate.' }
-    $result = [ordered]@{Status='METADATA_REQUIRED';RequiredRamBytes=$null;DownloadBytes=$null;DedicatedCreditBytes=0;EstimatedOnly=$true}
+    $result = [ordered]@{Status='METADATA_REQUIRED';RequiredRamBytes=$null;DownloadBytes=$null;DedicatedCreditBytes=0;EstimatedOnly=$true
+        ModelBytes=$Candidate.SizeBytes;ContextBufferBytes=$ContextBufferBytes;ReserveBytes=$p.ReserveRamBytes
+        TotalRamBytes=$Hardware.TotalRamBytes;AvailableRamBytes=$Hardware.AvailableRamBytes;RequiredWithReserveBytes=$null;TotalDeficitBytes=$null;AvailableDeficitBytes=$null}
     if ($Candidate.Locality -ne 'LOCAL_VERIFIED' -or $Candidate.TextGeneration -ne $true -or $null -eq $Candidate.SizeBytes -or $Candidate.SizeBytes -le 0) { return $result }
     if ($Candidate.Digest -cnotmatch '^(sha256:)?[a-f0-9]{64}$') { return $result }
     if ($null -eq $Candidate.Installed -or $Candidate.Installed -isnot [bool]) { return $result }
@@ -25,6 +27,9 @@ function Get-AdaptiveHardwareAdmission {
         $result.DedicatedCreditBytes = [long][math]::Min([double]$Candidate.SizeBytes,[double]$Hardware.DedicatedFreeBytes)
     }
     $result.RequiredRamBytes = [long]$Candidate.SizeBytes - $result.DedicatedCreditBytes + $ContextBufferBytes
+    $result.RequiredWithReserveBytes=$result.RequiredRamBytes+$p.ReserveRamBytes
+    $result.TotalDeficitBytes=[math]::Max(0,$result.RequiredWithReserveBytes-$Hardware.TotalRamBytes)
+    $result.AvailableDeficitBytes=[math]::Max(0,$result.RequiredWithReserveBytes-$Hardware.AvailableRamBytes)
     if ($result.RequiredRamBytes + $p.ReserveRamBytes -gt $Hardware.TotalRamBytes) { $result.Status='HARDWARE_INELIGIBLE'; return $result }
     if ($Hardware.AvailableRamBytes -lt $p.ReserveRamBytes -or $result.RequiredRamBytes + $p.ReserveRamBytes -gt $Hardware.AvailableRamBytes) { $result.Status='RAM_ADMISSION_DEFERRED'; return $result }
     $needed=if ($AdditionalDiskBytes -ge 0) {$AdditionalDiskBytes}else{$result.DownloadBytes}
