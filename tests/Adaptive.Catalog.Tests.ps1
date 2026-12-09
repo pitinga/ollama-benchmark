@@ -62,3 +62,21 @@ try {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
 Write-Host "$script:Checks catalog assertions passed."
+
+# A hosting link does not establish the actual author; reject collection
+# paths such as /collections/google even when the owner sounds familiar.
+$sourceLinks=@(Get-OfficialLibrarySourceLinks @('https://huggingface.co/Qwen/new-model','https://huggingface.co/collections/google','https://huggingface.co/datasets/IBM/example','https://github.com/ibm-granite/new-model','https://evil.invalid/IBM/model','https://huggingface.co/Qwen/new-model?token=fixture','https://huggingface.co/Qwen/new-model'))
+Assert-Equal $sourceLinks.Count 2 'direct upstream links only'
+$sourceDiscovery=Get-OfficialLibraryDiscovery -CollectSourceHints -FetchLinks {
+    param($Url,$Timeout)
+    switch($Url){
+        'https://ollama.com/library' {'/library/new-family'}
+        'https://ollama.com/library/new-family/tags' {'/library/new-family:2b'}
+        'https://ollama.com/library/new-family' {'https://huggingface.co/Qwen/new-model';'https://huggingface.co/collections/google'}
+        default {throw 'unexpected source page'}
+    }
+}
+Assert-Equal $sourceDiscovery.FamilySourceHints['new-family'].Status 'LINK_HINTS_ONLY' 'new family dynamically records link'
+Assert-Equal $sourceDiscovery.SourceHintFamilyPagesParsed 1 'separate source page coverage'
+Assert-Equal $sourceDiscovery.FamilySourceHints['new-family'].Links.Count 1 'collection not a model link'
+Assert-Equal $sourceDiscovery.Candidates[0].Status 'METADATA_REQUIRED' 'link does not authorize metadata or model'

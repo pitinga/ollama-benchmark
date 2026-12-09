@@ -144,3 +144,43 @@ try{
         Assert-Equal $empty.Writes 0 'empty cache counters'
     }
 }finally{if(Test-Path -LiteralPath $cacheRoot){Remove-Item -LiteralPath $cacheRoot -Recurse -Force}}
+
+# Frozen standalone sweep: first batch resolves one family, next batch
+# resolves the remaining tags, and the aggregate retains the first result.
+$twoTags=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='OBSERVED_PAGES_ONLY';Candidates=@(
+    @{Name='one:latest';Family='one';Tag='latest'},@{Name='two:latest';Family='two';Tag='latest'})}
+$fetchCount=[Collections.Generic.List[string]]::new()
+$sweepFetcher={param($family,$tag,$until);$fetchCount.Add($family);$manifest}
+$sweepBlob={param($family,$desc,$until);if($desc.Digest -ceq $cd){return ,$cfg};return ,$fixtureLicenseBytes}
+$firstSweep=Get-AdaptiveRemoteCatalog $twoTags '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $sweepFetcher -BlobFetcher $sweepBlob
+$firstSweep=Merge-AdaptiveCatalogSweep $firstSweep $null ('c'*64) ''
+Assert-Equal $firstSweep.SweepResolvedTags 1 'first sweep incomplete'
+$nextSweep=Get-AdaptiveRemoteCatalog $twoTags '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $sweepFetcher -BlobFetcher $sweepBlob -PriorAttemptedNames @(Get-AdaptiveResolvedSweepNames $firstSweep) -SkipPriorAttempted
+$nextSweep=Merge-AdaptiveCatalogSweep $nextSweep $firstSweep ('c'*64) ('d'*64)
+Assert-Equal ($fetchCount -join ',') 'one,two' 'resolved manifest not queried again'
+Assert-Equal $nextSweep.SweepResolvedTags 2 'cumulative coverage'
+Assert-Equal $nextSweep.SweepManifestAttempts 2 'cumulative requests'
+Assert-Equal $nextSweep.MetadataSweepComplete $true 'complete observed tags'
+Assert-Equal $nextSweep.LicenseTexts.Count 1 'license union deduplicates'
+$nextSweep=Set-AdaptiveCatalogSelectionEvidence $nextSweep $null ''
+Assert-Equal $nextSweep.DistinctManifestDigests 1 'cumulative aliases'
+Assert-Equal $nextSweep.ManifestAliasGroups[0].Names.Count 2 'both aliases retained'
+Assert-Equal $nextSweep.SelectionCounts.SELECTION_REVIEW_REQUIRED 2 'unknown developer visible'
+Assert-Equal $nextSweep.FamilySummary.Count 2 'per-family inventory'
+Assert-Throws {Merge-AdaptiveCatalogSweep $nextSweep $firstSweep ('e'*64) ('d'*64)} 'different discovery cannot resume'
+
+# A persistent failure cannot starve unvisited tags on a small budget.
+$script:retrySweepNames=[Collections.Generic.List[string]]::new()
+$retryFetcher={param($family,$tag,$until);$script:retrySweepNames.Add($family);if($family -ceq 'one'){throw 'fixture unavailable'};$manifest}
+$failureSweep=Get-AdaptiveRemoteCatalog $twoTags '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $retryFetcher -BlobFetcher $sweepBlob
+$failureSweep=Merge-AdaptiveCatalogSweep $failureSweep $null ('f'*64) ''
+Assert-Equal $failureSweep.SweepResolvedTags 0 'failure not resolved'
+$attemptCounts=@{}
+foreach($row in $failureSweep.Candidates){$attemptCounts[$row.Name]=$row.SweepAttempts}
+$fairSweep=Get-AdaptiveRemoteCatalog $twoTags '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $retryFetcher -BlobFetcher $sweepBlob -PriorSweepAttempts $attemptCounts
+$fairSweep=Merge-AdaptiveCatalogSweep $fairSweep $failureSweep ('f'*64) ('a'*64)
+Assert-Equal ($script:retrySweepNames -join ',') 'one,two' 'unvisited before retry'
+Assert-Equal ($fairSweep.Candidates|Where-Object Name -ceq 'one:latest').MetadataIssue 'REGISTRY_MANIFEST_UNAVAILABLE_OR_INVALID' 'last failure retained'
+Assert-Equal ($fairSweep.Candidates|Where-Object Name -ceq 'one:latest').SweepAttempts 1 'attempt count preserved'
+Assert-Equal $fairSweep.SweepResolvedTags 1 'successful second row retained'
+Assert-Equal $fairSweep.MetadataSweepComplete $false 'failure prevents complete coverage'

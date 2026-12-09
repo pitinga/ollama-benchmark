@@ -51,6 +51,19 @@ $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMi
 Assert-Equal $review.Reviews.Count 1 'auto review produced'
 Assert-Equal $review.Reviews[0].GeometryVerified $true 'bounded geometry accepted'
 Assert-Equal $review.Reviews[0].ModelBlobDigest ('b'*64) 'pinned layer'
+$selectionCatalog=@{SelectionPolicy='REVIEWED_SOURCE_V1';Candidates=@($candidate);LicenseTexts=$catalog.LicenseTexts}
+$selectionBlocked=New-AdaptiveAutomaticReviews $selectionCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -ManifestFetcher {throw 'unexpected manifest'} -PrefixFetcher {throw 'unexpected prefix'}
+Assert-Equal $selectionBlocked.Outcomes[0].Status 'SELECTION_REVIEW_REQUIRED' 'unknown source before expensive review'
+Assert-Equal $selectionBlocked.ManifestAttempts 0 'no manifest review request'
+Assert-Equal $selectionBlocked.PrefixBytesCharged 0 'no prefix bytes charged'
+$sourceReceipt=[ordered]@{Method='EXPLICIT_REVIEWED_MODEL_SOURCE_V1';Name=$candidate.Name;ManifestDigest=$candidate.Digest;ActualDeveloper='Alibaba / Qwen';BaseDeveloper=$null;Distributor='Hugging Face';Specialties=@('CODING','REASONING');SourceRevision=('https://huggingface.co/Qwen/example/blob/'+('1'*40)+'/README.md');SourceSha256=('2'*64);SourceReviewed=$true}
+$candidate.SelectionEvidence=$sourceReceipt;$candidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sourceReceipt)
+$selectionAllowed=New-AdaptiveAutomaticReviews $selectionCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -ManifestFetcher {$manifest} -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $selectionAllowed.Reviews.Count 1 'reviewed coding source continues through normal geometry and license gates'
+$sourceReceipt.ManifestDigest='0'*64
+$selectionStale=New-AdaptiveAutomaticReviews $selectionCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -ManifestFetcher {throw 'unexpected manifest'} -PrefixFetcher {throw 'unexpected prefix'}
+Assert-Equal $selectionStale.ManifestAttempts 0 'stale receipt refused before metadata request'
+$null=$candidate.Remove('SelectionEvidence');$null=$candidate.Remove('SelectionEvidenceSha256')
 $unknownLicenseCatalog=@{Candidates=@($candidate);LicenseTexts=@{}}
 $unknownReview=New-AdaptiveAutomaticReviews $unknownLicenseCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {$manifest} -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}
 Assert-Equal $unknownReview.Reviews.Count 1 'missing license text does not exclude valid geometry'

@@ -72,13 +72,21 @@ function New-AdaptivePrivateQueue {
                 if ($review -and (Test-AdaptiveReviewedStageCapability $item $review) -and $review.GeometryVerified -eq $true -and
                     (Test-AdaptiveLicenseReviewAdmission $digest $licenses $review)) {
                     $status=if($item.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}
-                    if ($status -cin @('PENDING','WAITING_Q4_EVIDENCE') -and !$digests.Add($digest)) {$status='DUPLICATE_DIGEST'}
                 }
             }
         }
+        $selection=$null
+        if($Catalog.SelectionPolicy -ceq 'REVIEWED_SOURCE_V1' -and $item.Status -ceq 'REMOTE_REVIEW_REQUIRED'){
+            $selection=Get-AdaptiveModelSelectionDecision $item
+            if($selection.Status -cne 'SELECTION_CANDIDATE' -and $status -cne 'EXCLUDED_LICENSE'){
+                $status=$selection.Status
+                # A blocked alias must not reserve the digest of an approved alias.
+            }
+        }
+        if($status -cin @('PENDING','WAITING_Q4_EVIDENCE') -and !$digests.Add($digest)){$status='DUPLICATE_DIGEST'}
         $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
             Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
-            Candidate=$item;Review=$review;ReviewStatus=$reviewOutcomes[[string]$item.Name];Attempted=$false;EverAttempted=$false;Quality=$null;StorageStatus=$null})
+            Candidate=$item;Review=$review;SelectionDecision=$selection;ReviewStatus=$reviewOutcomes[[string]$item.Name];Attempted=$false;EverAttempted=$false;Quality=$null;StorageStatus=$null})
     }
     # Unknown review digests cannot silently authorize a future catalog.
     foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}

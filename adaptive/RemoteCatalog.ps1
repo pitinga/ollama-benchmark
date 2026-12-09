@@ -274,7 +274,7 @@ function Get-AdaptiveRemoteCatalog {
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,100000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
         [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
-        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory)
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -317,6 +317,14 @@ function Get-AdaptiveRemoteCatalog {
             if ($SkipPriorAttempted -and $priorAttemptSet.Contains([string]$row.Name)){$row.MetadataIssue='PRIOR_BATCH_ATTEMPTED';$rows.Add($row);continue}
             $work.Add($row)
         }
+    }
+    # A frozen independent sweep tries previously unseen rows before
+    # retrying failures, then least-attempted rows first. Stable sort keeps
+    # the original family-fair order among rows with equal attempt counts.
+    if($PriorSweepAttempts){
+        $prioritized=[Collections.Generic.List[object]]::new()
+        foreach($item in @($work.ToArray()|Sort-Object -Stable @{Expression={[long]$PriorSweepAttempts[$_.Name]}})){$prioritized.Add($item)}
+        $work=$prioritized
     }
     # Keep windows small even for full-catalog runs. Default network path
     # uses isolated runspaces; injected fixture fetchers remain serial.
@@ -465,6 +473,8 @@ function Get-AdaptiveRemoteCatalog {
     foreach($group in @($rows|Group-Object -Property {$_.Status}|Sort-Object Name)){$statusCounts[$group.Name]=$group.Count}
     [ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion=$OllamaVersion
         DiscoveryCoverage=$Discovery.Coverage;Coverage='OBSERVED_REMOTE_METADATA_ONLY';DiscoveredTags=$rows.Count
+        FamilySourceHints=$Discovery.FamilySourceHints;SourceHintFamilyPagesParsed=$Discovery.SourceHintFamilyPagesParsed
+        MetadataFinishedUtc=[datetime]::UtcNow.ToString('o')
         ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})
         ThrottleLimit=if($parallel){$ThrottleLimit}else{1};ElapsedSeconds=([datetime]::UtcNow-$started).TotalSeconds;ConfigCacheBytes=$configCacheBytes;ConfigCacheHits=$configCacheHits
         DistinctManifestDigests=$digestGroups.Count;ManifestAliasGroups=@($aliases|Sort-Object {$_.Digest})
@@ -473,6 +483,126 @@ function Get-AdaptiveRemoteCatalog {
         StatusCounts=$statusCounts
         MetadataSweepComplete=($attempts -eq $work.Count -and !@($rows|Where-Object {$_.Status -ceq 'REMOTE_METADATA_REQUIRED'}).Count)}
 }
+# The independent sweep retains all rows and recomputes aggregate metrics.
+# Technical metadata coverage and reviewed-source admission are distinct.
+function Update-AdaptiveCatalogInventory {
+    param($Catalog)
+    $status=[ordered]@{};$selection=[ordered]@{};$families=[Collections.Generic.List[object]]::new()
+    foreach($group in @($Catalog.Candidates|Group-Object {$_.Status}|Sort-Object Name)){$status[$group.Name]=$group.Count}
+    foreach($row in $Catalog.Candidates){
+        $decision=Get-AdaptiveModelSelectionDecision $row
+        $row.SelectionStatus=$decision.Status;$row.SelectionReason=$decision.Reason
+        $selection[$decision.Status]=1+[int]$selection[$decision.Status]
+    }
+    foreach($group in @($Catalog.Candidates|Group-Object {$_.Family}|Sort-Object Name)){
+        $counts=[ordered]@{};$quantizations=[ordered]@{}
+        foreach($row in $group.Group){
+            $counts[$row.SelectionStatus]=1+[int]$counts[$row.SelectionStatus]
+            $q=if($row.Quantization){[string]$row.Quantization}else{'UNKNOWN'}
+            $quantizations[$q]=1+[int]$quantizations[$q]
+        }
+        $families.Add([ordered]@{Family=$group.Name;Tags=$group.Count;SelectionCounts=$counts;QuantizationCounts=$quantizations
+            SourceHints=if($Catalog.FamilySourceHints){$Catalog.FamilySourceHints[$group.Name]}else{$null}})
+    }
+    $digestGroups=@($Catalog.Candidates|Where-Object {ConvertTo-AdaptiveDigest $_.Digest}|Group-Object {$_.Digest})
+    $Catalog.DistinctManifestDigests=$digestGroups.Count
+    $Catalog.ManifestAliasGroups=@(foreach($group in @($digestGroups|Sort-Object Name)){if($group.Count -gt 1){
+        $names=@($group.Group|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){1}else{0}}},{$_.Name}|ForEach-Object {$_.Name})
+        [ordered]@{Digest=$group.Name;Names=$names;PreferredDisplayName=$names[0]}
+    }})
+    $Catalog.DiscoveredTags=@($Catalog.Candidates).Count
+    $Catalog.StatusCounts=$status;$Catalog.SelectionCounts=$selection;$Catalog.FamilySummary=$families.ToArray()
+    $Catalog
+}
+function Get-AdaptiveResolvedSweepNames {
+    param($Catalog)
+    foreach($row in $Catalog.Candidates){
+        if($row.Status -ceq 'EXCLUDED_REMOTE' -and !$row.MetadataAttempted){$row.Name;continue}
+        if($row.MetadataAttempted -eq $true -and (ConvertTo-AdaptiveDigest $row.Digest) -and !$row.LicenseMetadataIssue -and
+            $row.Status -cin @('REMOTE_REVIEW_REQUIRED','EXCLUDED_REMOTE','UNSUPPORTED_PROFILE','EXCLUDED_WEIGHT_QUANTIZATION','EXCLUDED_VERSION_REQUIREMENT')){$row.Name}
+    }
+}
+function Merge-AdaptiveCatalogSweep {
+    param($Current,$Previous,[string]$DiscoverySha256,[string]$PreviousSha256)
+    if($DiscoverySha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'CATALOG: invalid sweep discovery identity.'}
+    $Current.DiscoverySnapshotSha256=$DiscoverySha256
+    $Current.SweepManifestAttempts=[long]$Current.ManifestAttempts
+    $Current.SweepBatches=1
+    foreach($row in $Current.Candidates){$row.SweepAttempts=if($row.MetadataAttempted){1L}else{0L}}
+    if($Previous){
+        if($PreviousSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Previous.DiscoverySnapshotSha256 -cne $DiscoverySha256 -or
+            $Previous.OllamaVersion -cne $Current.OllamaVersion -or $Previous.SweepBatches -lt 1 -or $Previous.SweepManifestAttempts -lt 0 -or
+            @($Previous.Candidates).Count -ne @($Current.Candidates).Count){throw 'CATALOG: incompatible resumed sweep.'}
+        $resolved=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($name in @(Get-AdaptiveResolvedSweepNames $Previous)){$null=$resolved.Add($name)}
+        $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach($row in $Previous.Candidates){$old.Add([string]$row.Name,$row)}
+        $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $merged=[Collections.Generic.List[object]]::new()
+        foreach($row in $Current.Candidates){
+            if(!$seen.Add($row.Name) -or !$old.ContainsKey($row.Name) -or $old[$row.Name].Family -cne $row.Family -or $old[$row.Name].Tag -cne $row.Tag){throw 'CATALOG: sweep inventory changed.'}
+            if($row.MetadataIssue -ceq 'PRIOR_BATCH_ATTEMPTED'){
+                if(!$resolved.Contains($row.Name) -or $row.MetadataAttempted){throw 'CATALOG: unresolved row cannot be reused.'}
+                $merged.Add($old[$row.Name])
+            }elseif($resolved.Contains($row.Name) -and $row.Status -cne 'EXCLUDED_REMOTE'){
+                throw 'CATALOG: resolved row unexpectedly re-requested.'
+            }elseif(!$row.MetadataAttempted -and $row.Status -ceq 'REMOTE_METADATA_REQUIRED' -and [long]$old[$row.Name].SweepAttempts -gt 0){
+                # Preserve the latest actual failure instead of replacing it
+                # with a generic budget deferral for a non-requested row.
+                $merged.Add($old[$row.Name])
+            }else{
+                $row.SweepAttempts+=[long]$old[$row.Name].SweepAttempts
+                $merged.Add($row)
+            }
+        }
+        $Current.Candidates=$merged.ToArray()
+        # All license texts are immutable digest-addressed. Revalidate each
+        # previous entry before union. The per-batch network cap is unchanged.
+        $texts=[ordered]@{};$total=0L
+        foreach($map in @($Previous.LicenseTexts,$Current.LicenseTexts)){
+            foreach($key in $map.Keys){
+                $value=$map[$key]
+                if($key -cnotmatch '^[a-f0-9]{64}$' -or $value -isnot [string]){throw 'CATALOG: invalid license cache record.'}
+                $bytes=[Text.Encoding]::UTF8.GetBytes($value)
+                if($bytes.Length -gt 256KB -or (Get-AdaptiveSha256 $bytes) -cne $key){throw 'CATALOG: license cache identity mismatch.'}
+                if($texts.Contains($key)){continue}
+                $total+=$bytes.Length
+                if($total -gt 32MB){throw 'CATALOG: cumulative license evidence exceeds budget.'}
+                $texts[$key]=$value
+            }
+        }
+        $Current.LicenseTexts=$texts;$Current.LicenseBlobBytes=$total
+        $Current.SweepManifestAttempts+=[long]$Previous.SweepManifestAttempts
+        $Current.SweepBatches=1+[long]$Previous.SweepBatches
+        $Current.ParentCatalogSha256=$PreviousSha256
+    }
+    $Current.SweepResolvedTags=@(Get-AdaptiveResolvedSweepNames $Current).Count
+    $Current.MetadataSweepComplete=($Current.SweepResolvedTags -eq @($Current.Candidates).Count -and @($Current.Candidates).Count -gt 0)
+    $Current.SweepCoverage=if($Current.MetadataSweepComplete){'COMPLETE_OBSERVED_TAGS'}else{'PARTIAL_OBSERVED_TAGS'}
+    $Current
+}
+function Set-AdaptiveCatalogSelectionEvidence {
+    param($Catalog,$EvidenceDocument,[string]$EvidenceSha256,[switch]$EnforceReviewedSelection)
+    $Catalog.SelectionPolicy=if($EnforceReviewedSelection){'REVIEWED_SOURCE_V1'}else{'OBSERVE_REVIEWED_SOURCE_V1'}
+    $Catalog.SelectionEvidenceDocumentSha256=$EvidenceSha256
+    $index=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    if($EvidenceDocument){
+        if($EvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $EvidenceDocument.Schema -ne 1 -or $EvidenceDocument.Reviews -isnot [Collections.IList]){throw 'CATALOG: invalid selection evidence document.'}
+        foreach($entry in $EvidenceDocument.Reviews){
+            if($entry -isnot [Collections.IDictionary] -or $entry.Name -cnotmatch '^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*$'){throw 'CATALOG: invalid selection evidence name.'}
+            $index.Add([string]$entry.Name,$entry)
+        }
+    }
+    foreach($row in $Catalog.Candidates){
+        # Never inherit a receipt for a mutable tag without rechecking digest.
+        $null=$row.Remove('SelectionEvidence');$null=$row.Remove('SelectionEvidenceSha256')
+        if($index.ContainsKey($row.Name)){
+            $e=$index[$row.Name]
+            $row.SelectionEvidence=$e;$row.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)
+        }
+    }
+    Update-AdaptiveCatalogInventory $Catalog
+}
 function Read-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Sha256,[Parameter(Mandatory)][string]$OllamaVersion)
     if ($Sha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'CATALOG: invalid remote snapshot digest.'}
@@ -480,7 +610,7 @@ function Read-AdaptiveRemoteCatalog {
     if ($file.Length -gt 64MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'CATALOG: remote snapshot exceeds budget or is a link.'}
     $bytes=[IO.File]::ReadAllBytes($file.FullName)
     if ((Get-AdaptiveSha256 $bytes) -cne $Sha256) {throw 'CATALOG: remote snapshot digest mismatch.'}
-    $data=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)|ConvertFrom-Json -AsHashtable
+    $data=ConvertFrom-AdaptiveJson ([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
     if ($data.SchemaVersion -ne 1 -or $data.Method -cne 'official-remote-metadata-v1' -or $data.OllamaVersion -cne $OllamaVersion -or
         $data.Candidates -isnot [Collections.IList]) {throw 'CATALOG: incompatible remote snapshot.'}
     $data

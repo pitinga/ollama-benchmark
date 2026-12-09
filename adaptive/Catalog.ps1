@@ -32,6 +32,25 @@ function Get-OfficialLibraryTags {
     }
     foreach ($tag in $names) { $tag }
 }
+# Only direct upstream repository links are collected. Organization pages,
+# collections, datasets, spaces and arbitrary URL hosts are not model-card
+# evidence. Links remain hints, never approval or actual author identity.
+function Get-OfficialLibrarySourceLinks {
+    param([string[]]$Hrefs)
+    $links=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach($href in $Hrefs){
+        $uri=$null
+        if(![uri]::TryCreate($href,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -cne 'https' -or
+            !$uri.IsDefaultPort -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsoluteUri.Length -gt 512){continue}
+        if($uri.Host -cnotin @('huggingface.co','github.com')){continue}
+        if($uri.AbsolutePath -cnotmatch '^/(?<owner>[A-Za-z0-9_.-]+)/(?<repo>[A-Za-z0-9_.-]+)(?:/(?:tree|blob)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)?/?$'){continue}
+        if($Matches.owner -iin @('collections','datasets','spaces','docs','models','organizations','api','blog','settings','login','join','explore','topics','marketplace','features') -or
+            $uri.AbsolutePath -match '/\.\.?/'){continue}
+        $null=$links.Add($uri.AbsoluteUri.TrimEnd('/'))
+        if($links.Count -ge 32){break}
+    }
+    foreach($link in $links){$link}
+}
 function Get-OfficialLibraryDiscovery {
     param(
         [datetime]$Deadline = [datetime]::UtcNow.AddMinutes(20),
@@ -42,7 +61,7 @@ function Get-OfficialLibraryDiscovery {
             $response = Invoke-WebRequest -Uri $Url -TimeoutSec $Timeout -MaximumRedirection 0 -ErrorAction Stop
             @($response.Links | ForEach-Object { $_.href })
         },
-        [ValidateRange(1,64)][int]$ThrottleLimit=16
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,[switch]$CollectSourceHints
     )
     $started = [datetime]::UtcNow
     Write-Host ("[{0:HH:mm:ss}] [DISCOVERY] Reading official Ollama library" -f (Get-Date))
@@ -122,6 +141,34 @@ function Get-OfficialLibraryDiscovery {
         }
         $visited++
     }
+    # Keep provenance I/O distinct from tag coverage. Only the standalone
+    # sweep opts into the extra family-page requests in this transition.
+    $sourceHints=[ordered]@{};$sourcePageResults=@{}
+    if($CollectSourceHints){
+        if($PSBoundParameters.ContainsKey('FetchLinks') -or $ThrottleLimit -eq 1){
+            foreach($family in $families){
+                $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
+                if($remaining -lt 1){break}
+                try{$sourcePageResults[$family]=@(& $FetchLinks "$source/$family" ([int][math]::Min(30,[math]::Floor($remaining))))}catch{}
+            }
+        }else{
+            $sourcePages=@($families|ForEach-Object -Parallel {
+                $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$family=$_;$until=$using:Deadline
+                $remaining=($until-[datetime]::UtcNow).TotalSeconds
+                if($remaining -lt 1){return}
+                try{
+                    $response=Invoke-WebRequest -Uri "https://ollama.com/library/$family" -TimeoutSec ([int][math]::Min(30,[math]::Floor($remaining))) -MaximumRedirection 0 -ErrorAction Stop
+                    [ordered]@{Family=$family;Links=@($response.Links|ForEach-Object {$_.href})}
+                }catch{}
+            } -ThrottleLimit $ThrottleLimit)
+            foreach($page in $sourcePages){$sourcePageResults[$page.Family]=$page.Links}
+        }
+    }
+    foreach($family in $families){
+        $links=@(Get-OfficialLibrarySourceLinks (@($byPage[$family].Links)+@($sourcePageResults[$family])))
+        $sourceHints[$family]=[ordered]@{Status=if($links.Count){'LINK_HINTS_ONLY'}else{'SOURCE_UNKNOWN'};Links=$links
+            FamilyPageFetched=$sourcePageResults.ContainsKey($family)}
+    }
     Write-Host ("[{0:HH:mm:ss}] [DISCOVERY] Finished: {1}/{2} pages, {3} tags, {4} issues" -f (Get-Date),$visited,$families.Count,$rows.Count,$issues.Count)
     [ordered]@{
         SchemaVersion = 1; Source = $source; Method = 'official-html-links-v1'
@@ -130,6 +177,7 @@ function Get-OfficialLibraryDiscovery {
         Coverage = if ($issues.Count) {'PARTIAL'} else {'OBSERVED_PAGES_ONLY'}
         FamiliesDiscovered = $families.Count; FamilyPagesParsed = $visited
         TagsDiscovered = $rows.Count; Issues = $issues.ToArray(); Candidates = $rows.ToArray()
+        FamilySourceHints=$sourceHints;SourceHintFamilyPagesParsed=$sourcePageResults.Count
         ThrottleLimit=if($PSBoundParameters.ContainsKey('FetchLinks')){1}else{$ThrottleLimit}
         ElapsedSeconds=([datetime]::UtcNow-$started).TotalSeconds
     }

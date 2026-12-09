@@ -365,3 +365,39 @@ try {
     Assert-Throws {Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review} 'tampered authorization refused'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'
+
+# Selection is independent of legal permission, quantization, geometry and
+# source hosting. The explicit mode may not trust a stale status or base name.
+function Set-SelectionFixture($Candidate,$Actual,$Labels,$Base='Google'){
+    $receipt=[ordered]@{Method='EXPLICIT_REVIEWED_MODEL_SOURCE_V1';Name=$Candidate.Name;ManifestDigest=$Candidate.Digest
+        ActualDeveloper=$Actual;BaseDeveloper=$Base;Distributor='Hugging Face';Specialties=@($Labels)
+        SourceRevision=('https://huggingface.co/example/model/blob/'+('1'*40)+'/README.md');SourceSha256=('2'*64);SourceReviewed=$true}
+    $Candidate.SelectionEvidence=$receipt;$Candidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt)
+}
+$general=Candidate new-family 2b ('1'*64) 2
+Set-SelectionFixture $general 'IBM' @('GENERAL','VISION')
+$coding=Candidate other-family 2b ('2'*64) 2 'Q2_K'
+Set-SelectionFixture $coding 'DeepSeek' @('CODING','REASONING')
+$specialist=Candidate specialist 2b ('3'*64) 2
+Set-SelectionFixture $specialist 'Google' @('EMBEDDING')
+$derivative=Candidate derivative 2b ('4'*64) 2
+Set-SelectionFixture $derivative 'Unapproved Developer' @('CODING') 'Meta'
+$unknownSource=Candidate unknown-source 2b ('5'*64) 2
+$invalidSource=Candidate invalid-source 2b ('6'*64) 2
+Set-SelectionFixture $invalidSource 'Meta' @('GENERAL')
+$invalidSource.SelectionEvidenceSha256='0'*64
+$missingSpecialty=Candidate missing-specialty 2b ('7'*64) 2
+Set-SelectionFixture $missingSpecialty 'Microsoft' @()
+$blockedAlias=Candidate new-family 1b ('1'*64) 2
+$selected=@($general,$coding,$specialist,$derivative,$unknownSource,$invalidSource,$missingSpecialty,$blockedAlias)
+$selectionCatalog=@{SelectionPolicy='REVIEWED_SOURCE_V1';Candidates=$selected}
+$selectionReviews=@{Schema=1;Reviews=@($selected|Where-Object {$_.Name -cne $blockedAlias.Name}|ForEach-Object {Review $_.Digest})}
+$selectedNodes=New-AdaptivePrivateQueue $selectionCatalog $selectionReviews
+Assert-Equal ($selectedNodes|Where-Object Name -ceq $general.Name).Status 'PENDING' 'general plus vision'
+Assert-Equal ($selectedNodes|Where-Object Name -ceq $coding.Name).Status 'PENDING' 'coding plus reasoning Q2 independently'
+Assert-Equal ($selectedNodes|Where-Object Name -ceq $specialist.Name).Status 'EXCLUDED_SPECIALTY' 'specialist only excluded'
+Assert-Equal ($selectedNodes|Where-Object Name -ceq $derivative.Name).Status 'EXCLUDED_DEVELOPER' 'base developer not actual developer'
+foreach($candidate in @($unknownSource,$invalidSource,$missingSpecialty,$blockedAlias)){
+    Assert-Equal ($selectedNodes|Where-Object Name -ceq $candidate.Name).Status 'SELECTION_REVIEW_REQUIRED' 'unknown or invalid source retained outside queue'
+}
+Assert-Equal (@(Get-AdaptiveApprovedDevelopers).Count) 15 'exact approved organizations'

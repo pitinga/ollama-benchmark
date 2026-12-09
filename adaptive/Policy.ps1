@@ -31,6 +31,46 @@ function Get-AdaptivePolicy {
         HistoricalRoot = 'ollama-benchmark-overnight'
     }
 }
+# CAT-02. The developer policy is a list of organizations, never a list
+# of model families. A base model or distributor is not the actual author.
+function Get-AdaptiveApprovedDevelopers {
+    @('IBM','DeepSeek','Alibaba / Qwen','Microsoft','Google','Meta','Mistral AI','OpenAI','NVIDIA','Hugging Face',
+        'Allen Institute for AI (Ai2)','Databricks','Moonshot AI','Agentica','BigCode')
+}
+function Get-AdaptiveModelSelectionDecision {
+    param($Candidate)
+    $result=[ordered]@{Status='SELECTION_REVIEW_REQUIRED';Reason='SOURCE_REVIEW_MISSING';ActualDeveloper=$null;BaseDeveloper=$null
+        Distributor=$null;Specialties=@();SourceRevision=$null;Confidence='UNVERIFIED'}
+    $e=$Candidate.SelectionEvidence
+    if(!$e){return $result}
+    $result.Reason='SOURCE_REVIEW_INVALID'
+    if($e -isnot [Collections.IDictionary] -or $Candidate.Digest -cnotmatch '^[a-f0-9]{64}$' -or
+        $Candidate.SelectionEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $Candidate.SelectionEvidenceSha256 -or
+        $e.Method -cne 'EXPLICIT_REVIEWED_MODEL_SOURCE_V1' -or $e.Name -cne $Candidate.Name -or $e.ManifestDigest -cne $Candidate.Digest -or
+        $e.SourceReviewed -isnot [bool] -or !$e.SourceReviewed -or $e.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $e.SourceRevision -isnot [string] -or $e.SourceRevision.Length -gt 512 -or
+        $e.SourceRevision -cnotmatch '^https://(?:huggingface\.co|github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:tree|blob)/[a-f0-9]{40}(?:/[A-Za-z0-9_./-]+)?$' -or
+        $e.SourceRevision -match '/\.\.?/' -or $e.Specialties -isnot [Collections.IList]){return $result}
+    foreach($field in @('ActualDeveloper','BaseDeveloper','Distributor')){
+        if($null -ne $e[$field] -and ($e[$field] -isnot [string] -or $e[$field] -cnotmatch '^[A-Za-z0-9][A-Za-z0-9 ._()/&+-]{0,127}$')){return $result}
+    }
+    $labels=@('GENERAL','CODING','REASONING','VISION','EMBEDDING','RERANKING','AUDIO','IMAGE','VIDEO','TRANSLATION','MATH','SAFETY','OTHER')
+    if(@($e.Specialties|Where-Object {$_ -isnot [string] -or $_ -cnotin $labels}).Count){return $result}
+    $result.ActualDeveloper=$e.ActualDeveloper;$result.BaseDeveloper=$e.BaseDeveloper;$result.Distributor=$e.Distributor
+    $result.Specialties=@($e.Specialties|Sort-Object -CaseSensitive -Unique)
+    $result.SourceRevision=$e.SourceRevision;$result.Confidence='EXPLICIT_REVIEW_RECEIPT'
+    # Receipt is a reviewer assertion bound to the catalog, not an automatic
+    # independent validation of the upstream source or of the model weights.
+    if(!$e.ActualDeveloper){$result.Reason='ACTUAL_DEVELOPER_UNKNOWN';return $result}
+    if($e.ActualDeveloper -cnotin (Get-AdaptiveApprovedDevelopers)){$result.Status='EXCLUDED_DEVELOPER';$result.Reason='DEVELOPER_OUTSIDE_APPROVED_LIST';return $result}
+    if(!$result.Specialties.Count){$result.Reason='SPECIALTY_UNKNOWN';return $result}
+    if('GENERAL' -cnotin $result.Specialties -and 'CODING' -cnotin $result.Specialties){
+        $result.Status='EXCLUDED_SPECIALTY';$result.Reason='GENERAL_OR_CODING_NOT_REVIEWED';return $result
+    }
+    $result.Status='SELECTION_CANDIDATE';$result.Reason='REVIEWED_DEVELOPER_AND_SCOPE'
+    $result
+}
 # Owner-approved personal/local/free-use policy. Only reviewed exact license
 # digests may be added here. No actual restrictive digest has been verified
 # against the intended use yet. Do not populate this table from keywords.

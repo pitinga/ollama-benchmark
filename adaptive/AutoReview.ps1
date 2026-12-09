@@ -386,6 +386,11 @@ function New-AdaptiveAutomaticReviews {
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED';WeightQuantization=$item.Quantization
             ModelBytes=$item.SizeBytes;TotalRamBytes=$TotalRamBytes;ReserveBytes=(Get-AdaptivePolicy).ReserveRamBytes;Context=2048}
         $rows.Add($row)
+        if($Catalog.SelectionPolicy -ceq 'REVIEWED_SOURCE_V1'){
+            $selection=Get-AdaptiveModelSelectionDecision $item
+            $row.SelectionStatus=$selection.Status;$row.SelectionReason=$selection.Reason
+            if($selection.Status -cne 'SELECTION_CANDIDATE'){$row.Status=$selection.Status;continue}
+        }
         if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
         if ($item.SizeBytes+$row.ReserveBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';$row.RequiredRamBytes=$item.SizeBytes+$row.ReserveBytes;$row.DeficitBytes=$row.RequiredRamBytes-$TotalRamBytes;$row.EstimateMethod='WEIGHTS_PLUS_RESERVE_LOWER_BOUND';continue}
         if ($attempts -ge $MaximumCandidates -or $Deadline -le [datetime]::UtcNow.AddSeconds(1)){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
