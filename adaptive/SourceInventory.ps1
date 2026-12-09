@@ -11,7 +11,10 @@ function Get-AdaptiveHuggingFaceSourceBytes {
     param([string]$Repository,[ValidateSet('metadata','card')][string]$Kind,[string]$Revision,[datetime]$Deadline)
     if(!(Test-AdaptiveHuggingFaceRepositoryId $Repository)){throw 'SOURCE: invalid repository identity.'}
     if($Kind -ceq 'metadata'){
-        $url="https://huggingface.co/api/models/${Repository}?blobs=true"
+        if($Revision){
+            if($Revision -cnotmatch '^[a-f0-9]{40}$'){throw 'SOURCE: invalid metadata revision.'}
+            $url="https://huggingface.co/api/models/$Repository/revision/${Revision}?blobs=true"
+        }else{$url="https://huggingface.co/api/models/${Repository}?blobs=true"}
     }else{
         if($Revision -cnotmatch '^[a-f0-9]{40}$'){throw 'SOURCE: immutable card revision required.'}
         $url="https://huggingface.co/$Repository/raw/$Revision/README.md"
@@ -43,7 +46,7 @@ function Get-AdaptiveHuggingFaceSourceBytes {
 function Get-AdaptiveUpstreamSourceObservation {
     param([string]$Repository,[datetime]$Deadline,[scriptblock]$Fetcher={
         param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until
-    })
+    },[string]$PinnedRevision)
     $row=[ordered]@{Repository=$Repository;Status='SOURCE_METADATA_FAILED';Confidence='UNVERIFIED';ActualDeveloper=$null;Specialties=@()
         RepositoryOwner=$null;ReportedAuthor=$null;BaseModels=@();BaseModelRelation=$null;PipelineTag=$null;Tags=@()
         Revision=$null;MetadataSha256=$null;MetadataBase64=$null;SourceRevision=$null;SourceSha256=$null;ModelCardBase64=$null
@@ -53,14 +56,14 @@ function Get-AdaptiveUpstreamSourceObservation {
     try{
         if(!(Test-AdaptiveHuggingFaceRepositoryId $Repository)){throw 'SOURCE: invalid repository identity.'}
         if($Deadline -le [datetime]::UtcNow){throw 'SOURCE: deadline reached.'}
-        $bytes=& $Fetcher $Repository 'metadata' '' $Deadline
+        $bytes=& $Fetcher $Repository 'metadata' $PinnedRevision $Deadline
         if($bytes -isnot [byte[]] -or !$bytes.Length -or $bytes.Length -gt 128KB){throw 'SOURCE: invalid metadata bytes.'}
         $data=ConvertFrom-AdaptiveJson ([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
         if($data -isnot [Collections.IDictionary] -or
             (($data.id -isnot [string] -or $data.id -cne $Repository) -and ($data.modelId -isnot [string] -or $data.modelId -cne $Repository)) -or
             ($null -ne $data.id -and ($data.id -isnot [string] -or $data.id -cne $Repository)) -or
             ($null -ne $data.modelId -and ($data.modelId -isnot [string] -or $data.modelId -cne $Repository)) -or
-            $data.sha -isnot [string] -or $data.sha -cnotmatch '^[a-f0-9]{40}$' -or
+            $data.sha -isnot [string] -or $data.sha -cnotmatch '^[a-f0-9]{40}$' -or ($PinnedRevision -and $data.sha -cne $PinnedRevision) -or
             ($null -ne $data.private -and ($data.private -isnot [bool] -or $data.private))){throw 'SOURCE: invalid public repository or revision.'}
         $row.MetadataSha256=Get-AdaptiveSha256 $bytes;$row.MetadataBase64=[Convert]::ToBase64String($bytes)
         $row.RepositoryOwner=$Repository.Split('/')[0]
@@ -206,4 +209,91 @@ function Get-AdaptiveUpstreamSourceInventory {
         StatusCounts=@($rows|Group-Object Status|Sort-Object Name|ForEach-Object {[ordered]@{Status=$_.Name;Count=$_.Count}})
         VariantModelLayerMatches=@(Get-AdaptiveSourceWeightMatches $Catalog $rows)
         ActualDeveloperVerifiedCount=0;Scope='PUBLIC_SOURCE_OBSERVATION_AND_EXACT_MODEL_LAYER_MATCHES_NOT_AUTHORSHIP_PROOF'}
+}
+
+# Reviewed sources, not a family/name allowlist. Expand by reviewing exact
+# official revisions. A repository name or author field alone never grants
+# admission. Exact first-party LFS bytes can bind previously reviewed
+# publication to any discovered variant; registry bootstrap is separately
+# pinned to the already-reviewed exact manifest and config.
+function Get-AdaptiveReviewedSourceClaims {
+    @(
+        [ordered]@{Repository='HuggingFaceTB/SmolLM2-135M-Instruct';Revision='8065371cb317383b7a3ea72b72ab5affe24bd30f'
+            ActualDeveloper='Hugging Face';BaseDeveloper='Hugging Face';Specialties=@('GENERAL','REASONING')
+            Binding='REVIEWED_REGISTRY_BOOTSTRAP_V1';CardMarker='We developed the instruct version through supervised fine-tuning'
+            ReviewBasis='Official model card training and multi-task usage; official Ollama variant references the HF SmolLM2 collection and its exact pinned manifest/config.'},
+        [ordered]@{Repository='Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF';Revision='ebb2015119c907b064c512bf053e945850b5875f'
+            ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Specialties=@('CODING','REASONING')
+            Binding='EXACT_FIRST_PARTY_GGUF_V1';CardMarker='instruction-tuned 0.5B Qwen2.5-Coder model in the GGUF Format'
+            ReviewBasis='Official Qwen GGUF publication, explicit coding model and base model; admit only exact LFS hash and size at this revision.'}
+    )
+}
+function Set-AdaptiveAutomaticReviewedSelection {
+    param($Catalog,[datetime]$Deadline,
+        [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
+        $Claims=(Get-AdaptiveReviewedSourceClaims))
+    $reviewed=[Collections.Generic.List[object]]::new()
+    $observations=[Collections.Generic.List[object]]::new()
+    $conflicts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $index=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $seed=Get-AdaptiveKnownBootstrapReview
+    $eligible=@($Catalog.Candidates|Where-Object {$_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and !$_.DraftConfig})
+    foreach($claim in $Claims){
+        if($Deadline -le [datetime]::UtcNow){break}
+        if($claim.ActualDeveloper -cnotin (Get-AdaptiveApprovedDevelopers) -or $claim.Revision -cnotmatch '^[a-f0-9]{40}$' -or
+            !(Test-AdaptiveHuggingFaceRepositoryId $claim.Repository) -or !$claim.CardMarker){continue}
+        $targets=@()
+        if($claim.Binding -ceq 'REVIEWED_REGISTRY_BOOTSTRAP_V1'){
+            $targets=@($eligible|Where-Object {$_.Name -ceq $seed.Name -and $_.Digest -ceq $seed.ManifestDigest -and $_.ConfigDigest -ceq $seed.ConfigDigest})
+            if(!$targets.Count){continue}
+            $source=[ordered]@{Repository=$claim.Repository;Revision=$claim.Revision;Status='SOURCE_REVIEW_FAILED';SourceSha256=$null;ModelCardBase64=$null}
+            try{
+                $bytes=& $Fetcher $claim.Repository 'card' $claim.Revision $Deadline
+                if($bytes -isnot [byte[]] -or !$bytes.Length -or $bytes.Length -gt 128KB){throw 'SOURCE: invalid reviewed card bytes.'}
+                $source.ModelCardBase64=[Convert]::ToBase64String($bytes);$source.SourceSha256=Get-AdaptiveSha256 $bytes
+                $source.Status='MODEL_CARD_COLLECTED_REVIEW_REQUIRED'
+            }catch{$source.ErrorType=$_.Exception.GetType().FullName}
+        }elseif($claim.Binding -ceq 'EXACT_FIRST_PARTY_GGUF_V1'){
+            if(!@($eligible|Where-Object {@($_.ModelWeightDescriptors).Count -eq 1}).Count){continue}
+            $source=Get-AdaptiveUpstreamSourceObservation $claim.Repository $Deadline $Fetcher -PinnedRevision $claim.Revision
+            if($source.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED'){
+                $matches=@(Get-AdaptiveSourceWeightMatches @{Candidates=$eligible} @($source))
+                $targetKeys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach($match in $matches){$null=$targetKeys.Add("$($match.Name)|$($match.ManifestDigest)")}
+                $targets=@($eligible|Where-Object {$targetKeys.Contains("$($_.Name)|$($_.Digest)")})
+            }
+        }else{continue}
+        $source.ReviewedClaimSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $claim)
+        $source.ClaimApplication='NOT_VERIFIED';$source.MatchedVariants=0
+        $observations.Add($source)
+        if($source.Status -cne 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED' -or $source.Revision -cne $claim.Revision -or !$source.ModelCardBase64){continue}
+        try{
+            $raw=[Convert]::FromBase64String($source.ModelCardBase64)
+            if((Get-AdaptiveSha256 $raw) -cne $source.SourceSha256){continue}
+            $card=[Text.UTF8Encoding]::new($false,$true).GetString($raw)
+            if(!$card.Contains([string]$claim.CardMarker,[StringComparison]::Ordinal)){continue}
+        }catch{continue}
+        $source.ClaimApplication='PINNED_CARD_MARKER_VERIFIED';$source.MatchedVariants=$targets.Count
+        foreach($target in $targets){
+            $receipt=[ordered]@{Method='EXPLICIT_REVIEWED_MODEL_SOURCE_V1';Name=$target.Name;ManifestDigest=$target.Digest
+                ActualDeveloper=$claim.ActualDeveloper;BaseDeveloper=$claim.BaseDeveloper;Distributor='Ollama'
+                Specialties=@($claim.Specialties);SourceRevision="https://huggingface.co/$($claim.Repository)/blob/$($claim.Revision)/README.md"
+                SourceSha256=$source.SourceSha256;SourceReviewed=$true;BindingMethod=$claim.Binding
+                SourceMetadataSha256=$source.MetadataSha256;ReviewedClaimSha256=$source.ReviewedClaimSha256;ReviewBasis=$claim.ReviewBasis}
+            if($index.ContainsKey($target.Name)){
+                if($index[$target.Name].ActualDeveloper -cne $receipt.ActualDeveloper -or
+                    ($index[$target.Name].Specialties -join ',') -cne ($receipt.Specialties -join ',')){$null=$conflicts.Add($target.Name)}
+            }else{$index.Add($target.Name,$receipt)}
+        }
+    }
+    foreach($key in @($index.Keys|Sort-Object -CaseSensitive)){if(!$conflicts.Contains($key)){$reviewed.Add($index[$key])}}
+    $document=[ordered]@{Schema=1;Reviews=$reviewed.ToArray()}
+    $sha=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $document)
+    $Catalog=Set-AdaptiveCatalogSelectionEvidence $Catalog $document $sha -EnforceReviewedSelection
+    $Catalog.AutomaticSelectionEvidenceSha256=$sha
+    $Catalog.SelectionEvidenceDocumentSha256=''
+    $Catalog.SourceReviewObservations=$observations.ToArray()
+    $Catalog.SourceReviewConflicts=@($conflicts|Sort-Object -CaseSensitive)
+    $Catalog.ReviewedSourceClaimCount=@($Claims).Count
+    $Catalog
 }

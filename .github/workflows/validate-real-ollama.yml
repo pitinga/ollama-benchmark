@@ -166,6 +166,11 @@ jobs:
           $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
           $profiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
           if (!$profiles.Count){throw 'E2E: zero recorded profiles.'}
+          $queueIdentity=Get-Content -LiteralPath (Join-Path $queues[0].DirectoryName 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
+          if($queueIdentity.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'E2E: automatic strict selection not enforced.'}
+          foreach($row in @($queue.Candidates|Where-Object {$_.AttemptedThisRun -or @($_.Profiles).Count})){
+            if($row.SelectionDecision.Status -cne 'SELECTION_CANDIDATE'){throw 'E2E: attempted model without verified selection receipt.'}
+          }
           $cpuMemory=[Collections.Generic.List[object]]::new()
           $validSamples=0
           foreach($profile in $profiles){

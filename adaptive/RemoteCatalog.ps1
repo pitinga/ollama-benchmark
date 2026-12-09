@@ -267,7 +267,12 @@ function Get-AdaptiveAutomaticRemoteCatalog {
         $inputDiscovery.Coverage='OBSERVED_PAGES_PLUS_REVIEWED_BOOTSTRAP'
         Write-Host '[METADATA] Adding independently reviewed bootstrap tag absent from observed pages.'
     }
-    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory
+    # Reserve a bounded slice of the existing metadata budget for reviewed
+    # source evidence. Unknowns stay visible but cannot enter GGUF review.
+    $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
+    $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(25.0,[math]::Max(0.0,$remaining/4)))
+    $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory
+    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
@@ -642,4 +647,44 @@ function Merge-AdaptiveRemoteCatalog {
     }
     [ordered]@{SchemaVersion=1;Method='installed-and-remote-observation-v1';Coverage='INSTALLED_PLUS_REMOTE_OBSERVATION_ONLY'
         RemoteSnapshotSha256=$RemoteSha256;RemoteDiscoveryCoverage=$Remote.DiscoveryCoverage;Candidates=@($all.ToArray()|Sort-Object {$_.Name})}
+}
+
+# CAT-07: a flat row for every observed tag, including failed, deferred
+# and excluded rows. JSON remains the authoritative full evidence record.
+function Export-AdaptiveCatalogCsv {
+    param($Catalog,[string]$Path,[string]$CatalogSha256)
+    if($CatalogSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'CATALOG: invalid CSV identity.'}
+    $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $rows=@(foreach($row in @($Catalog.Candidates|Sort-Object {$_.Name})){
+        if($row.Name -cnotmatch '^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or !$names.Add($row.Name)){throw 'CATALOG: invalid or duplicate CSV tag.'}
+        $decision=Get-AdaptiveModelSelectionDecision $row
+        [pscustomobject][ordered]@{CatalogSha256=$CatalogSha256;Name=$row.Name;Family=$row.Family;Tag=$row.Tag
+            ManifestDigest=$row.Digest;ConfigDigest=$row.ConfigDigest;ModelWeightDigests=(@($row.ModelWeightDescriptors|ForEach-Object {$_.Digest}) -join ';')
+            LicenseDigests=(@($row.LicenseDigests) -join ';');SizeBytes=$row.SizeBytes;ParametersB=$row.ParametersB;Quantization=$row.Quantization
+            MetadataStatus=$row.Status;MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue;SweepAttempts=$row.SweepAttempts
+            SelectionStatus=$decision.Status;SelectionReason=$decision.Reason;ActualDeveloper=$decision.ActualDeveloper
+            Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision}
+    })
+    if(!$rows.Count -or $rows.Count -ne $Catalog.DiscoveredTags){throw 'CATALOG: CSV count mismatch.'}
+    # Defend against spreadsheet formula interpretation without modifying
+    # exact identities in the authoritative JSON.
+    foreach($row in $rows){
+        foreach($property in $row.PSObject.Properties){
+            if($property.Value -is [string] -and $property.Value -match '^[\s]*[=+\-@]'){$property.Value="'"+$property.Value}
+        }
+    }
+    $lines=@($rows|ConvertTo-Csv)
+    $parsed=@($lines|ConvertFrom-Csv)
+    if($parsed.Count -ne $rows.Count -or @($parsed|Where-Object {$_.CatalogSha256 -cne $CatalogSha256}).Count -or
+        (($parsed.Name -join ';') -cne ($rows.Name -join ';'))){throw 'CATALOG: CSV round-trip mismatch.'}
+    $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($lines -join [Environment]::NewLine)+[Environment]::NewLine)
+    if($bytes.Length -gt 32MB){throw 'CATALOG: CSV exceeds budget.'}
+    $file=Assert-AdaptiveStagePath $Path -MayNotExist
+    $sha=Get-AdaptiveSha256 $bytes
+    if(![IO.File]::Exists($file)){
+        if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($file)).AvailableFreeSpace-$bytes.Length -lt (Get-AdaptivePolicy).ReportDiskReserveBytes){throw 'CATALOG: CSV disk reserve.'}
+        Write-AdaptiveAtomicBytes $file $bytes
+    }
+    if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $sha){throw 'CATALOG: immutable CSV changed.'}
+    [ordered]@{Path=$file;Sha256=$sha;Rows=$rows.Count;CatalogSha256=$CatalogSha256}
 }

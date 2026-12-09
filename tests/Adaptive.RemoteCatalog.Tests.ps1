@@ -197,3 +197,21 @@ $weightCatalog=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.A
 Assert-Equal $weightCatalog.Candidates[0].ModelWeightDescriptors.Count 1 'model weight descriptor exported'
 Assert-Equal $weightCatalog.Candidates[0].ModelWeightDescriptors[0].Digest ('7'*64) 'weight digest from manifest'
 Assert-Equal $weightCatalog.Candidates[0].ModelWeightDescriptors[0].Bytes 1GB 'weight bytes exact'
+
+# CAT-07 all observed tags, even an incomplete metadata row, survive CSV.
+$reportRoot=Join-Path ([IO.Path]::GetTempPath()) ('catalog-csv-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($reportRoot)
+    $exportCatalog=Update-AdaptiveCatalogInventory @{Candidates=@(
+        @{Name='one:latest';Family='one';Tag='latest';Status='REMOTE_REVIEW_REQUIRED';Digest=('a'*64);SizeBytes=2GB},
+        @{Name='two:latest';Family='two';Tag='latest';Status='REMOTE_METADATA_REQUIRED';MetadataIssue='BUDGET_DEFERRED'})}
+    if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($reportRoot)).AvailableFreeSpace -gt (Get-AdaptivePolicy).ReportDiskReserveBytes+1MB){
+        $csvPath=Join-Path $reportRoot 'catalog.csv'
+        $csv=Export-AdaptiveCatalogCsv $exportCatalog $csvPath ('a'*64)
+        Assert-Equal $csv.Rows 2 'all observed tags exported'
+        Assert-Equal (@(Import-Csv -LiteralPath $csvPath|Where-Object MetadataStatus -ceq 'REMOTE_METADATA_REQUIRED').Count) 1 'unresolved row retained'
+        Assert-Equal (Export-AdaptiveCatalogCsv $exportCatalog $csvPath ('a'*64)).Sha256 $csv.Sha256 'immutable export repeat'
+        [IO.File]::AppendAllText($csvPath,'tampered')
+        Assert-Throws {Export-AdaptiveCatalogCsv $exportCatalog $csvPath ('a'*64)} 'tampered CSV refused'
+    }
+}finally{if(Test-Path -LiteralPath $reportRoot){Remove-Item -LiteralPath $reportRoot -Recurse -Force}}

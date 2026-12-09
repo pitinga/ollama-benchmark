@@ -4,9 +4,9 @@ param([Parameter(Mandatory)][string]$OllamaVersion,[ValidateRange(1,60)][int]$Mi
     [ValidateRange(1,100000)][int]$MaximumManifests=100000,[ValidateRange(1,64)][int]$ThrottleLimit=16,
     [ValidatePattern('^[a-f0-9]{64}$')][string]$ResumeCatalogSha256,
     [string]$SelectionEvidencePath,[ValidatePattern('^[a-f0-9]{64}$')][string]$SelectionEvidenceSha256,
-    [switch]$EnforceReviewedSelection=$true)
+    [switch]$EnforceReviewedSelection=$true,[switch]$PassThru)
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Catalog','Metadata','Checkpoint','RemoteCatalog','Download')) {. (Join-Path $PSScriptRoot "adaptive/$module.ps1")}
+foreach($module in @('Policy','Catalog','Metadata','Checkpoint','RemoteCatalog','Download','SourceInventory')) {. (Join-Path $PSScriptRoot "adaptive/$module.ps1")}
 $base=Assert-AdaptiveStagePath (Join-Path $PSScriptRoot 'ollama-benchmark-adaptive') -MayNotExist
 $root=Assert-AdaptiveStagePath (Join-Path $base 'catalogs') -MayNotExist
 $discoveryRoot=Assert-AdaptiveStagePath (Join-Path $base 'discovery-snapshots') -MayNotExist
@@ -45,10 +45,13 @@ if($ResumeCatalogSha256){
     }
     $null=Read-OfficialCatalogSnapshot $discoveryPath $discoverySha
 }
-$catalog=Get-AdaptiveRemoteCatalog $discovery $OllamaVersion $deadline $MaximumManifests -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -MetadataCacheDirectory (Join-Path $base 'metadata-blobs') -PriorAttemptedNames $priorNames -SkipPriorAttempted -PriorSweepAttempts $priorSweepAttempts
+$metadataDeadline=if($EnforceReviewedSelection -and !$SelectionEvidencePath){$deadline.AddSeconds(-30)}else{$deadline}
+$catalog=Get-AdaptiveRemoteCatalog $discovery $OllamaVersion $metadataDeadline $MaximumManifests -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -MetadataCacheDirectory (Join-Path $base 'metadata-blobs') -PriorAttemptedNames $priorNames -SkipPriorAttempted -PriorSweepAttempts $priorSweepAttempts
 $catalog.FamilySourceHints=$discovery.FamilySourceHints
 $catalog=Merge-AdaptiveCatalogSweep $catalog $previous $discoverySha $ResumeCatalogSha256
-$catalog=Set-AdaptiveCatalogSelectionEvidence $catalog $evidence $SelectionEvidenceSha256 -EnforceReviewedSelection:$EnforceReviewedSelection
+if($EnforceReviewedSelection -and !$SelectionEvidencePath){
+    $catalog=Set-AdaptiveAutomaticReviewedSelection $catalog $deadline
+}else{$catalog=Set-AdaptiveCatalogSelectionEvidence $catalog $evidence $SelectionEvidenceSha256 -EnforceReviewedSelection:$EnforceReviewedSelection}
 $bytes=Get-AdaptiveJsonBytes $catalog
 if ($bytes.Length -gt 64MB) {throw 'CATALOG: snapshot exceeds 64 MiB local metadata budget.'}
 $sha=Get-AdaptiveSha256 $bytes
@@ -63,6 +66,12 @@ Write-Host "SHA256: $sha"
 Write-Host "Discovery SHA256: $discoverySha"
 Write-Host "Observed tags: $($catalog.DiscoveredTags); resolved: $($catalog.SweepResolvedTags); manifest attempts (batch / sweep): $($catalog.ManifestAttempts) / $($catalog.SweepManifestAttempts)"
 Write-Host "Metadata coverage: $($catalog.SweepCoverage); discovery coverage: $($catalog.DiscoveryCoverage); selection: $($catalog.SelectionPolicy)"
-$catalog.Candidates|Group-Object Status|Select-Object Name,Count|Format-Table
-$catalog.Candidates|Group-Object SelectionStatus|Select-Object Name,Count|Format-Table
+$csv=Export-AdaptiveCatalogCsv $catalog (Join-Path $root "$sha.csv") $sha
+Write-Host "CSV: $($csv.Path); rows: $($csv.Rows); SHA256: $($csv.Sha256)"
+if(!$PassThru){
+    $catalog.Candidates|Group-Object Status|Select-Object Name,Count|Format-Table
+    $catalog.Candidates|Group-Object SelectionStatus|Select-Object Name,Count|Format-Table
+}
 if(!$catalog.MetadataSweepComplete){Write-Host "Resume frozen discovery: -ResumeCatalogSha256 $sha (retain same evidence and policy parameters). New run without resume refreshes tags."}
+
+if($PassThru){[ordered]@{Path=$path;Sha256=$sha;DiscoverySha256=$discoverySha;MetadataSweepComplete=$catalog.MetadataSweepComplete;DiscoveryCoverage=$catalog.DiscoveryCoverage;ObservedTags=$catalog.DiscoveredTags;ResolvedTags=$catalog.SweepResolvedTags;Csv=$csv}}

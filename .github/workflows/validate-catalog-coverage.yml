@@ -1,0 +1,68 @@
+name: Validate Catalog Coverage
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/**']
+    paths:
+      - '.github/workflows/validate-catalog-coverage.yml'
+      # Deliberate full-sweep audit, not a routine per-code-change job.
+      # New workflow creation triggers this authorized cycle; use dispatch
+      # for later full-sweep measurements.
+permissions:
+  contents: read
+concurrency:
+  group: catalog-coverage-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  metadata-only:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Full observed inventory and bounded resume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $receipt=$null
+          for($batch=0;$batch -lt 3;$batch++){
+            if(!$receipt){
+              $receipt=& ./Get-Ollama-AdaptiveCatalog.ps1 -OllamaVersion 0.40.21 -Minutes 12 -ThrottleLimit 16 -PassThru
+            }else{
+              $receipt=& ./Get-Ollama-AdaptiveCatalog.ps1 -OllamaVersion 0.40.21 -Minutes 12 -ThrottleLimit 16 -ResumeCatalogSha256 $receipt.Sha256 -PassThru
+            }
+            if(!$receipt.Sha256){throw 'CATALOG: missing immutable receipt.'}
+            if($receipt.MetadataSweepComplete){break}
+          }
+          $receipt|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'catalog-receipt.json') -Encoding utf8
+          if(!$receipt.MetadataSweepComplete -or $receipt.DiscoveryCoverage -ne 'OBSERVED_PAGES_ONLY' -or $receipt.ObservedTags -ne $receipt.ResolvedTags){Write-Warning 'CATALOG: incomplete observed sweep; partial evidence retained.'}
+      - name: Compare serial and bounded parallel metadata retrieval
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $receipt=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'catalog-receipt.json') -Raw|ConvertFrom-Json -AsHashtable
+          $discovery=Join-Path $PWD "ollama-benchmark-adaptive/discovery-snapshots/$($receipt.DiscoverySha256).json"
+          foreach($workers in @(1,8,16,32)){
+            & pwsh -NoProfile -File ./Measure-Ollama-AdaptiveCatalog.ps1 -DiscoveryPath $discovery -DiscoverySha256 $receipt.DiscoverySha256 -ThrottleLimit $workers -OutputPath (Join-Path $env:RUNNER_TEMP "catalog-measure-$workers.json")
+            if($LASTEXITCODE){throw "CATALOG: measurement failed at throttle $workers."}
+          }
+          $results=@(foreach($workers in @(1,8,16,32)){Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "catalog-measure-$workers.json") -Raw|ConvertFrom-Json -AsHashtable})
+          $results|Select-Object Throttle,Observed,Resolved,WallSeconds,CpuSeconds,ProcessPeakWorkingSetBytes,RowIdentitySha256|Format-Table
+          $same=(@($results.RowIdentitySha256|Sort-Object -Unique).Count -eq 1)
+          $complete=(@($results|Where-Object {$_.Observed -ne $_.Resolved -or $_.ManifestAttempts -ne $_.Observed}).Count -eq 0)
+          [ordered]@{Commit=$env:GITHUB_SHA;Equivalent=$same;AllSamplesResolved=$complete;FullObservedInventory=$receipt.MetadataSweepComplete;DiscoveryCoverage=$receipt.DiscoveryCoverage;Scope='METADATA_ONLY';NetworkBytesMeasured=$false;NetworkRetriesMeasured=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'catalog-acceptance.json') -Encoding utf8
+          if(!$same -or !$complete -or !$receipt.MetadataSweepComplete -or $receipt.DiscoveryCoverage -ne 'OBSERVED_PAGES_ONLY' -or $receipt.ObservedTags -ne $receipt.ResolvedTags -or $receipt.Csv.Rows -ne $receipt.ObservedTags){throw 'CATALOG: full coverage or comparison gate not satisfied.'}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: catalog-coverage-evidence
+          path: |
+            ollama-benchmark-adaptive/discovery-snapshots/*.json
+            ollama-benchmark-adaptive/catalogs/*.json
+            ollama-benchmark-adaptive/catalogs/*.csv
+            ${{ runner.temp }}/catalog-receipt.json
+            ${{ runner.temp }}/catalog-measure-*.json
+            ${{ runner.temp }}/catalog-acceptance.json
+          if-no-files-found: warn
+          retention-days: 7

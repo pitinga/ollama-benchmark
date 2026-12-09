@@ -153,3 +153,36 @@ Assert-Equal $oversized.Status 'SOURCE_METADATA_FAILED' 'oversized fixture rejec
 Assert-Throws {Get-AdaptiveHuggingFaceSourceBytes '../invalid' metadata '' ([datetime]::UtcNow.AddMinutes(1))} 'invalid repository rejected before HTTP'
 Assert-Throws {Get-AdaptiveHuggingFaceSourceBytes 'Example/new-model' card 'main' ([datetime]::UtcNow.AddMinutes(1))} 'mutable card revision rejected before HTTP'
 Write-Host "$script:Checks catalog and source assertions passed."
+
+# A pinned first-party source claim is reusable for a previously unseen
+# tag only when exact LFS hash/length match; no approval by family name.
+. (Join-Path $PSScriptRoot '../adaptive/Policy.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Metadata.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/RemoteCatalog.ps1')
+$claims=@([ordered]@{Repository='Example/new-model';Revision=$fixtureRevision;ActualDeveloper='IBM';BaseDeveloper='IBM';Specialties=@('GENERAL')
+    Binding='EXACT_FIRST_PARTY_GGUF_V1';CardMarker='published repository is not proof of training authorship';ReviewBasis='synthetic fixture only'})
+$reviewedCatalog=@{Candidates=@(
+    @{Name='new-family:2b';Family='new-family';Tag='2b';Digest=('d'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})},
+    @{Name='new-family:other';Family='new-family';Tag='other';Digest=('e'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1235})})}
+$classified=Set-AdaptiveAutomaticReviewedSelection $reviewedCatalog ([datetime]::UtcNow.AddMinutes(1)) -Fetcher $sourceFetcher -Claims $claims
+Assert-Equal $classified.SelectionPolicy 'REVIEWED_SOURCE_V1' 'automatic selection strict'
+Assert-Equal $classified.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'exact file match to reviewed source'
+Assert-Equal $classified.Candidates[1].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'mismatch not admitted'
+Assert-Equal $classified.Candidates[0].SelectionEvidence.ActualDeveloper 'IBM' 'reviewed developer not repository owner'
+Assert-Equal $classified.SourceReviewObservations[0].MatchedVariants 1 'one exact source match'
+Assert-Equal $classified.SourceReviewObservations[0].ClaimApplication 'PINNED_CARD_MARKER_VERIFIED' 'source application visible'
+$badClaims=@(@{}+$claims[0]);$badClaims[0].Revision='0'*40
+$bad=Set-AdaptiveAutomaticReviewedSelection $reviewedCatalog ([datetime]::UtcNow.AddMinutes(1)) -Fetcher $sourceFetcher -Claims $badClaims
+Assert-Equal $bad.Candidates[0].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'wrong source revision fails closed'
+$seed=Get-AdaptiveKnownBootstrapReview
+$seedClaims=@(Get-AdaptiveReviewedSourceClaims|Where-Object Binding -ceq 'REVIEWED_REGISTRY_BOOTSTRAP_V1')
+$seedCatalog=@{Candidates=@(@{Name=$seed.Name;Family='smollm2';Tag='135m-instruct-q2_K';Digest=$seed.ManifestDigest;ConfigDigest=$seed.ConfigDigest;Status='REMOTE_REVIEW_REQUIRED'})}
+$seedFetch={param($repo,$kind,$revision,$until);if($kind -cne 'card'){throw 'unexpected metadata'};return ,([Text.Encoding]::UTF8.GetBytes($seedClaims[0].CardMarker))}
+$seedClass=Set-AdaptiveAutomaticReviewedSelection $seedCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims $seedClaims -Fetcher $seedFetch
+Assert-Equal $seedClass.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'pinned bootstrap review applied'
+$seedFailure=Set-AdaptiveAutomaticReviewedSelection $seedCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims $seedClaims -Fetcher {throw 'fixture offline'}
+Assert-Equal $seedFailure.Candidates[0].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'source failure never falls back to legacy'
+$seedCatalog.Candidates[0].ConfigDigest='0'*64
+$changedSeed=Set-AdaptiveAutomaticReviewedSelection $seedCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims $seedClaims -Fetcher {throw 'must not fetch'}
+Assert-Equal $changedSeed.Candidates[0].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'changed config invalidates bootstrap'
+Write-Host 'Reviewed source binding controls passed.'

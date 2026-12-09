@@ -8,7 +8,7 @@ param([string]$CatalogPath,[string]$CatalogSha256,[switch]$Discover,[switch]$Ref
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
-foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')) {
+foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','SourceInventory','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 if (!$ProtectedModelsDirectory) {
@@ -46,7 +46,7 @@ try {
         $inputSources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
             [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         })
-        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_V1';TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
+        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_STRICT_SOURCE_V1';TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
             SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $inputSources));LicenseReferenceSha256=(Get-AdaptiveLicenseReferenceIdentity)
             ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
             PinnedCatalogSha256=$CatalogSha256;OllamaVersion='0.40.21'}
@@ -56,6 +56,7 @@ try {
         Write-Host "Automatic batch: $($inputs.BatchRole) | Catalog: $CatalogSha256 | Review: $ReviewSha256"
     }
     $catalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $CatalogPath) $CatalogSha256 '0.40.21'
+    if($Discover -and $catalog.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'QUEUE: automatic discovery requires strict source selection.'}
 $null=Assert-AdaptiveStagePath $ReviewPath
 if ($ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $ReviewPath -Algorithm SHA256).Hash -ine $ReviewSha256) {throw 'QUEUE: review snapshot digest mismatch.'}
 if ([IO.FileInfo]::new($ReviewPath).Length -gt 4MB) {throw 'QUEUE: review document exceeds metadata budget.'}
