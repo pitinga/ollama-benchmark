@@ -11,9 +11,70 @@ function Test-AdaptiveRegistryBlobUri {
     }
     $false
 }
+# Multiple byte-identical copies of the same config descriptor occur in
+# real legacy Ollama manifests (top-level config also appears as a layer).
+# Accept only the exact digest, declared length and expected media type.
+# Keep original descriptors as evidence; do not silently drop conflicts.
+function Get-AdaptiveExactConfigDescriptor {
+    param($Manifest)
+    $digest=ConvertTo-AdaptiveDigest $Manifest.ConfigDigest
+    if(!$digest -or $Manifest.ConfigDigest -cne $digest -or $Manifest.ConfigBytes -le 0 -or
+        $Manifest.ConfigBytes -gt 256KB){throw 'METADATA: invalid config descriptor identity.'}
+    $matches=@($Manifest.Descriptors|Where-Object {$_.Digest -ceq $digest})
+    if(!$matches.Count){throw 'METADATA: missing exact config descriptor.'}
+    foreach($entry in $matches){
+        if($entry.MediaType -cne 'application/vnd.docker.container.image.v1+json' -or
+            $entry.Bytes -ne $Manifest.ConfigBytes){throw 'METADATA: conflicting config descriptor.'}
+    }
+    $matches[0]
+}
+# Structured transport evidence is deliberately limited to a fixed code
+# and numeric lengths. Never export signed redirect URLs or raw errors.
+function New-AdaptiveBlobLengthException {
+    param([string]$Code,[string]$Message,[long]$ExpectedBytes,[long]$ObservedBytes)
+    $exception=[IO.InvalidDataException]::new($Message)
+    $exception.Data['MetadataBlobCode']=$Code
+    $exception.Data['ExpectedBytes']=$ExpectedBytes
+    $exception.Data['ObservedBytes']=$ObservedBytes
+    $exception
+}
+function Get-AdaptiveBlobFailureEvidence {
+    param($Exception)
+    if($Exception.Data['MetadataBlobCode'] -cin @('CONTENT_LENGTH_MISMATCH','RESPONSE_LIMIT_EXCEEDED','BODY_LENGTH_MISMATCH','BODY_DIGEST_MISMATCH')){
+        return [ordered]@{Code=$Exception.Data['MetadataBlobCode'];ExpectedBytes=[long]$Exception.Data['ExpectedBytes'];ObservedBytes=[long]$Exception.Data['ObservedBytes'];ExactRangeAttempted=($Exception.Data['ExactRangeAttempted'] -eq $true)}
+    }
+    if($Exception.Message -ceq 'METADATA: redirect outside exact blob allowlist.'){return [ordered]@{Code='REDIRECT_REJECTED'}}
+    if($Exception.Message -ceq 'METADATA: blob unavailable.'){return [ordered]@{Code='HTTP_UNAVAILABLE'}}
+}
+function Test-AdaptiveExactBlobRange {
+    param($Range,[long]$ExpectedBytes)
+    $null -ne $Range -and $ExpectedBytes -gt 0 -and $Range.Unit -ceq 'bytes' -and
+        $Range.HasRange -and $Range.HasLength -and $Range.From -eq 0 -and
+        $Range.To -eq ($ExpectedBytes-1) -and $Range.Length -eq $ExpectedBytes
+}
 function Get-AdaptiveRegistryMetadataBlob {
     param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)]$Descriptor,
         [Parameter(Mandatory)][datetime]$Deadline)
+    try{
+        $bytes=Get-AdaptiveRegistryMetadataBlobCore $Family $Descriptor $Deadline
+        return ,$bytes
+    }catch{
+        $first=$_.Exception
+        if($first.Data['MetadataBlobCode'] -cnotin @('CONTENT_LENGTH_MISMATCH','RESPONSE_LIMIT_EXCEEDED','BODY_LENGTH_MISMATCH') -or
+            $Deadline -le [datetime]::UtcNow.AddSeconds(1)){throw}
+        # Retry once via the same allowlisted URL with an exact range, not
+        # an oversized response or a different object. A partial response
+        # must describe the entire object, and hash/length still must match.
+        $first.Data['ExactRangeAttempted']=$true
+        try{
+            $bytes=Get-AdaptiveRegistryMetadataBlobCore $Family $Descriptor $Deadline -ExactRange
+            return ,$bytes
+        }catch{throw $first}
+    }
+}
+function Get-AdaptiveRegistryMetadataBlobCore {
+    param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)]$Descriptor,
+        [Parameter(Mandatory)][datetime]$Deadline,[switch]$ExactRange)
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
     if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license') -or
         $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB) {throw 'METADATA: unsupported or oversized blob descriptor.'}
@@ -22,6 +83,8 @@ function Get-AdaptiveRegistryMetadataBlob {
     $handler=[Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect=$false;$handler.UseProxy=$false;$handler.UseCookies=$false
     $client=[Net.Http.HttpClient]::new($handler)
+    $client.DefaultRequestHeaders.AcceptEncoding.ParseAdd('identity')
+    if($ExactRange){$client.DefaultRequestHeaders.Range=[Net.Http.Headers.RangeHeaderValue]::Parse("bytes=0-$($Descriptor.Bytes-1)")}
     $cts=[Threading.CancellationTokenSource]::new([timespan]::FromSeconds($seconds))
     $uri=[uri]"https://registry.ollama.ai/v2/library/$Family/blobs/sha256:$digest"
     $response=$null;$stream=$null;$memory=$null
@@ -38,17 +101,23 @@ function Get-AdaptiveRegistryMetadataBlob {
             }
             break
         }
-        if (!$response -or [int]$response.StatusCode -ne 200) {throw 'METADATA: blob unavailable.'}
-        if ($null -ne $response.Content.Headers.ContentLength -and $response.Content.Headers.ContentLength -ne $Descriptor.Bytes) {throw 'METADATA: blob length mismatch.'}
+        if (!$response -or ([int]$response.StatusCode -ne 200 -and (!$ExactRange -or [int]$response.StatusCode -ne 206))) {throw 'METADATA: blob unavailable.'}
+        if([int]$response.StatusCode -eq 206 -and !(Test-AdaptiveExactBlobRange $response.Content.Headers.ContentRange $Descriptor.Bytes)){throw 'METADATA: exact range does not describe entire blob.'}
+        if ($null -ne $response.Content.Headers.ContentLength -and $response.Content.Headers.ContentLength -ne $Descriptor.Bytes) {
+            throw (New-AdaptiveBlobLengthException 'CONTENT_LENGTH_MISMATCH' 'METADATA: blob length mismatch.' $Descriptor.Bytes $response.Content.Headers.ContentLength)
+        }
         $stream=$response.Content.ReadAsStreamAsync($cts.Token).GetAwaiter().GetResult()
         $memory=[IO.MemoryStream]::new()
         $buffer=[byte[]]::new(8192)
         while (($n=$stream.ReadAsync($buffer,0,$buffer.Length,$cts.Token).GetAwaiter().GetResult()) -gt 0) {
-            if ($memory.Length+$n -gt $Descriptor.Bytes) {throw 'METADATA: blob exceeds descriptor size.'}
+            if ($memory.Length+$n -gt $Descriptor.Bytes) {
+                throw (New-AdaptiveBlobLengthException 'RESPONSE_LIMIT_EXCEEDED' 'METADATA: blob exceeds descriptor size.' $Descriptor.Bytes ($memory.Length+$n))
+            }
             $memory.Write($buffer,0,$n)
         }
         $bytes=$memory.ToArray()
-        if ($bytes.Length -ne $Descriptor.Bytes -or (Get-AdaptiveSha256 $bytes) -cne $digest) {throw 'METADATA: blob identity mismatch.'}
+        if ($bytes.Length -ne $Descriptor.Bytes) {throw (New-AdaptiveBlobLengthException 'BODY_LENGTH_MISMATCH' 'METADATA: blob identity mismatch.' $Descriptor.Bytes $bytes.Length)}
+        if ((Get-AdaptiveSha256 $bytes) -cne $digest) {throw (New-AdaptiveBlobLengthException 'BODY_DIGEST_MISMATCH' 'METADATA: blob identity mismatch.' $Descriptor.Bytes $bytes.Length)}
         return ,$bytes
     } finally {
         if ($memory) {$memory.Dispose()}
@@ -279,7 +348,7 @@ function Get-AdaptiveRemoteCatalog {
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,100000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
         [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
-        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts)
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts,[switch]$CompleteInventory)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -305,7 +374,7 @@ function Get-AdaptiveRemoteCatalog {
     $started=[datetime]::UtcNow
     $persistentCache=New-AdaptiveMetadataCache $MetadataCacheDirectory
     $manifestElapsed=0.0;$configElapsed=0.0;$licenseElapsed=0.0;$licensePrefetches=0
-    $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{}
+    $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{};$descriptorSets=[ordered]@{}
     $configCache=@{};$configCacheBytes=0L;$configCacheHits=0
     $consumedConfigs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $work=[Collections.Generic.List[object]]::new()
@@ -318,7 +387,15 @@ function Get-AdaptiveRemoteCatalog {
             $row=[ordered]@{}
             foreach($key in $original.Keys){$row[$key]=$original[$key]}
             $row.Installed=$false;$row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataAttempted=$false
-            if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {$row.Status='EXCLUDED_REMOTE';$rows.Add($row);continue}
+            if($CompleteInventory){
+                $row.InventoryStatus='NOT_COLLECTED';$row.ManifestObserved=$false;$row.ConfigVerified=$false;$row.LicensesVerified=$false
+                $row.RegistryManifestUrl="https://registry.ollama.ai/v2/library/$($row.Family)/manifests/$($row.Tag)"
+            }
+            if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {
+                $row.Status='EXCLUDED_REMOTE'
+                if($CompleteInventory){$row.InventoryStatus='CLOUD_NAME_POLICY_SKIPPED'}
+                $rows.Add($row);continue
+            }
             if ($SkipPriorAttempted -and $priorAttemptSet.Contains([string]$row.Name)){$row.MetadataIssue='PRIOR_BATCH_ATTEMPTED';$rows.Add($row);continue}
             $work.Add($row)
         }
@@ -366,10 +443,10 @@ function Get-AdaptiveRemoteCatalog {
             $blobRequests=@{}
             foreach($item in $requests){
                 $m=$prefetched[$item.Name].Manifest
-                if(!$m -or !$m.HasLocalWeightLayer){continue}
-                $d=@($m.Descriptors|Where-Object {$_.Digest -ceq $m.ConfigDigest -and $_.MediaType -ceq 'application/vnd.docker.container.image.v1+json'})
-                if($d.Count -ne 1 -or $configCache.ContainsKey($m.ConfigDigest) -or $blobRequests.ContainsKey($m.ConfigDigest)){continue}
-                $blobRequests[$m.ConfigDigest]=[ordered]@{Family=$item.Family;Descriptor=$d[0]}
+                if(!$m -or (!$CompleteInventory -and !$m.HasLocalWeightLayer)){continue}
+                try{$d=Get-AdaptiveExactConfigDescriptor $m}catch{continue}
+                if($configCache.ContainsKey($m.ConfigDigest) -or $blobRequests.ContainsKey($m.ConfigDigest)){continue}
+                $blobRequests[$m.ConfigDigest]=[ordered]@{Family=$item.Family;Descriptor=$d}
             }
             $phaseClock.Restart()
             $windowConfigs=Get-AdaptiveMetadataWindow $blobRequests.Values $Deadline $ThrottleLimit $persistentCache
@@ -385,12 +462,15 @@ function Get-AdaptiveRemoteCatalog {
             $licenseRequests=@{};$plannedLicenseBytes=$licenseBytes
             foreach($item in $requests){
                 $m=$prefetched[$item.Name].Manifest
-                if(!$m -or !$m.HasLocalWeightLayer){continue}
+                if(!$m -or (!$CompleteInventory -and !$m.HasLocalWeightLayer)){continue}
                 $bytes=if($configCache.ContainsKey($m.ConfigDigest)){$configCache[$m.ConfigDigest]}else{$windowConfigs[$m.ConfigDigest]}
-                if($bytes -isnot [byte[]]){continue}
-                try{$check=ConvertFrom-AdaptiveRemoteConfig $item $m $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight}catch{continue}
-                if($check.Status -cne 'REMOTE_REVIEW_REQUIRED'){continue}
-                foreach($d in @($m.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First 4)){
+                if(!$CompleteInventory){
+                    if($bytes -isnot [byte[]]){continue}
+                    try{$check=ConvertFrom-AdaptiveRemoteConfig $item $m $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight}catch{continue}
+                    if($check.Status -cne 'REMOTE_REVIEW_REQUIRED'){continue}
+                }
+                $licenseLimit=if($CompleteInventory){100000}else{4}
+                foreach($d in @($m.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First $licenseLimit)){
                     if($d.Digest -cnotmatch '^[a-f0-9]{64}$' -or $licenseCache.Contains($d.Digest) -or $licenseRequests.ContainsKey($d.Digest) -or
                         $d.Bytes -le 0 -or $d.Bytes -gt 256KB -or $plannedLicenseBytes+$d.Bytes -gt 8MB){continue}
                     $licenseRequests[$d.Digest]=[ordered]@{Family=$item.Family;Descriptor=$d}
@@ -422,22 +502,36 @@ function Get-AdaptiveRemoteCatalog {
                 $row.ConfigDigest=$manifest.ConfigDigest;$row.LicenseDigests=@($manifest.LicenseDigests)
                 $row.ModelWeightDescriptors=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'}|ForEach-Object {[ordered]@{Digest=$_.Digest;Bytes=$_.Bytes}})
                 $row.ManifestDigestHeaderVerified=($manifest.DigestHeaderVerified -eq $true)
-                if (!$manifest.HasLocalWeightLayer) {$row.Status='UNSUPPORTED_PROFILE';$row.MetadataIssue='NO_RECOGNIZED_LOCAL_WEIGHT_LAYER';$rows.Add($row);continue}
+                if($CompleteInventory){
+                    $row.ManifestObserved=$true;$row.ManifestObservedUtc=[datetime]::UtcNow.ToString('o');$row.ConfigBytes=$manifest.ConfigBytes
+                    # Deduplicate full descriptor inventories by manifest
+                    # digest. Large tensor-based manifests can contain
+                    # thousands of layers; avoid repeating them per alias.
+                    $descriptors=@($manifest.Descriptors)
+                    $descriptorHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $descriptors)
+                    if($descriptorSets.Contains($row.Digest)){
+                        if($descriptorSets[$row.Digest].Sha256 -cne $descriptorHash){throw 'METADATA: conflicting manifest descriptor set.'}
+                    }else{$descriptorSets[$row.Digest]=[ordered]@{Sha256=$descriptorHash;Descriptors=$descriptors}}
+                    $row.ManifestDescriptorSha256=$descriptorHash;$row.ManifestDescriptorCount=$descriptors.Count
+                    $row.HasLocalWeightLayer=$manifest.HasLocalWeightLayer
+                }
+                if (!$CompleteInventory -and !$manifest.HasLocalWeightLayer) {$row.Status='UNSUPPORTED_PROFILE';$row.MetadataIssue='NO_RECOGNIZED_LOCAL_WEIGHT_LAYER';$rows.Add($row);continue}
                 $metadataPhase='CONFIG_DESCRIPTOR'
-                $config=@($manifest.Descriptors|Where-Object {$_.Digest -ceq $manifest.ConfigDigest -and $_.MediaType -ceq 'application/vnd.docker.container.image.v1+json'})
-                if ($config.Count -ne 1) {throw 'METADATA: missing exact config descriptor.'}
+                $config=Get-AdaptiveExactConfigDescriptor $manifest
                 $metadataPhase='CONFIG_FETCH'
                 if($configCache.ContainsKey($manifest.ConfigDigest)){$bytes=$configCache[$manifest.ConfigDigest];if($consumedConfigs.Contains($manifest.ConfigDigest)){$configCacheHits++}}
                 elseif($parallel -and $windowConfigs.ContainsKey($manifest.ConfigDigest)){$bytes=$windowConfigs[$manifest.ConfigDigest];if($consumedConfigs.Contains($manifest.ConfigDigest)){$configCacheHits++}}
-                else{$bytes=Get-AdaptiveCachedMetadataBlob $persistentCache $row.Family $config[0] $Deadline $BlobFetcher}
+                else{$bytes=Get-AdaptiveCachedMetadataBlob $persistentCache $row.Family $config $Deadline $BlobFetcher}
                 $metadataPhase='CONFIG_VALIDATE'
                 $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight
+                if($CompleteInventory){$row.ConfigVerified=$true;$row.ConfigBase64=[Convert]::ToBase64String($bytes)}
                 $null=$consumedConfigs.Add($manifest.ConfigDigest)
                 if(!$configCache.ContainsKey($manifest.ConfigDigest) -and $configCacheBytes+$bytes.Length -le 8MB){$configCache[$manifest.ConfigDigest]=$bytes;$configCacheBytes+=$bytes.Length}
-                if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
+                if ($CompleteInventory -or $row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
                     $metadataPhase='LICENSE_FETCH'
                     $licenses=[Collections.Generic.List[object]]::new()
-                    foreach($licenseDescriptor in @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First 4)) {
+                    $licenseLimit=if($CompleteInventory){100000}else{4}
+                    foreach($licenseDescriptor in @($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First $licenseLimit)) {
                         if (!$licenseCache.Contains($licenseDescriptor.Digest)) {
                             if ($licenseDescriptor.Bytes -le 0 -or $licenseDescriptor.Bytes -gt 256KB -or $licenseBytes+$licenseDescriptor.Bytes -gt 8MB) {
                                 $row.LicenseMetadataIssue='LICENSE_METADATA_BUDGET';continue
@@ -449,6 +543,7 @@ function Get-AdaptiveRemoteCatalog {
                             catch{
                                 if($_.Exception.Message -cin @('METADATA: blob identity mismatch.','METADATA: blob length mismatch.','METADATA: blob exceeds descriptor size.','METADATA: redirect outside exact blob allowlist.','METADATA_CACHE: cached length mismatch.','METADATA_CACHE: cached digest mismatch.','METADATA_CACHE: refusing unverified bytes.')){throw}
                                 $row.LicenseMetadataIssue='REGISTRY_LICENSE_FETCH_UNAVAILABLE_OR_INVALID'
+                                $row.LicenseBlobFailure=Get-AdaptiveBlobFailureEvidence $_.Exception
                                 $row.LicenseMetadataErrorType=$_.Exception.GetType().FullName
                                 $row.LicenseMetadataErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))
                                 continue
@@ -460,9 +555,17 @@ function Get-AdaptiveRemoteCatalog {
                         $licenses.Add([ordered]@{Digest=$licenseDescriptor.Digest;Bytes=$licenseDescriptor.Bytes})
                     }
                     $row.LicenseEvidence=$licenses.ToArray()
+                    if($CompleteInventory){
+                        $row.LicensesVerified=(!$row.LicenseMetadataIssue -and $licenses.Count -eq @($manifest.LicenseDigests).Count)
+                        # Missing capability/geometry/version data is a review
+                        # issue, not a failed retrieval. Do not change Status.
+                        $row.InventoryStatus=if($row.ManifestObserved -and $row.ConfigVerified -and $row.LicensesVerified){'COLLECTED'}else{'LICENSE_INCOMPLETE'}
+                    }
                 }
             } catch {
                 $row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataIssue='REGISTRY_'+$metadataPhase+'_UNAVAILABLE_OR_INVALID'
+                if($CompleteInventory){$row.InventoryStatus=$metadataPhase+'_INCOMPLETE'}
+                $row.MetadataBlobFailure=Get-AdaptiveBlobFailureEvidence $_.Exception
                 if(!$row.MetadataErrorType){$row.MetadataErrorType=$_.Exception.GetType().FullName;$row.MetadataErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))}
             } finally {
                 Write-Host ("[{0:HH:mm:ss}] [METADATA] {1}: {2} {3}" -f (Get-Date),$row.Name,$row.Status,$row.MetadataIssue)
@@ -479,6 +582,8 @@ function Get-AdaptiveRemoteCatalog {
     foreach($group in @($rows|Group-Object -Property {$_.Status}|Sort-Object Name)){$statusCounts[$group.Name]=$group.Count}
     [ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion=$OllamaVersion
         DiscoveryCoverage=$Discovery.Coverage;Coverage='OBSERVED_REMOTE_METADATA_ONLY';DiscoveredTags=$rows.Count
+        InventoryContract=if($CompleteInventory){'COMPLETE_METADATA_V2'}else{'ADMISSION_METADATA_V1'}
+        ManifestDescriptorSets=if($CompleteInventory){$descriptorSets}else{$null}
         FamilySourceHints=$Discovery.FamilySourceHints;SourceHintFamilyPagesParsed=$Discovery.SourceHintFamilyPagesParsed
         MetadataFinishedUtc=[datetime]::UtcNow.ToString('o')
         ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})
@@ -487,7 +592,7 @@ function Get-AdaptiveRemoteCatalog {
         MetadataCache=if($persistentCache){[ordered]@{Bytes=$persistentCache.Bytes;Files=$persistentCache.Count;Hits=$persistentCache.Hits;Writes=$persistentCache.Writes;BudgetSkipped=$persistentCache.BudgetSkipped;BudgetBytes=64MB}}else{$null}
         ParallelStages=[ordered]@{ManifestSeconds=$manifestElapsed;ConfigSeconds=$configElapsed;LicenseSeconds=$licenseElapsed;ResolvedLicensePrefetches=$licensePrefetches}
         StatusCounts=$statusCounts
-        MetadataSweepComplete=($attempts -eq $work.Count -and !@($rows|Where-Object {$_.Status -ceq 'REMOTE_METADATA_REQUIRED'}).Count)}
+        MetadataSweepComplete=if($CompleteInventory){(!@($rows|Where-Object {$_.InventoryStatus -cnotin @('COLLECTED','CLOUD_NAME_POLICY_SKIPPED')}).Count -and $rows.Count -gt 0)}else{($attempts -eq $work.Count -and !@($rows|Where-Object {$_.Status -ceq 'REMOTE_METADATA_REQUIRED'}).Count)}}
 }
 # The independent sweep retains all rows and recomputes aggregate metrics.
 # Technical metadata coverage and reviewed-source admission are distinct.
@@ -523,6 +628,11 @@ function Update-AdaptiveCatalogInventory {
 function Get-AdaptiveResolvedSweepNames {
     param($Catalog)
     foreach($row in $Catalog.Candidates){
+        if($Catalog.InventoryContract -ceq 'COMPLETE_METADATA_V2'){
+            if($row.InventoryStatus -ceq 'CLOUD_NAME_POLICY_SKIPPED' -and !$row.MetadataAttempted -and $row.Status -ceq 'EXCLUDED_REMOTE' -and $row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)'){$row.Name}
+            elseif($row.InventoryStatus -ceq 'COLLECTED' -and $row.ManifestObserved -eq $true -and $row.ConfigVerified -eq $true -and $row.LicensesVerified -eq $true -and (ConvertTo-AdaptiveDigest $row.Digest) -and (ConvertTo-AdaptiveDigest $row.ConfigDigest) -and !$row.LicenseMetadataIssue){$row.Name}
+            continue
+        }
         if($row.Status -ceq 'EXCLUDED_REMOTE' -and !$row.MetadataAttempted -and $row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)'){$row.Name;continue}
         if($row.MetadataAttempted -eq $true -and (ConvertTo-AdaptiveDigest $row.Digest) -and !$row.LicenseMetadataIssue -and
             $row.Status -cin @('REMOTE_REVIEW_REQUIRED','EXCLUDED_REMOTE','UNSUPPORTED_PROFILE','EXCLUDED_WEIGHT_QUANTIZATION','EXCLUDED_VERSION_REQUIREMENT')){$row.Name}
@@ -537,7 +647,7 @@ function Merge-AdaptiveCatalogSweep {
     foreach($row in $Current.Candidates){$row.SweepAttempts=if($row.MetadataAttempted){1L}else{0L}}
     if($Previous){
         if($PreviousSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Previous.DiscoverySnapshotSha256 -cne $DiscoverySha256 -or
-            $Previous.OllamaVersion -cne $Current.OllamaVersion -or $Previous.SweepBatches -lt 1 -or $Previous.SweepManifestAttempts -lt 0 -or
+            $Previous.OllamaVersion -cne $Current.OllamaVersion -or [string]$Previous.InventoryContract -cne [string]$Current.InventoryContract -or $Previous.SweepBatches -lt 1 -or $Previous.SweepManifestAttempts -lt 0 -or
             @($Previous.Candidates).Count -ne @($Current.Candidates).Count){throw 'CATALOG: incompatible resumed sweep.'}
         $resolved=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach($name in @(Get-AdaptiveResolvedSweepNames $Previous)){$null=$resolved.Add($name)}
@@ -558,10 +668,27 @@ function Merge-AdaptiveCatalogSweep {
                 $merged.Add($old[$row.Name])
             }else{
                 $row.SweepAttempts+=[long]$old[$row.Name].SweepAttempts
+                if($old[$row.Name].Digest -and $row.Digest -and $old[$row.Name].Digest -cne $row.Digest){
+                    $row.PreviousManifestDigest=$old[$row.Name].Digest;$row.ManifestChangedOnResume=$true
+                }
                 $merged.Add($row)
             }
         }
         $Current.Candidates=$merged.ToArray()
+        if($Current.InventoryContract -ceq 'COMPLETE_METADATA_V2'){
+            $sets=[ordered]@{}
+            foreach($map in @($Previous.ManifestDescriptorSets,$Current.ManifestDescriptorSets)){
+                foreach($key in $map.Keys){
+                    $entry=$map[$key]
+                    if($key -cnotmatch '^[a-f0-9]{64}$' -or $entry.Descriptors -isnot [Collections.IList] -or
+                        $entry.Sha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($entry.Descriptors))) -cne $entry.Sha256){throw 'CATALOG: invalid manifest descriptor inventory.'}
+                    if($sets.Contains($key)){
+                        if($sets[$key].Sha256 -cne $entry.Sha256){throw 'CATALOG: manifest descriptor inventory changed.'}
+                    }else{$sets[$key]=$entry}
+                }
+            }
+            $Current.ManifestDescriptorSets=$sets
+        }
         # All license texts are immutable digest-addressed. Revalidate each
         # previous entry before union. The per-batch network cap is unchanged.
         $texts=[ordered]@{};$total=0L
@@ -583,6 +710,20 @@ function Merge-AdaptiveCatalogSweep {
         $Current.ParentCatalogSha256=$PreviousSha256
     }
     $Current.SweepResolvedTags=@(Get-AdaptiveResolvedSweepNames $Current).Count
+    if($Current.InventoryContract -ceq 'COMPLETE_METADATA_V2'){
+        $Current.InventoryCounts=[ordered]@{}
+        foreach($group in @($Current.Candidates|Group-Object InventoryStatus|Sort-Object Name)){$Current.InventoryCounts[$group.Name]=$group.Count}
+        $Current.SweepManifestObserved=@($Current.Candidates|Where-Object ManifestObserved -eq $true).Count
+        $Current.SweepCloudNameSkipped=@($Current.Candidates|Where-Object InventoryStatus -ceq 'CLOUD_NAME_POLICY_SKIPPED').Count
+        $Current.SweepConfigVerified=@($Current.Candidates|Where-Object ConfigVerified -eq $true).Count
+        $Current.SweepLicenseVerified=@($Current.Candidates|Where-Object LicensesVerified -eq $true).Count
+        $Current.SweepCollectedTags=@($Current.Candidates|Where-Object InventoryStatus -ceq 'COLLECTED').Count
+        $sumAttempts=0L
+        foreach($row in $Current.Candidates){$sumAttempts+=[long]$row.SweepAttempts}
+        if($Current.SweepManifestObserved+$Current.SweepCloudNameSkipped -gt @($Current.Candidates).Count -or
+            $Current.SweepCollectedTags+$Current.SweepCloudNameSkipped -ne $Current.SweepResolvedTags -or
+            $sumAttempts -ne $Current.SweepManifestAttempts){throw 'CATALOG: inconsistent collection accounting.'}
+    }
     $Current.MetadataSweepComplete=($Current.SweepResolvedTags -eq @($Current.Candidates).Count -and @($Current.Candidates).Count -gt 0)
     $Current.SweepCoverage=if($Current.MetadataSweepComplete){'COMPLETE_OBSERVED_TAGS'}else{'PARTIAL_OBSERVED_TAGS'}
     $Current
@@ -620,6 +761,34 @@ function Read-AdaptiveRemoteCatalog {
     $data=ConvertFrom-AdaptiveJson ([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
     if ($data.SchemaVersion -ne 1 -or $data.Method -cne 'official-remote-metadata-v1' -or $data.OllamaVersion -cne $OllamaVersion -or
         $data.Candidates -isnot [Collections.IList]) {throw 'CATALOG: incompatible remote snapshot.'}
+    if($data.InventoryContract -ceq 'COMPLETE_METADATA_V2'){
+        if($data.ManifestDescriptorSets -isnot [Collections.IDictionary] -or $data.LicenseTexts -isnot [Collections.IDictionary]){throw 'CATALOG: incomplete inventory evidence structure.'}
+        $verifiedSets=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $verifiedLicenses=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($row in $data.Candidates){
+            if($row.InventoryStatus -cne 'COLLECTED'){continue}
+            if($row.ManifestObserved -ne $true -or $row.ConfigVerified -ne $true -or $row.LicensesVerified -ne $true -or
+                $row.Digest -cnotmatch '^[a-f0-9]{64}$' -or $row.ConfigDigest -cnotmatch '^[a-f0-9]{64}$' -or
+                $row.ConfigBase64 -isnot [string] -or $row.ConfigBase64.Length -gt 350000){throw 'CATALOG: invalid collected row evidence.'}
+            $entry=$data.ManifestDescriptorSets[$row.Digest]
+            if(!$entry -or $entry.Sha256 -cne $row.ManifestDescriptorSha256 -or @($entry.Descriptors).Count -ne $row.ManifestDescriptorCount){throw 'CATALOG: missing descriptor inventory.'}
+            if($verifiedSets.Add($row.Digest)){
+                if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($entry.Descriptors))) -cne $entry.Sha256){throw 'CATALOG: changed descriptor inventory.'}
+            }
+            $config=Get-AdaptiveExactConfigDescriptor @{ConfigDigest=$row.ConfigDigest;ConfigBytes=$row.ConfigBytes;Descriptors=$entry.Descriptors}
+            $configBytes=[Convert]::FromBase64String($row.ConfigBase64)
+            if($configBytes.Length -ne $config.Bytes -or (Get-AdaptiveSha256 $configBytes) -cne $config.Digest){throw 'CATALOG: changed collected config bytes.'}
+            $licenses=@($entry.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.license'|Sort-Object Digest -Unique)
+            if(($licenses.Digest -join ';') -cne (@($row.LicenseDigests|Sort-Object) -join ';')){throw 'CATALOG: missing collected license descriptors.'}
+            foreach($license in $licenses){
+                $text=$data.LicenseTexts[$license.Digest]
+                if($text -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($text) -ne $license.Bytes){throw 'CATALOG: missing collected license bytes.'}
+                if($verifiedLicenses.Add($license.Digest)){
+                    if((Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($text))) -cne $license.Digest){throw 'CATALOG: changed collected license bytes.'}
+                }
+            }
+        }
+    }
     $data
 }
 function Merge-AdaptiveRemoteCatalog {
@@ -662,6 +831,8 @@ function Export-AdaptiveCatalogCsv {
             ManifestDigest=$row.Digest;ConfigDigest=$row.ConfigDigest;ModelWeightDigests=(@($row.ModelWeightDescriptors|ForEach-Object {$_.Digest}) -join ';')
             LicenseDigests=(@($row.LicenseDigests) -join ';');SizeBytes=$row.SizeBytes;ParametersB=$row.ParametersB;Quantization=$row.Quantization
             MetadataStatus=$row.Status;MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue;SweepAttempts=$row.SweepAttempts
+            InventoryStatus=$row.InventoryStatus;ManifestObserved=$row.ManifestObserved;ConfigVerified=$row.ConfigVerified;LicensesVerified=$row.LicensesVerified
+            RegistryManifestUrl=$row.RegistryManifestUrl;ConfigBytes=$row.ConfigBytes;BlobFailureCode=$row.MetadataBlobFailure.Code;ObservedBlobBytes=$row.MetadataBlobFailure.ObservedBytes
             SelectionStatus=$decision.Status;SelectionReason=$decision.Reason;ActualDeveloper=$decision.ActualDeveloper
             Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision}
     })

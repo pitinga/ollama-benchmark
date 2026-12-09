@@ -18,11 +18,11 @@ if(!$sample.Count){throw 'MEASURE: empty sample.'}
 $discovery.Candidates=$sample
 $proc=Get-Process -Id $PID;$before=$proc.TotalProcessorTime.TotalSeconds
 $clock=[Diagnostics.Stopwatch]::StartNew()
-$catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddSeconds($Seconds)) $sample.Count -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight
+$catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddSeconds($Seconds)) $sample.Count -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -CompleteInventory
 $clock.Stop()
 $proc=Get-Process -Id $PID
 $rows=@(foreach($row in $catalog.Candidates){
-    [ordered]@{Name=$row.Name;Status=$row.Status;Digest=$row.Digest;ConfigDigest=$row.ConfigDigest;LicenseDigests=@($row.LicenseDigests);MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue}
+    [ordered]@{Name=$row.Name;Status=$row.Status;Digest=$row.Digest;ConfigDigest=$row.ConfigDigest;LicenseDigests=@($row.LicenseDigests);MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue;InventoryStatus=$row.InventoryStatus;ConfigVerified=$row.ConfigVerified;LicensesVerified=$row.LicensesVerified}
 })
 $record=[ordered]@{Schema=1;Method='LIVE_FROZEN_SAMPLE_V1';DiscoverySha256=$DiscoverySha256;Throttle=$ThrottleLimit
     PowerShellVersion=$PSVersionTable.PSVersion.ToString();Observed=$sample.Count;ManifestAttempts=$catalog.ManifestAttempts;Resolved=@(Get-AdaptiveResolvedSweepNames $catalog).Count

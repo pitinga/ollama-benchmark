@@ -215,3 +215,77 @@ try{
         Assert-Throws {Export-AdaptiveCatalogCsv $exportCatalog $csvPath ('a'*64)} 'tampered CSV refused'
     }
 }finally{if(Test-Path -LiteralPath $reportRoot){Remove-Item -LiteralPath $reportRoot -Recurse -Force}}
+
+# CAT-01 regression: 256 real snapshot rows repeat an identical config
+# layer (alfred/deepseek-llm etc.). Identical duplicates are valid references;
+# conflicting lengths/media types remain invalid. The original list survives.
+$duplicateManifest=@{}+$manifest
+$duplicateManifest.Descriptors=@($manifest.Descriptors)+@($manifest.Descriptors[0])
+Assert-Equal (Get-AdaptiveExactConfigDescriptor $duplicateManifest).Digest $cd 'identical config reference accepted'
+$conflictManifest=@{}+$duplicateManifest
+$conflictManifest.Descriptors=@($duplicateManifest.Descriptors)+@(@{Digest=$cd;Bytes=$cfg.Length+1;MediaType='application/vnd.docker.container.image.v1+json'})
+Assert-Throws {Get-AdaptiveExactConfigDescriptor $conflictManifest} 'conflicting descriptor size rejected'
+$wrongMedia=@{}+$duplicateManifest
+$wrongMedia.Descriptors=@($duplicateManifest.Descriptors)+@(@{Digest=$cd;Bytes=$cfg.Length;MediaType='application/vnd.ollama.image.model'})
+Assert-Throws {Get-AdaptiveExactConfigDescriptor $wrongMedia} 'conflicting descriptor type rejected'
+$invCfg=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='qwen2';model_type='3B';file_type='Q5_K_M'}
+$invDigest=Get-AdaptiveSha256 $invCfg
+$invManifest=@{Digest=('9'*64);SizeBytes=3GB;HasLocalWeightLayer=$true;ConfigDigest=$invDigest;ConfigBytes=$invCfg.Length;LicenseDigests=@($ld)
+    Descriptors=@(@{Digest=$invDigest;Bytes=$invCfg.Length;MediaType='application/vnd.docker.container.image.v1+json'},@{Digest=$invDigest;Bytes=$invCfg.Length;MediaType='application/vnd.docker.container.image.v1+json'},$manifest.Descriptors[1])}
+$invDiscovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='OBSERVED_PAGES_ONLY';Candidates=@(
+    @{Name='qwen-fixture:q5';Family='qwen-fixture';Tag='q5'},@{Name='qwen-fixture:cloud';Family='qwen-fixture';Tag='cloud'})}
+$invFetcher={param($family,$tag,$until);$invManifest}
+$invBlob={param($family,$desc,$until);if($desc.Digest -ceq $invDigest){return ,$invCfg};return ,$fixtureLicenseBytes}
+$inventory=Get-AdaptiveRemoteCatalog $invDiscovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $invFetcher -BlobFetcher $invBlob -AllowCapabilityPreflight -CompleteInventory
+$inventory=Merge-AdaptiveCatalogSweep $inventory $null ('c'*64) ''
+$invRow=$inventory.Candidates|Where-Object Name -ceq 'qwen-fixture:q5'
+Assert-Equal $invRow.Status 'REMOTE_METADATA_REQUIRED' 'missing capability still blocks admission'
+Assert-Equal $invRow.MetadataIssue 'CONFIG_CAPABILITIES_MISSING' 'review diagnostic preserved'
+Assert-Equal $invRow.InventoryStatus 'COLLECTED' 'verified configuration is collected, not necessarily admissible'
+Assert-Equal $invRow.ConfigVerified $true 'exact config checked'
+Assert-Equal (Get-AdaptiveSha256 ([Convert]::FromBase64String($invRow.ConfigBase64))) $invDigest 'raw config preserved'
+Assert-Equal $invRow.ManifestDescriptorCount 3 'duplicate reference preserved'
+Assert-Equal $inventory.ManifestDescriptorSets[$invRow.Digest].Descriptors.Count 3 'full descriptors preserved once per manifest'
+Assert-Equal $invRow.LicensesVerified $true 'collect license even for blocked variant'
+Assert-Equal $inventory.SweepCollectedTags 1 'actual metadata collected'
+Assert-Equal $inventory.SweepCloudNameSkipped 1 'cloud policy distinct'
+Assert-Equal $inventory.SweepResolvedTags 2 'observed scope reconciled'
+Assert-Equal $inventory.MetadataSweepComplete $true 'collection complete does not imply admission'
+$resumed=Get-AdaptiveRemoteCatalog $invDiscovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {throw 'must not repeat resolved manifest'} -BlobFetcher {throw 'must not repeat blob'} -CompleteInventory -PriorAttemptedNames @(Get-AdaptiveResolvedSweepNames $inventory) -SkipPriorAttempted
+$resumed=Merge-AdaptiveCatalogSweep $resumed $inventory ('c'*64) ('d'*64)
+Assert-Equal $resumed.ManifestAttempts 0 'resume skips verified collected row'
+Assert-Equal $resumed.SweepManifestAttempts 1 'cumulative manifest attempts'
+Assert-Equal $resumed.SweepCollectedTags 1 'complete inventory retained'
+$badInventory=Get-AdaptiveRemoteCatalog $invDiscovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $invFetcher -BlobFetcher {
+    param($family,$desc,$until)
+    throw (New-AdaptiveBlobLengthException 'CONTENT_LENGTH_MISMATCH' 'METADATA: blob length mismatch.' $desc.Bytes ($desc.Bytes+1))
+} -CompleteInventory
+$badRow=$badInventory.Candidates|Where-Object Name -ceq 'qwen-fixture:q5'
+Assert-Equal $badRow.InventoryStatus 'CONFIG_FETCH_INCOMPLETE' 'actual fetch failure remains unresolved'
+Assert-Equal $badRow.MetadataBlobFailure.Code 'CONTENT_LENGTH_MISMATCH' 'bounded diagnostic code retained'
+Assert-Equal $badRow.MetadataBlobFailure.ExpectedBytes $invCfg.Length 'expected bytes'
+Assert-Equal $badRow.MetadataBlobFailure.ObservedBytes ($invCfg.Length+1) 'reported bytes'
+Assert-Equal $badInventory.MetadataSweepComplete $false 'failed blob not accepted'
+$noWeights=@{}+$invManifest;$noWeights.HasLocalWeightLayer=$false
+$nonWeightInventory=Get-AdaptiveRemoteCatalog $invDiscovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$noWeights} -BlobFetcher $invBlob -CompleteInventory
+$nonWeightRow=$nonWeightInventory.Candidates|Where-Object Name -ceq 'qwen-fixture:q5'
+Assert-Equal $nonWeightRow.Status 'UNSUPPORTED_PROFILE' 'unsupported local runtime stays excluded'
+Assert-Equal $nonWeightRow.InventoryStatus 'COLLECTED' 'no recognized weight is not a metadata acquisition error'
+# Exact full-object range, never a prefix of a larger object.
+Assert-Equal (Test-AdaptiveExactBlobRange ([Net.Http.Headers.ContentRangeHeaderValue]::Parse('bytes 0-538/539')) 539) $true 'exact 539 byte response'
+Assert-Equal (Test-AdaptiveExactBlobRange ([Net.Http.Headers.ContentRangeHeaderValue]::Parse('bytes 0-538/540')) 539) $false 'larger upstream object rejected'
+Assert-Equal (Test-AdaptiveExactBlobRange ([Net.Http.Headers.ContentRangeHeaderValue]::Parse('bytes 0-537/539')) 539) $false 'partial object rejected'
+Assert-Equal (Test-AdaptiveExactBlobRange $null 539) $false 'missing range rejected'
+$invRoot=Join-Path ([IO.Path]::GetTempPath()) ('inventory-read-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($invRoot)
+    $invPath=Join-Path $invRoot 'inventory.json'
+    $invBytes=Get-AdaptiveJsonBytes $inventory
+    Write-AdaptiveAtomicBytes $invPath $invBytes
+    Assert-Equal (Read-AdaptiveRemoteCatalog $invPath (Get-AdaptiveSha256 $invBytes) '0.40.21').SweepCollectedTags 1 'pinned inventory evidence reopened'
+    $invRow.ConfigBase64=[Convert]::ToBase64String([byte[]](1,2,3))
+    $tampered=Get-AdaptiveJsonBytes $inventory
+    Write-AdaptiveAtomicBytes $invPath $tampered -Replace
+    Assert-Throws {Read-AdaptiveRemoteCatalog $invPath (Get-AdaptiveSha256 $tampered) '0.40.21'} 'inner config integrity checked even with new outer hash'
+}finally{if(Test-Path -LiteralPath $invRoot){Remove-Item -LiteralPath $invRoot -Recurse -Force}}
+Write-Host 'Complete inventory and duplicate descriptor controls passed.'

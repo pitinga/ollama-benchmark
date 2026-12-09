@@ -26,6 +26,7 @@ $previous=$null;$priorNames=@();$priorSweepAttempts=@{}
 $policy=if($EnforceReviewedSelection){'REVIEWED_SOURCE_V1'}else{'OBSERVE_REVIEWED_SOURCE_V1'}
 if($ResumeCatalogSha256){
     $previous=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath (Join-Path $root "$ResumeCatalogSha256.json")) $ResumeCatalogSha256 $OllamaVersion
+    if($previous.InventoryContract -cne 'COMPLETE_METADATA_V2'){throw 'CATALOG: previous snapshot used the admission-only contract; start a fresh complete inventory.'}
     if($previous.DiscoverySnapshotSha256 -cnotmatch '^[a-f0-9]{64}$' -or $previous.SelectionPolicy -cne $policy -or
         [string]$previous.SelectionEvidenceDocumentSha256 -cne [string]$SelectionEvidenceSha256){throw 'CATALOG: resume requires the same discovery and selection policy/evidence.'}
     $discoverySha=$previous.DiscoverySnapshotSha256
@@ -46,7 +47,7 @@ if($ResumeCatalogSha256){
     $null=Read-OfficialCatalogSnapshot $discoveryPath $discoverySha
 }
 $metadataDeadline=if($EnforceReviewedSelection -and !$SelectionEvidencePath){$deadline.AddSeconds(-30)}else{$deadline}
-$catalog=Get-AdaptiveRemoteCatalog $discovery $OllamaVersion $metadataDeadline $MaximumManifests -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -MetadataCacheDirectory (Join-Path $base 'metadata-blobs') -PriorAttemptedNames $priorNames -SkipPriorAttempted -PriorSweepAttempts $priorSweepAttempts
+$catalog=Get-AdaptiveRemoteCatalog $discovery $OllamaVersion $metadataDeadline $MaximumManifests -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -MetadataCacheDirectory (Join-Path $base 'metadata-blobs') -PriorAttemptedNames $priorNames -SkipPriorAttempted -PriorSweepAttempts $priorSweepAttempts -CompleteInventory
 $catalog.FamilySourceHints=$discovery.FamilySourceHints
 $catalog=Merge-AdaptiveCatalogSweep $catalog $previous $discoverySha $ResumeCatalogSha256
 if($EnforceReviewedSelection -and !$SelectionEvidencePath){
@@ -65,6 +66,7 @@ Write-Host "Remote catalog snapshot: $path"
 Write-Host "SHA256: $sha"
 Write-Host "Discovery SHA256: $discoverySha"
 Write-Host "Observed tags: $($catalog.DiscoveredTags); resolved: $($catalog.SweepResolvedTags); manifest attempts (batch / sweep): $($catalog.ManifestAttempts) / $($catalog.SweepManifestAttempts)"
+Write-Host "Verified manifests: $($catalog.SweepManifestObserved); configs: $($catalog.SweepConfigVerified); complete metadata: $($catalog.SweepCollectedTags); cloud-name policy skips: $($catalog.SweepCloudNameSkipped)"
 Write-Host "Metadata coverage: $($catalog.SweepCoverage); discovery coverage: $($catalog.DiscoveryCoverage); selection: $($catalog.SelectionPolicy)"
 $csv=Export-AdaptiveCatalogCsv $catalog (Join-Path $root "$sha.csv") $sha
 Write-Host "CSV: $($csv.Path); rows: $($csv.Rows); SHA256: $($csv.Sha256)"
@@ -74,4 +76,4 @@ if(!$PassThru){
 }
 if(!$catalog.MetadataSweepComplete){Write-Host "Resume frozen discovery: -ResumeCatalogSha256 $sha (retain same evidence and policy parameters). New run without resume refreshes tags."}
 
-if($PassThru){[ordered]@{Path=$path;Sha256=$sha;DiscoverySha256=$discoverySha;MetadataSweepComplete=$catalog.MetadataSweepComplete;DiscoveryCoverage=$catalog.DiscoveryCoverage;ObservedTags=$catalog.DiscoveredTags;ResolvedTags=$catalog.SweepResolvedTags;Csv=$csv}}
+if($PassThru){[ordered]@{Path=$path;Sha256=$sha;DiscoverySha256=$discoverySha;MetadataSweepComplete=$catalog.MetadataSweepComplete;DiscoveryCoverage=$catalog.DiscoveryCoverage;ObservedTags=$catalog.DiscoveredTags;ResolvedTags=$catalog.SweepResolvedTags;CollectedTags=$catalog.SweepCollectedTags;ManifestObserved=$catalog.SweepManifestObserved;ConfigVerified=$catalog.SweepConfigVerified;LicenseVerified=$catalog.SweepLicenseVerified;CloudNameSkipped=$catalog.SweepCloudNameSkipped;InventoryCounts=$catalog.InventoryCounts;SweepManifestAttempts=$catalog.SweepManifestAttempts;Csv=$csv}}

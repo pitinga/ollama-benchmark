@@ -16,7 +16,7 @@ concurrency:
 jobs:
   metadata-only:
     runs-on: windows-latest
-    timeout-minutes: 55
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,15 +26,17 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $receipt=$null
-          for($batch=0;$batch -lt 3;$batch++){
+          for($batch=0;$batch -lt 4;$batch++){
             if(!$receipt){
-              $receipt=& ./Get-Ollama-AdaptiveCatalog.ps1 -OllamaVersion 0.40.21 -Minutes 12 -ThrottleLimit 16 -PassThru
+              $receipt=& ./Get-Ollama-AdaptiveCatalog.ps1 -OllamaVersion 0.40.21 -Minutes 12 -ThrottleLimit 16 -MaximumManifests 128 -PassThru
             }else{
               $receipt=& ./Get-Ollama-AdaptiveCatalog.ps1 -OllamaVersion 0.40.21 -Minutes 12 -ThrottleLimit 16 -ResumeCatalogSha256 $receipt.Sha256 -PassThru
             }
             if(!$receipt.Sha256){throw 'CATALOG: missing immutable receipt.'}
+            if($batch -eq 0 -and ($receipt.MetadataSweepComplete -or $receipt.SweepManifestAttempts -gt 128)){throw 'CATALOG: forced partial checkpoint not demonstrated.'}
             if($receipt.MetadataSweepComplete){break}
           }
+          if($receipt.CollectedTags+$receipt.CloudNameSkipped -ne $receipt.ResolvedTags -or $receipt.ManifestObserved -lt $receipt.CollectedTags -or $receipt.ConfigVerified -lt $receipt.CollectedTags -or $receipt.LicenseVerified -lt $receipt.CollectedTags){throw 'CATALOG: collection accounting mismatch.'}
           $receipt|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'catalog-receipt.json') -Encoding utf8
           if(!$receipt.MetadataSweepComplete -or $receipt.DiscoveryCoverage -ne 'OBSERVED_PAGES_ONLY' -or $receipt.ObservedTags -ne $receipt.ResolvedTags){Write-Warning 'CATALOG: incomplete observed sweep; partial evidence retained.'}
       - name: Compare serial and bounded parallel metadata retrieval
@@ -51,7 +53,7 @@ jobs:
           $results|Select-Object Throttle,Observed,Resolved,WallSeconds,CpuSeconds,ProcessPeakWorkingSetBytes,RowIdentitySha256|Format-Table
           $same=(@($results.RowIdentitySha256|Sort-Object -Unique).Count -eq 1)
           $complete=(@($results|Where-Object {$_.Observed -ne $_.Resolved -or $_.ManifestAttempts -ne $_.Observed}).Count -eq 0)
-          [ordered]@{Commit=$env:GITHUB_SHA;Equivalent=$same;AllSamplesResolved=$complete;FullObservedInventory=$receipt.MetadataSweepComplete;DiscoveryCoverage=$receipt.DiscoveryCoverage;Scope='METADATA_ONLY';NetworkBytesMeasured=$false;NetworkRetriesMeasured=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'catalog-acceptance.json') -Encoding utf8
+          [ordered]@{Commit=$env:GITHUB_SHA;Equivalent=$same;AllSamplesResolved=$complete;FullObservedInventory=$receipt.MetadataSweepComplete;CollectedTags=$receipt.CollectedTags;CloudNameSkipped=$receipt.CloudNameSkipped;ManifestObserved=$receipt.ManifestObserved;ConfigVerified=$receipt.ConfigVerified;LicenseVerified=$receipt.LicenseVerified;DiscoveryCoverage=$receipt.DiscoveryCoverage;Scope='METADATA_ONLY';NetworkBytesMeasured=$false;NetworkRetriesMeasured=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'catalog-acceptance.json') -Encoding utf8
           if(!$same -or !$complete -or !$receipt.MetadataSweepComplete -or $receipt.DiscoveryCoverage -ne 'OBSERVED_PAGES_ONLY' -or $receipt.ObservedTags -ne $receipt.ResolvedTags -or $receipt.Csv.Rows -ne $receipt.ObservedTags){throw 'CATALOG: full coverage or comparison gate not satisfied.'}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
