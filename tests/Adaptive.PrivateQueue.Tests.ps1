@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Scheduler','Qualification','Checkpoint','Download','OwnedServer','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Scheduler','Qualification','Checkpoint','Download','OwnedServer','RemoteCatalog','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Candidate($Family,$Tag,$Digest,$Size,$Quant='Q4_K_M'){
     [ordered]@{Name="$Family"+':'+$Tag;Family=$Family;Tag=$Tag;Digest=$Digest;ParametersB=$Size;SizeBytes=$Size*1GB
@@ -87,6 +87,10 @@ $queueId='9'*64
 $digest='a'*64
 function Make-Profile([string]$Cache,[double]$Rate,[bool]$Complete=$true,[string]$Effective=$Cache) {
     $identity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';QueueIdentity=$queueId;ManifestDigest=$digest;RuntimeProfile=@{RequestedKvCache=$Cache}}
+    if($script:historyFixtureIdentity){
+        $identity.Hardware=$script:historyFixtureIdentity.Hardware;$identity.Workload=$script:historyFixtureIdentity.Workload
+        $identity.OllamaVersion=$script:historyFixtureIdentity.OllamaVersion;$identity.RuntimeProfile.ExecutableSha256=$script:historyFixtureIdentity.ExecutableSha256
+    }
     $bytes=Get-AdaptiveJsonBytes $identity;$id=Get-AdaptiveSha256 $bytes
     $dir=Join-Path $root $id;$null=[IO.Directory]::CreateDirectory($dir)
     Write-AdaptiveAtomicBytes (Join-Path $dir 'identity.json') $bytes -Replace
@@ -160,6 +164,58 @@ try {
     $descendant.Status='PENDING';$descendant.Remove('BranchPrune');$descendant.Remove('BranchPruneSha256')
     Assert-Throws {Set-AdaptivePrivateBranchPruning $root $branchNodes ('8'*64)} 'cross queue evidence rejected'
     Assert-Equal $descendant.Status 'PENDING' 'different queue cannot skip'
+
+    # The historical helper reopens the original pinned catalog and review.
+    $oldQueue=$queueId
+    $oldFixtureNode=New-ReviewedBranchFixture 'fixture:3b' $digest 3
+    $oldCandidate=Candidate fixture 3b $digest 3
+    $oldReviewRecord=Review $digest
+    foreach($field in @('Geometry','BranchEvidence','BranchEvidenceSha256')){$oldReviewRecord[$field]=$oldFixtureNode.Review[$field]}
+    $oldCatalogDoc=[ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion='0.40.21';Candidates=@($oldCandidate)}
+    $catBytes=Get-AdaptiveJsonBytes $oldCatalogDoc;$catHash=Get-AdaptiveSha256 $catBytes
+    $oldReviewDoc=[ordered]@{Schema=1;CatalogSha256=$catHash;Reviews=@($oldReviewRecord)}
+    $revBytes=Get-AdaptiveJsonBytes $oldReviewDoc;$revHash=Get-AdaptiveSha256 $revBytes
+    foreach($dir in @('catalogs','automatic-reviews')){$null=[IO.Directory]::CreateDirectory((Join-Path $root $dir))}
+    Write-AdaptiveAtomicBytes (Join-Path $root "catalogs/$catHash.json") $catBytes
+    Write-AdaptiveAtomicBytes (Join-Path $root "automatic-reviews/$revHash.json") $revBytes
+    $historyIdentity=[ordered]@{Schema=1;Protocol='3.8';CatalogSha256=$catHash;ReviewSha256=$revHash;Hardware=@{RamBytes=16GB}
+        SourceSha256=('c'*64);ExecutableSha256=('d'*64);Caches=@('q8_0','q4_0');EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
+        ProtectedModelsDirectory='fixture';Workload=(Get-AdaptivePolicy);SelectionPolicy='LEGACY_UNFILTERED';OllamaVersion='0.40.21'}
+    $queueId=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $historyIdentity)
+    $historyQueueDir=Join-Path $root "private-queues/$queueId"
+    $null=[IO.Directory]::CreateDirectory($historyQueueDir)
+    Write-AdaptiveAtomicBytes (Join-Path $historyQueueDir 'identity.json') (Get-AdaptiveJsonBytes $historyIdentity)
+    $script:historyFixtureIdentity=$historyIdentity
+    try{$oldFixtureNode.Profiles=@((Make-Profile 'q8_0' 4.8),(Make-Profile 'q4_0' 4.9))}finally{$script:historyFixtureIdentity=$null}
+    $oldFixtureNode.Status='CONFIRMED_REJECTED'
+    Set-AdaptivePrivateBranchPruning $root @($oldFixtureNode) $queueId -CrossBatchIdentity $historyIdentity
+    $nextIdentity=[ordered]@{}
+    foreach($k in $historyIdentity.Keys){$nextIdentity[$k]=$historyIdentity[$k]}
+    $nextIdentity.CatalogSha256='e'*64;$nextIdentity.ReviewSha256='f'*64
+    $nextQueue=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $nextIdentity)
+    $newTarget=New-ReviewedBranchFixture 'fixture:12b' ('b'*64) 12
+    Set-AdaptivePrivateBranchPruning $root @($newTarget) $nextQueue -CrossBatchIdentity $nextIdentity
+    Assert-Equal $newTarget.Status 'SKIPPED_ANCESTOR_BELOW_FLOOR' 'historical exact scope skips larger reviewed branch'
+    Assert-Equal $newTarget.BranchPrune.Method 'VERIFIED_CROSS_BATCH_BRANCH_PRUNE_V1' 'distinct cross-batch receipt'
+    Assert-Equal $newTarget.BranchPrune.AncestorQueue $queueId 'original queue ownership preserved'
+    Assert-Equal $newTarget.Profiles.Count 0 'historical profiles not transferred'
+    $historyScope=Get-AdaptivePrivateBranchHistoryScope $historyIdentity
+    $attemptedTarget=New-ReviewedBranchFixture 'fixture:13b-alias' ('3'*64) 13
+    Save-AdaptivePrivateBranchAttempt $root $historyScope $attemptedTarget.Digest $queueId
+    Set-AdaptivePrivateBranchPruning $root @($attemptedTarget) $nextQueue -CrossBatchIdentity $nextIdentity
+    Assert-Equal $attemptedTarget.Status 'PENDING' 'digest attempted in earlier queue remains resumable'
+    $changedIdentity=[ordered]@{}
+    foreach($k in $nextIdentity.Keys){$changedIdentity[$k]=$nextIdentity[$k]}
+    $changedIdentity.ExecutableSha256='2'*64
+    $changedQueue=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $changedIdentity)
+    $differentRuntime=New-ReviewedBranchFixture 'fixture:14b' ('4'*64) 14
+    Set-AdaptivePrivateBranchPruning $root @($differentRuntime) $changedQueue -CrossBatchIdentity $changedIdentity
+    Assert-Equal $differentRuntime.Status 'PENDING' 'changed executable invalidates inherited pruning'
+    [IO.File]::AppendAllText((Join-Path $root "automatic-reviews/$revHash.json"),' ')
+    $tamperedTarget=New-ReviewedBranchFixture 'fixture:15b' ('5'*64) 15
+    Set-AdaptivePrivateBranchPruning $root @($tamperedTarget) $nextQueue -CrossBatchIdentity $nextIdentity
+    Assert-Equal $tamperedTarget.Status 'PENDING' 'changed historical review prevents pruning'
+    $queueId=$oldQueue
 
     Write-AdaptivePrivateQueueRejection $root $n $queueId
     Write-AdaptivePrivateQueueRejection $root $n $queueId

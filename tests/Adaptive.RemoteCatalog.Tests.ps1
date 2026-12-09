@@ -189,3 +189,11 @@ Assert-Equal $fairSweep.MetadataSweepComplete $false 'failure prevents complete 
 # row with the explicit cloud-name policy when no manifest was examined.
 $unverifiedRemote=@{Candidates=@(@{Name='one:latest';Status='EXCLUDED_REMOTE';MetadataAttempted=$false},@{Name='two:cloud';Status='EXCLUDED_REMOTE';MetadataAttempted=$false})}
 Assert-Equal (@(Get-AdaptiveResolvedSweepNames $unverifiedRemote) -join ',') 'two:cloud' 'only explicit cloud-name hint resolved without manifest'
+
+# Exact manifest descriptor exported without requesting the weights.
+$weightManifest=@{}+$manifest
+$weightManifest.Descriptors=@($manifest.Descriptors)+@(@{Digest=('7'*64);Bytes=1GB;MediaType='application/vnd.ollama.image.model'})
+$weightCatalog=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$weightManifest} -BlobFetcher $sweepBlob
+Assert-Equal $weightCatalog.Candidates[0].ModelWeightDescriptors.Count 1 'model weight descriptor exported'
+Assert-Equal $weightCatalog.Candidates[0].ModelWeightDescriptors[0].Digest ('7'*64) 'weight digest from manifest'
+Assert-Equal $weightCatalog.Candidates[0].ModelWeightDescriptors[0].Bytes 1GB 'weight bytes exact'

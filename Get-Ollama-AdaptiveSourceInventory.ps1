@@ -36,4 +36,5 @@ Write-Host "SHA256: $sha"
 Write-Host "Repositories: $($inventory.RepositoryCount); attempted: $($inventory.AttemptedRepositories); next offset: $($inventory.NextRepositoryOffset)"
 $inventory.StatusCounts|Format-Table
 if($inventory.NextRepositoryOffset -lt $inventory.RepositoryCount){Write-Host "Next slice: -RepositoryOffset $($inventory.NextRepositoryOffset) (same pinned catalog)."}
+Write-Host "Exact model-layer matches: $(@($inventory.VariantModelLayerMatches).Count)"
 Write-Host 'Source evidence requires independent review; zero verified actual developers inferred.'

@@ -75,6 +75,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $identity=[ordered]@{Schema=1;Protocol='3.8';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
         ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
+        OllamaVersion='0.40.21';SelectionPolicy=if($catalog.SelectionPolicy){$catalog.SelectionPolicy}else{'LEGACY_UNFILTERED'}
         ProtectedModelsDirectory=$ProtectedModelsDirectory;Workload=(Get-AdaptivePolicy)}
     $identityBytes=Get-AdaptiveJsonBytes $identity
     $queueId=Get-AdaptiveSha256 $identityBytes
@@ -259,8 +260,17 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
-    $applyBranchPruning={param($queueRows) Set-AdaptivePrivateBranchPruning $root $queueRows $queueId}
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning
+    $applyBranchPruning={param($queueRows)
+        if($AutoReview){Set-AdaptivePrivateBranchPruning $root $queueRows $queueId -CrossBatchIdentity $identity -Deadline $deadline}
+        else{Set-AdaptivePrivateBranchPruning $root $queueRows $queueId -Deadline $deadline}
+    }
+    $historyScope=if($AutoReview){Get-AdaptivePrivateBranchHistoryScope $identity}else{$null}
+    $beforeAttempt={param($node)
+        if($historyScope -and $node.Quantization -cin @('Q2_K','Q3_K_M','Q4_K_M')){
+            Save-AdaptivePrivateBranchAttempt $root $historyScope $node.Digest $queueId
+        }
+    }
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning -BeforeAttempt $beforeAttempt
     if ($Discover -and $inputs){$null=Set-AdaptiveAutomaticBatchAdvance $root $inputs $nodes}
     $attemptedCount=@($nodes|Where-Object Attempted).Count
     $profileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count}

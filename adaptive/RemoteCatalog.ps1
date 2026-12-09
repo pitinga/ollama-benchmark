@@ -415,6 +415,7 @@ function Get-AdaptiveRemoteCatalog {
                 if (!(ConvertTo-AdaptiveDigest $manifest.Digest) -or $manifest.SizeBytes -le 0) {throw 'METADATA: invalid manifest evidence.'}
                 $row.Digest=$manifest.Digest;$row.SizeBytes=$manifest.SizeBytes
                 $row.ConfigDigest=$manifest.ConfigDigest;$row.LicenseDigests=@($manifest.LicenseDigests)
+                $row.ModelWeightDescriptors=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'}|ForEach-Object {[ordered]@{Digest=$_.Digest;Bytes=$_.Bytes}})
                 $row.ManifestDigestHeaderVerified=($manifest.DigestHeaderVerified -eq $true)
                 if (!$manifest.HasLocalWeightLayer) {$row.Status='UNSUPPORTED_PROFILE';$row.MetadataIssue='NO_RECOGNIZED_LOCAL_WEIGHT_LAYER';$rows.Add($row);continue}
                 $metadataPhase='CONFIG_DESCRIPTOR'

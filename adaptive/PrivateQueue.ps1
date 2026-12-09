@@ -158,11 +158,148 @@ function Get-AdaptivePrivateQueueOutcome {
     # Full performance alone is not full quality/comparison completion.
     'PERFORMANCE_RECORDED'
 }
-# A branch skip does not imply a measured result or an eviction receipt.
-# Scope is the same immutable queue identity (catalog/review/hardware/source).
+function Get-AdaptivePrivatePruneMaximum {
+    param([string]$Root,$Ancestor,[string]$QueueIdentity)
+    if((Get-AdaptivePrivateQueueOutcome $Root $Ancestor $QueueIdentity) -cne 'CONFIRMED_REJECTED'){return}
+    $rates=[Collections.Generic.List[double]]::new()
+    foreach($profile in $Ancestor.Profiles){
+        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Ancestor.Digest $QueueIdentity
+        $q=$data.Qualifications[0]
+        if(!@($q.Measurements).Count){return}
+        foreach($measurement in $q.Measurements){
+            $d=Get-AdaptiveRateDecision -Samples @($measurement.Samples) -ScreeningComplete
+            if(!$d.Prune -or $d.ValidSamples -ne @($measurement.Samples).Count){return}
+            $rates.Add([double]$d.MaximumRate)
+        }
+    }
+    if(!$rates.Count){return}
+    $maximum=($rates.ToArray()|Measure-Object -Maximum).Maximum
+    if($maximum -lt (Get-AdaptivePolicy).PruneBelowTokensPerSecond){return $maximum}
+}
+# Only the catalog/review digests may vary. All runtime/policy fields
+# remain part of the scope. Changed source/hardware cannot inherit pruning.
+function Get-AdaptivePrivateBranchHistoryScope {
+    param($Identity)
+    if(!$Identity -or $Identity.Schema -ne 1 -or $Identity.Protocol -cne '3.8' -or
+        $Identity.CatalogSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Identity.ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $Identity.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Identity.ExecutableSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        !$Identity.Hardware -or !$Identity.Workload -or $Identity.EndpointPolicy -cne 'PRIVATE_LOOPBACK_DYNAMIC_V1' -or
+        $Identity.SelectionPolicy -cnotin @('REVIEWED_SOURCE_V1','OBSERVE_REVIEWED_SOURCE_V1','LEGACY_UNFILTERED') -or
+        ($Identity.Caches -join ',') -cne 'q8_0,q4_0' -or $Identity.OllamaVersion -cne '0.40.21'){return}
+    $scope=[ordered]@{}
+    foreach($key in @($Identity.Keys|Sort-Object -CaseSensitive)){
+        if($key -cnotin @('CatalogSha256','ReviewSha256')){$scope[$key]=$Identity[$key]}
+    }
+    Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $scope)
+}
+function Get-AdaptivePrivateBranchHistoryDirectory {
+    param([string]$Root,[string]$Scope,[string]$BranchKey)
+    if($Scope -cnotmatch '^[a-f0-9]{64}$' -or !$BranchKey){throw 'QUEUE: invalid branch history scope.'}
+    $keyHash=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($BranchKey))
+    Assert-AdaptiveStagePath (Join-Path $Root "branch-history/$Scope/$keyHash") -MayNotExist
+}
+function Read-AdaptivePrivateBranchHistoryJson {
+    param([string]$Path,[string]$Sha256,[long]$MaximumBytes=4MB)
+    if($Sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid historical identity.'}
+    $file=Get-Item -LiteralPath (Assert-AdaptiveStagePath $Path) -ErrorAction Stop
+    if($file -isnot [IO.FileInfo] -or $file.Length -gt $MaximumBytes -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'QUEUE: invalid historical evidence file.'}
+    $bytes=[IO.File]::ReadAllBytes($file.FullName)
+    if($bytes.Length -gt $MaximumBytes -or (Get-AdaptiveSha256 $bytes) -cne $Sha256){throw 'QUEUE: historical evidence hash mismatch.'}
+    ConvertFrom-AdaptiveJson ([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
+}
+# A digest attempted in any earlier compatible automatic batch remains
+# independently resumable; never discard work because an alias appears
+# in a later catalog. Persist before preparation/download, under queue locks.
+function Get-AdaptivePrivateBranchAttemptPath {
+    param([string]$Root,[string]$Scope,[string]$Digest)
+    if($Scope -cnotmatch '^[a-f0-9]{64}$' -or $Digest -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid attempt identity.'}
+    Assert-AdaptiveStagePath (Join-Path $Root "branch-history/$Scope/attempted/$Digest.json") -MayNotExist
+}
+function Save-AdaptivePrivateBranchAttempt {
+    param([string]$Root,[string]$Scope,[string]$Digest,[string]$QueueIdentity)
+    if($QueueIdentity -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid attempt queue.'}
+    $path=Get-AdaptivePrivateBranchAttemptPath $Root $Scope $Digest
+    if([IO.File]::Exists($path)){return}
+    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Scope=$Scope;ManifestDigest=$Digest;FirstQueue=$QueueIdentity}))
+}
+function Test-AdaptivePrivatePriorBranchAttempt {
+    param([string]$Root,[string]$Scope,[string]$Digest)
+    # Any marker, including an unreadable or invalid one, conservatively
+    # prevents pruning. This is not a positive receipt or a score.
+    try{$path=Get-AdaptivePrivateBranchAttemptPath $Root $Scope $Digest
+        Test-Path -LiteralPath $path -ErrorAction Stop
+    }catch{return $true}
+}
+function Save-AdaptivePrivateBranchHistory {
+    param([string]$Root,[string]$Scope,[string]$QueueIdentity,$Branch,$Node)
+    # The index is a locator only. Readers reopen original pinned evidence.
+    $record=[ordered]@{Schema=1;Method='CROSS_BATCH_BRANCH_ANCESTOR_V1';Scope=$Scope;Queue=$QueueIdentity
+        BranchKey=$Branch.Key;Name=$Node.Name;ManifestDigest=$Node.Digest;BranchEvidenceSha256=$Branch.EvidenceSha256
+        Profiles=@($Node.Profiles)}
+    $bytes=Get-AdaptiveJsonBytes $record
+    $hash=Get-AdaptiveSha256 $bytes
+    $dir=Get-AdaptivePrivateBranchHistoryDirectory $Root $Scope $Branch.Key
+    $null=[IO.Directory]::CreateDirectory($dir)
+    $path=Assert-AdaptiveStagePath (Join-Path $dir "$hash.json") -MayNotExist
+    if(![IO.File]::Exists($path)){
+        if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).AvailableFreeSpace-$bytes.Length -lt (Get-AdaptivePolicy).ReportDiskReserveBytes){return}
+        Write-AdaptiveAtomicBytes $path $bytes
+    }
+    $null=Read-AdaptivePrivateBranchHistoryJson $path $hash
+}
+function Get-AdaptivePrivateHistoricalBranches {
+    param([string]$Root,[string]$Scope,[string]$BranchKey,[string]$CurrentQueue,[datetime]$Deadline)
+    $dir=Get-AdaptivePrivateBranchHistoryDirectory $Root $Scope $BranchKey
+    if(![IO.Directory]::Exists($dir)){return}
+    $files=@(Get-ChildItem -LiteralPath $dir -File -Filter '*.json'|Select-Object -First 129)
+    if($files.Count -gt 128){Write-Warning '[QUEUE] Branch history exceeds review budget; no historical pruning.';return}
+    foreach($file in @($files|Sort-Object Name)){
+        if($Deadline -le [datetime]::UtcNow.AddSeconds(2)){break}
+        if($file.BaseName -cnotmatch '^[a-f0-9]{64}$'){continue}
+        try{
+            $record=Read-AdaptivePrivateBranchHistoryJson $file.FullName $file.BaseName
+            if($record.Schema -ne 1 -or $record.Method -cne 'CROSS_BATCH_BRANCH_ANCESTOR_V1' -or
+                $record.Scope -cne $Scope -or $record.BranchKey -cne $BranchKey -or $record.Queue -cnotmatch '^[a-f0-9]{64}$' -or
+                $record.Queue -ceq $CurrentQueue){continue}
+            $identity=Read-AdaptivePrivateBranchHistoryJson (Join-Path $Root "private-queues/$($record.Queue)/identity.json") $record.Queue
+            if((Get-AdaptivePrivateBranchHistoryScope $identity) -cne $Scope){continue}
+            $oldCatalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath (Join-Path $Root "catalogs/$($identity.CatalogSha256).json")) $identity.CatalogSha256 $identity.OllamaVersion
+            $oldReview=Read-AdaptivePrivateBranchHistoryJson (Join-Path $Root "automatic-reviews/$($identity.ReviewSha256).json") $identity.ReviewSha256
+            if($oldReview.CatalogSha256 -cne $identity.CatalogSha256){continue}
+            $oldNodes=New-AdaptivePrivateQueue $oldCatalog $oldReview
+            $matching=@($oldNodes|Where-Object {$_.Name -ceq $record.Name -and $_.Digest -ceq $record.ManifestDigest -and $_.InitialStatus -ceq 'PENDING'})
+            if($matching.Count -ne 1){continue}
+            $ancestor=$matching[0];$branch=Get-AdaptivePrivateReviewedBranch $ancestor
+            if(!$branch -or $branch.Key -cne $BranchKey -or $branch.EvidenceSha256 -cne $record.BranchEvidenceSha256){continue}
+            $ancestor.Profiles=@($record.Profiles)
+            Assert-AdaptiveUniqueCacheEvidence $ancestor.Profiles
+            if($ancestor.Profiles.Count -ne 2){continue}
+            $consistent=$true
+            foreach($profile in $ancestor.Profiles){
+                $pilot=Read-AdaptivePrivateBranchHistoryJson (Join-Path $Root "$($profile.Campaign)/identity.json") $profile.Campaign
+                if($pilot.OllamaVersion -cne $identity.OllamaVersion -or
+                    $pilot.RuntimeProfile.ExecutableSha256 -cne $identity.ExecutableSha256 -or
+                    (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pilot.Hardware)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity.Hardware)) -or
+                    (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pilot.Workload)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity.Workload))){$consistent=$false;break}
+            }
+            if(!$consistent -or $null -eq (Get-AdaptivePrivatePruneMaximum $Root $ancestor $record.Queue)){continue}
+            $ancestor.Status='CONFIRMED_REJECTED'
+            [ordered]@{Node=$ancestor;Branch=$branch;Queue=$record.Queue;HistorySha256=$file.BaseName}
+        }catch{
+            Write-AdaptiveOperationalEvent 'BRANCH_HISTORY_INVALID' @{EvidenceSha256=$file.BaseName;ErrorSha256=(Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message)))}
+        }
+    }
+}
+# No profile, score or eviction authorization is transferred to a descendant.
 function Set-AdaptivePrivateBranchPruning {
-    param([string]$Root,$Nodes,[string]$QueueIdentity)
+    param([string]$Root,$Nodes,[string]$QueueIdentity,$CrossBatchIdentity,[datetime]$Deadline=[datetime]::MaxValue)
     if($QueueIdentity -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid pruning identity.'}
+    $scope=$null
+    if($CrossBatchIdentity){
+        if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $CrossBatchIdentity)) -cne $QueueIdentity){throw 'QUEUE: current pruning identity mismatch.'}
+        $scope=Get-AdaptivePrivateBranchHistoryScope $CrossBatchIdentity
+    }
     $branches=@{}
     foreach($node in @($Nodes|Where-Object {$_.Status -cin @('PENDING','CONFIRMED_REJECTED')})){
         # Most auto-discovered rows do not have reviewed branch evidence.
@@ -175,33 +312,35 @@ function Set-AdaptivePrivateBranchPruning {
     foreach($key in @($branches.Keys|Sort-Object -CaseSensitive)){
         $members=@($branches[$key].ToArray()|Sort-Object {$_.Node.ParametersB},{$_.Node.Name})
         $pending=@($members|Where-Object {$_.Node.Status -ceq 'PENDING' -and !$_.Node.Attempted -and !$_.Node.EverAttempted -and !@($_.Node.Profiles).Count})
-        if(!$pending.Count){continue}
-        foreach($entry in @($members|Where-Object {$_.Node.Status -ceq 'CONFIRMED_REJECTED'})){
+        $ancestors=@($members|Where-Object {$_.Node.Status -ceq 'CONFIRMED_REJECTED'})
+        if($scope -and $pending.Count){
+            try{$ancestors+=@(Get-AdaptivePrivateHistoricalBranches $Root $scope $key $QueueIdentity $Deadline)}
+            catch{Write-AdaptiveOperationalEvent 'BRANCH_HISTORY_READ_FAILED' @{ErrorSha256=(Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message)))} }
+        }
+        foreach($entry in @($ancestors|Sort-Object {$_.Node.ParametersB},{$_.Node.Name},{$_.Queue})){
+            if($Deadline -le [datetime]::UtcNow.AddSeconds(2)){return}
             $ancestor=$entry.Node
-            # Re-open both immutable receipts; never inherit a stale label.
-            if((Get-AdaptivePrivateQueueOutcome $Root $ancestor $QueueIdentity) -cne 'CONFIRMED_REJECTED'){continue}
-            $rates=[Collections.Generic.List[double]]::new();$complete=$true
-            foreach($profile in $ancestor.Profiles){
-                $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ancestor.Digest $QueueIdentity
-                $q=$data.Qualifications[0]
-                foreach($measurement in $q.Measurements){
-                    $d=Get-AdaptiveRateDecision -Samples @($measurement.Samples) -ScreeningComplete
-                    if(!$d.Prune -or $d.ValidSamples -ne @($measurement.Samples).Count){$complete=$false;break}
-                    $rates.Add([double]$d.MaximumRate)
-                }
-                if(!$complete){break}
+            $ancestorQueue=if($entry.Queue){$entry.Queue}else{$QueueIdentity}
+            $maximum=Get-AdaptivePrivatePruneMaximum $Root $ancestor $ancestorQueue
+            if($null -eq $maximum){continue}
+            if($scope -and $ancestorQueue -ceq $QueueIdentity){
+                try{Save-AdaptivePrivateBranchHistory $Root $scope $QueueIdentity $entry.Branch $ancestor}
+                catch{Write-AdaptiveOperationalEvent 'BRANCH_HISTORY_WRITE_FAILED' @{Digest=$ancestor.Digest;ErrorSha256=(Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message)))} }
             }
-            if(!$complete -or !$rates.Count){continue}
-            $maximum=($rates.ToArray()|Measure-Object -Maximum).Maximum
-            if($maximum -ge (Get-AdaptivePolicy).PruneBelowTokensPerSecond){continue}
+            if(!$pending.Count){continue}
             foreach($target in $pending){
                 $node=$target.Node
                 if($node.Status -cne 'PENDING' -or $node.Digest -ceq $ancestor.Digest -or
                     [double]$node.ParametersB -le [double]$ancestor.ParametersB){continue}
+                if($scope -and (Test-AdaptivePrivatePriorBranchAttempt $Root $scope $node.Digest)){continue}
                 $receipt=[ordered]@{Schema=1;Method='VERIFIED_SAME_QUEUE_BRANCH_PRUNE_V1';Queue=$QueueIdentity
                     BranchKey=$key;AncestorName=$ancestor.Name;AncestorDigest=$ancestor.Digest;AncestorParametersB=$ancestor.ParametersB
                     AncestorEvidenceSha256=$entry.Branch.EvidenceSha256;AncestorProfiles=@($ancestor.Profiles);MaximumObservedRate=$maximum
                     DescendantDigest=$node.Digest;DescendantParametersB=$node.ParametersB;DescendantEvidenceSha256=$target.Branch.EvidenceSha256}
+                if($ancestorQueue -cne $QueueIdentity){
+                    $receipt.Method='VERIFIED_CROSS_BATCH_BRANCH_PRUNE_V1';$receipt.AncestorQueue=$ancestorQueue
+                    $receipt.HistoryScope=$scope;$receipt.HistorySha256=$entry.HistorySha256
+                }
                 $node.BranchPrune=$receipt
                 $node.BranchPruneSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt)
                 $node.Status='SKIPPED_ANCESTOR_BELOW_FLOOR'
@@ -223,7 +362,7 @@ function Get-AdaptivePrivateBranchInventory {
         $null=$keys[$branch.Key].Add([double]$node.ParametersB)
     }
     foreach($set in $keys.Values){$sizes[[string]$set.Count]=1+[int]$sizes[[string]$set.Count]}
-    [ordered]@{Scope='ADMITTED_Q2_Q3_Q4_SAME_QUEUE';VerifiedCandidates=$verified;UnverifiedSingletons=$singletons;VerifiedBranches=$keys.Count
+    [ordered]@{Scope='ADMITTED_Q2_Q3_Q4_REVIEWED_BRANCHES';VerifiedCandidates=$verified;UnverifiedSingletons=$singletons;VerifiedBranches=$keys.Count
         TotalBranches=$keys.Count+$singletons;VerifiedBranchDistinctSizeCounts=$sizes;SkippedDescendants=$skipped}
 }
 function Write-AdaptivePrivateQueueRejection {
@@ -254,7 +393,7 @@ function Invoke-AdaptivePrivateQueue {
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
         [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional,
-        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning)
+        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning,[scriptblock]$BeforeAttempt)
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
     if($ApplyBranchPruning){$null=& $ApplyBranchPruning $Nodes}
@@ -278,6 +417,7 @@ function Invoke-AdaptivePrivateQueue {
         }
         $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $FamilyHistory.ToArray()
         if (!$node) {break}
+        if($BeforeAttempt){$null=& $BeforeAttempt $node}
         $node.Attempted=$true;$node.EverAttempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
         Write-Host ("[{0:HH:mm:ss}] [MODEL] {1} | {2} | {3:N1} MiB | preparing verified private store" -f (Get-Date),$node.Name,$node.Quantization,($node.SizeBytes/1MB))
         & $Save $Nodes

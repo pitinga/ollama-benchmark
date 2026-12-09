@@ -91,7 +91,7 @@ Assert-Equal $partial.FamilySourceHints.b.FamilyPageFetched $false 'failed page 
 . (Join-Path $PSScriptRoot '../adaptive/Checkpoint.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/SourceInventory.ps1')
 $fixtureRevision='a'*40
-[byte[]]$metadataFixture=Get-AdaptiveJsonBytes @{id='Example/new-model';sha=$fixtureRevision;author='Example';pipeline_tag='text-generation';cardData=@{base_model=@('Meta/base');base_model_relation='finetune'};tags=@('text-generation','gguf');private=$false}
+[byte[]]$metadataFixture=Get-AdaptiveJsonBytes @{id='Example/new-model';sha=$fixtureRevision;author='Example';pipeline_tag='text-generation';cardData=@{base_model=@('Meta/base');base_model_relation='finetune'};tags=@('text-generation','gguf','code');private=$false;siblings=@(@{rfilename='model-Q2_K.gguf';size=1234;lfs=@{sha256=('b'*64);size=1234}},@{rfilename='bad.gguf';size=1;lfs=@{sha256=('e'*64);size=2}})}
 $cardFixture=[Text.Encoding]::UTF8.GetBytes('# Model card fixture: published repository is not proof of training authorship.')
 $script:sourceRequests=[Collections.Generic.List[string]]::new()
 $sourceFetcher={
@@ -102,7 +102,10 @@ $sourceFetcher={
     if($revision -cne $fixtureRevision){throw 'unpinned README'}
     return ,$cardFixture
 }
-$inventoryCatalog=@{FamilySourceHints=[ordered]@{
+$inventoryCatalog=@{Candidates=@(
+    @{Name='family-a:2b';Digest=('d'*64);ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})},
+    @{Name='family-a:wrong-size';Digest=('e'*64);ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1235})},
+    @{Name='family-a:multi';Digest=('f'*64);ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234},@{Digest=('c'*64);Bytes=10})});FamilySourceHints=[ordered]@{
     'family-a'=@{Links=@('https://huggingface.co/Example/new-model','https://github.com/example/model')}
     'family-b'=@{Links=@('https://huggingface.co/Example/new-model/blob/main/README.md','https://huggingface.co/Other/model')}
 }}
@@ -116,6 +119,13 @@ Assert-Equal $sourceInventory.Repositories[0].ReportedAuthor 'Example' 'API repo
 Assert-Equal ($null -eq $sourceInventory.Repositories[0].ActualDeveloper) $true 'repository owner never becomes actual developer'
 Assert-Equal $sourceInventory.Repositories[0].BaseModels[0] 'Meta/base' 'base model recorded separately'
 Assert-Equal $sourceInventory.Repositories[0].Specialties.Count 0 'task tags never authorize classification'
+Assert-Equal ($sourceInventory.Repositories[0].DeclaredTaskHints -join ',') 'CODING_DECLARED,TEXT_GENERATION' 'declared task hints distinct from approved specialties'
+Assert-Equal $sourceInventory.Repositories[0].GgufFiles.Count 1 'invalid LFS size rejected'
+Assert-Equal $sourceInventory.VariantModelLayerMatches.Count 1 'only exact single layer hash and size match'
+Assert-Equal $sourceInventory.VariantModelLayerMatches[0].Name 'family-a:2b' 'variant identity retained'
+Assert-Equal $sourceInventory.VariantModelLayerMatches[0].MatchCount 1 'single file match'
+Assert-Equal ($null -eq $sourceInventory.VariantModelLayerMatches[0].ActualDeveloper) $true 'matching weights are not authorship'
+Assert-Equal $sourceInventory.VariantModelLayerMatches[0].Specialties.Count 0 'matching file cannot approve scope'
 Assert-Equal $sourceInventory.Repositories[0].SourceSha256 (Get-AdaptiveSha256 $cardFixture) 'exact model-card bytes hash'
 Assert-Equal $sourceInventory.Repositories[0].MetadataSha256 (Get-AdaptiveSha256 $metadataFixture) 'exact API bytes hash'
 Assert-Equal ($script:sourceRequests -join ',') 'Example/new-model/metadata,Example/new-model/card' 'two bounded requests'
