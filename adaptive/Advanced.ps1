@@ -4,9 +4,9 @@
 # Never mutate the desktop server or its persistent environment.
 function Get-AdaptiveControlledServerEnvironment {
     param([ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
-        [Parameter(Mandatory)][string]$ModelsDirectory,[ValidateRange(11434,65535)][int]$Port=11434)
+        [Parameter(Mandatory)][string]$ModelsDirectory,[ValidateRange(11434,65535)][int]$Port=11434,[switch]$CpuOnly)
     if (![IO.Directory]::Exists($ModelsDirectory)) {throw 'PROFILE: model directory missing.'}
-    [ordered]@{
+    $environment=[ordered]@{
         OLLAMA_HOST="127.0.0.1:$Port"
         OLLAMA_MODELS=[IO.Path]::GetFullPath($ModelsDirectory)
         OLLAMA_NO_CLOUD='1'
@@ -21,6 +21,14 @@ function Get-AdaptiveControlledServerEnvironment {
         LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K=$Cache
         LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V=$Cache
     }
+    if ($CpuOnly) {
+        # Explicit CPU-only sessions must not discover optional GPU backends.
+        # Ordinary benchmark sessions retain the GPU-enabled default.
+        $environment.OLLAMA_VULKAN='0'
+        $environment.OLLAMA_IGPU_ENABLE='0'
+        foreach($key in @('CUDA_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','GGML_VK_VISIBLE_DEVICES','GPU_DEVICE_ORDINAL')){$environment[$key]='-1'}
+    }
+    $environment
 }
 function Get-AdaptiveRunnerLaunchEvidence {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$FreshLog,

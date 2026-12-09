@@ -13,6 +13,15 @@ try {
     Assert-Equal $profile.OLLAMA_NO_CLOUD '1' 'cloud disabled'
     Assert-Equal $profile.OLLAMA_IGPU_ENABLE '1' 'integrated GPU explicitly enabled'
     Assert-Equal $profile.OLLAMA_VULKAN '1' 'Vulkan explicitly enabled'
+    $cpu=Get-AdaptiveControlledServerEnvironment q4_0 $root -Port 11435 -CpuOnly
+    Assert-Equal $cpu.OLLAMA_VULKAN '0' 'CPU-only disables Vulkan discovery'
+    Assert-Equal $cpu.OLLAMA_IGPU_ENABLE '0' 'CPU-only disables iGPU'
+    foreach($key in @('CUDA_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','GGML_VK_VISIBLE_DEVICES','GPU_DEVICE_ORDINAL')){
+        Assert-Equal $cpu[$key] '-1' "CPU-only device visibility: $key"
+        Assert-Equal ($profile.Contains($key)) $false "ordinary mode retains original environment: $key"
+    }
+    Assert-Equal $cpu.OLLAMA_KV_CACHE_TYPE 'q4_0' 'CPU mode retains cache'
+    Assert-Equal $cpu.OLLAMA_NO_CLOUD '1' 'CPU mode retains local-only gate'
     Assert-Equal (Select-AdaptivePrivatePort 11435 -CanBind {param($p);$p -eq 11436}) 11436 'foreign preferred listener selects alternative'
     Assert-Equal (Select-AdaptivePrivatePort 65535 -CanBind {param($p);$p -eq 11435}) 11435 'bounded port search wraps'
     Assert-Throws {Select-AdaptivePrivatePort 11435 -CanBind {$false}} 'no port never stops another service'
@@ -43,9 +52,9 @@ try {
     }
     & {
         $script:attempts=0
-        function Start-AdaptiveOwnedServerAttempt { $script:attempts++;if($script:attempts -eq 1){throw 'SERVER: listener startup failed.'};@{Version='fixture'} }
+        function Start-AdaptiveOwnedServerAttempt { param([switch]$CpuOnly) $script:attempts++;Assert-Equal ([bool]$CpuOnly) $true 'CPU-only propagated through retry';if($script:attempts -eq 1){throw 'SERVER: listener startup failed.'};@{Version='fixture'} }
         function Test-AdaptivePrivatePilotOffline {param($BenchmarkRoot,$Port,[switch]$IgnorePreferredListener);$true}
-        $started=Start-AdaptiveOwnedServer $root ('b'*64) $root 'ollama.exe' ([datetime]::UtcNow.AddMinutes(3)) -FreeBytes {3GB}
+        $started=Start-AdaptiveOwnedServer $root ('b'*64) $root 'ollama.exe' ([datetime]::UtcNow.AddMinutes(3)) -FreeBytes {3GB} -CpuOnly
         Assert-Equal $started.Version 'fixture' 'bounded retry after clean startup failure'
         Assert-Equal $script:attempts 2 'exactly one startup retry'
         function Start-AdaptiveOwnedServerAttempt {$script:attempts++;throw 'SERVER: private blob changed.'}

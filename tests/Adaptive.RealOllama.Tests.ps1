@@ -37,10 +37,10 @@ if ($CrashRoot -or $CrashCampaign){
                 Start-Sleep -Seconds 45
                 throw 'REAL_CI: startup crash controller did not terminate worker.'
             }
-            $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -Cache $workerIdentity.RuntimeProfile.RequestedKvCache -StartupObserver $startupFault
+            $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -CpuOnly -Cache $workerIdentity.RuntimeProfile.RequestedKvCache -StartupObserver $startupFault
             throw 'REAL_CI: startup crash marker not reached.'
         }
-        $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -Cache $workerIdentity.RuntimeProfile.RequestedKvCache
+        $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -CpuOnly -Cache $workerIdentity.RuntimeProfile.RequestedKvCache
         $workerCandidate=@{Name=$workerSession.ModelName;Digest=$workerIdentity.ManifestDigest}
         $workerProbe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$workerIdentity.Hardware.LogicalCpus)) 2048 64
         $script:AdaptiveOperationLogPath=Join-Path $workerRoot 'crash-operational.jsonl'
@@ -268,12 +268,14 @@ try {
     $siblingPromotion=Invoke-AdaptivePrivateStorePromotion $root $sibling.Digest $protected $deadline $offline
     if ($siblingPromotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw 'REAL_CI: second promotion failed.'}
     Assert-AdaptiveAutomaticReviewStore $root $sibling.Digest $siblingReview $deadline
-    $session=Start-AdaptiveOwnedServer $root $sibling.Digest $protected $exe $deadline -Cache q8_0 -Port $port
+    $session=Start-AdaptiveOwnedServer $root $sibling.Digest $protected $exe $deadline -CpuOnly -Cache q8_0 -Port $port
+    $negativeRequests=@{Count=0}
     $siblingRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
         # Deliberately malformed options only on the first real generation,
         # never on the inventory, load or unload request. The real server
         # must return HTTP 400; no response or measurement is mocked.
         if ($path -ceq '/api/generate' -and $body.prompt -and $body.stream -eq $true){
+            $negativeRequests['Count']++
             $badBody=$body.Clone();$badBody.options='not-an-options-object'
             return (Invoke-AdaptiveOwnedServerRequest $session $path $badBody $timeout $until $guard $wallBudget)
         }
@@ -305,18 +307,23 @@ try {
         Invoke-AdaptiveRuntimeProbe $c $p $deadline $failureAdmit $failureJournal -Request $siblingRequest -ProfileStart $failureProfileStart -ProfileVerify $failureProfileVerify
     }
     $failureResult=Invoke-AdaptiveCheckpointedProbe $failureStore $failureCandidate $failureProbe $failureMeasure
-    if ($failureResult.Status -cne 'GENERATION_ERROR_DEFERRED' -or $failureResult.Reason -cne 'HTTP_ERROR: 400 from /api/generate' -or
+    # Persist pre-failure evidence before enforcing the same real HTTP gate.
+    $negativeDiagnostic=[ordered]@{Stage='NEGATIVE_GENERATION';ManifestDigest=$sibling.Digest;CpuOnly=$session.CpuOnly;Status=$failureResult.Status;Reason=$failureResult.Reason
+        MalformedRequests=$negativeRequests['Count'];RuntimeGpuBytes=$failureResult.RuntimeGpuBytes;RuntimeBytes=$failureResult.RuntimeBytes;Samples=@($failureResult.Samples).Count}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $negativeDiagnostic)
+    $negativeDiagnostic|ConvertTo-Json -Compress|Write-Host
+    if ($negativeRequests['Count'] -ne 1 -or $failureResult.Status -cne 'GENERATION_ERROR_DEFERRED' -or $failureResult.Reason -cne 'HTTP_ERROR: 400 from /api/generate' -or
         @($failureResult.Samples).Count -ne 0 -or (Get-AdaptiveContextDecision $failureProbe $failureResult).Prune -or
         @(Get-ChildItem -LiteralPath (Join-Path $failureStore.Directory 'probes') -Filter '*.json' -File).Count -or
         (Read-AdaptiveStageJson $failureStore.Journal).State -cne 'CLEARED' -or
         @((Invoke-AdaptiveOwnedServerRequest $session '/api/ps' $null 15 $deadline).Data.models).Count){
-        throw "REAL_CI: negative real generation did not isolate correctly (status=$($failureResult.Status), reason=$($failureResult.Reason))."
+        throw "REAL_CI: negative real generation did not isolate correctly (status=$($failureResult.Status), reason=$($failureResult.Reason), malformedRequests=$($negativeRequests['Count']), gpuBytes=$($failureResult.RuntimeGpuBytes), totalBytes=$($failureResult.RuntimeBytes))."
     }
     Stop-AdaptiveOwnedServer $session;$session=$null
     if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: failed candidate server not offline.'}
     $failureEvidence=[ordered]@{FailedManifest=$sibling.Digest;Status=$failureResult.Status;Reason=$failureResult.Reason
-        CheckpointWritten=$false;Samples=0;OwnedRunnerCleared=$true;ServerStopped=$true;FollowingManifest=$manifest.Digest;FollowingValidSamples=0}
-    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $failureEvidence)
+        CheckpointWritten=$false;Samples=0;MalformedRequests=$negativeRequests['Count'];CpuOnly=$true;OwnedRunnerCleared=$true;ServerStopped=$true;FollowingManifest=$manifest.Digest;FollowingValidSamples=0}
+    Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-phase4.json') (Get-AdaptiveJsonBytes $failureEvidence) -Replace
     Write-Host 'REAL_CI: real HTTP 400 isolated; next independently reviewed candidate will measure.'
     $evidenceDir=Join-Path $root 'ci-storage-fixtures'
     $decisionDir=Join-Path $root 'download-staging/retention-decisions'
@@ -363,7 +370,7 @@ try {
     # artifacts written by the first server. No synthetic tree cleanup.
     $promotion=Invoke-AdaptivePrivateStorePromotion $root $manifest.Digest $protected $deadline $offline
     if ($promotion.Status -cne 'PRIVATE_STORE_PREPARED_NOT_RUNTIME_VERIFIED'){throw 'REAL_CI: warm promotion failed.'}
-    $session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $deadline -Cache $cache -Port $port
+    $session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $deadline -CpuOnly -Cache $cache -Port $port
     Write-Host 'REAL_CI: owned server identity and private inventory verified.'
     $request={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
         Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
@@ -469,7 +476,7 @@ try {
                 foreach($key in @($foreignInfo.Environment.Keys)){
                     if ($key -match '(?i)^(OLLAMA_|LLAMA_ARG_)' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$'){$null=$foreignInfo.Environment.Remove($key)}
                 }
-                $foreignEnvironment=Get-AdaptiveControlledServerEnvironment q8_0 $foreignModels -Port $foreignPort
+                $foreignEnvironment=Get-AdaptiveControlledServerEnvironment q8_0 $foreignModels -Port $foreignPort -CpuOnly
                 foreach($key in $foreignEnvironment.Keys){$foreignInfo.Environment[$key]=$foreignEnvironment[$key]}
                 $foreignInfo.ArgumentList.Add('serve')
                 $foreignJob=[AdaptiveBenchmark.OwnedJob]::new()
@@ -573,7 +580,7 @@ try {
     # after model load, and exercise the same bounded restart used in production.
     $recoveryState=@{Session=$null;Restarts=0;Injected=$false}
     $recoveryDeadline=[datetime]::UtcNow.AddMinutes(4)
-    $recoveryState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -Cache $cache
+    $recoveryState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -CpuOnly -Cache $cache
     try {
         $probe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
         $recoveryRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
@@ -590,7 +597,7 @@ try {
         $recoveryProfileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $recoveryState.Session $cursor) $cache -Probe $p}
         $recoveryMeasure={param($candidate,$interruptedProbe)
             $once={Invoke-AdaptiveRuntimeProbe $candidate $interruptedProbe $recoveryDeadline $admit $recoveryJournal -Request $recoveryRequest -ProfileStart $recoveryProfileStart -ProfileVerify $recoveryProfileVerify}
-            $restart={Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -Cache $cache}
+            $restart={Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -CpuOnly -Cache $cache}
             Invoke-AdaptiveRestartablePrivateProbe $recoveryState $root $recoveryDeadline $once $restart
         }
         $recoveredResult=Invoke-AdaptiveCheckpointedProbe $store $local $probe $recoveryMeasure
@@ -684,7 +691,7 @@ public static class AdaptiveHostedFault {
         if ((Get-FileHash -LiteralPath $startupArchive -Algorithm SHA256).Hash -cne $startupReceiptHash){throw 'REAL_CI: startup receipt not preserved.'}
         $startupRecovered=$null
         try {
-            $startupRecovered=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe ([datetime]::UtcNow.AddMinutes(2)) -Cache $cache
+            $startupRecovered=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe ([datetime]::UtcNow.AddMinutes(2)) -CpuOnly -Cache $cache
             Assert-AdaptiveOwnedServer $startupRecovered
         } finally {if ($startupRecovered){Stop-AdaptiveOwnedServer $startupRecovered}}
         if (!(Test-AdaptivePrivatePilotOffline $root $port)){throw 'REAL_CI: startup recovery not offline.'}
@@ -707,7 +714,7 @@ public static class AdaptiveHostedFault {
             $raceState.Listener.ExclusiveAddressUse=$true
             $raceState.Listener.Start()
         }
-        $raceServer=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe ([datetime]::UtcNow.AddMinutes(4)) -Cache $cache -Port 11435 -StartupObserver $raceObserver
+        $raceServer=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe ([datetime]::UtcNow.AddMinutes(4)) -CpuOnly -Cache $cache -Port 11435 -StartupObserver $raceObserver
         if ($raceState.Attempts -ne 2 -or !$raceState.Listener -or $raceServer.Port -eq $raceState.Port){throw 'REAL_CI: actual bind race did not retry on a fresh port.'}
         $raceForeign=@(Get-AdaptivePrivatePortListeners $raceState.Port)
         if ($raceForeign.Count -ne 1 -or $raceForeign[0].OwningProcess -ne $PID){throw 'REAL_CI: race fixture was not preserved.'}
@@ -723,7 +730,7 @@ public static class AdaptiveHostedFault {
     $beforeMissing=@(Get-ChildItem -LiteralPath (Join-Path $root 'owned-server-logs') -Directory).Count
     $missingRejected=$false
     try {
-        $unexpected=Start-AdaptiveOwnedServer $root $manifest.Digest $protected (Join-Path $root 'missing-ollama/ollama.exe') ([datetime]::UtcNow.AddMinutes(2)) -Cache $cache
+        $unexpected=Start-AdaptiveOwnedServer $root $manifest.Digest $protected (Join-Path $root 'missing-ollama/ollama.exe') ([datetime]::UtcNow.AddMinutes(2)) -CpuOnly -Cache $cache
         Stop-AdaptiveOwnedServer $unexpected
     } catch {$missingRejected=$true}
     if (!$missingRejected -or @(Get-ChildItem -LiteralPath (Join-Path $root 'owned-server-logs') -Directory).Count -ne $beforeMissing){throw 'REAL_CI: missing executable not rejected before launch.'}
@@ -731,7 +738,7 @@ public static class AdaptiveHostedFault {
     if (!$IncompatibleOllamaExecutable){throw 'REAL_CI: missing incompatible version fixture.'}
     $versionFailure=$null
     try {
-        $incompatibleSession=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $IncompatibleOllamaExecutable ([datetime]::UtcNow.AddMinutes(2)) -Cache $cache
+        $incompatibleSession=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $IncompatibleOllamaExecutable ([datetime]::UtcNow.AddMinutes(2)) -CpuOnly -Cache $cache
         Stop-AdaptiveOwnedServer $incompatibleSession
     } catch {$versionFailure=$_.Exception.Message}
     if ($versionFailure -cne 'SERVER: private store protocol only validated for Ollama 0.40.21.' -or !(Test-AdaptivePrivatePilotOffline $root $port)){
@@ -753,7 +760,7 @@ public static class AdaptiveHostedFault {
                 foreach($key in @($foreignInfo.Environment.Keys)){
                     if ($key -match '(?i)^(OLLAMA_|LLAMA_ARG_)' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$'){$null=$foreignInfo.Environment.Remove($key)}
                 }
-                $foreignEnvironment=Get-AdaptiveControlledServerEnvironment q8_0 $foreignModels -Port $foreignPort
+                $foreignEnvironment=Get-AdaptiveControlledServerEnvironment q8_0 $foreignModels -Port $foreignPort -CpuOnly
                 foreach($key in $foreignEnvironment.Keys){$foreignInfo.Environment[$key]=$foreignEnvironment[$key]}
                 $foreignInfo.ArgumentList.Add('serve')
                 $foreignJob=[AdaptiveBenchmark.OwnedJob]::new()
@@ -768,7 +775,7 @@ public static class AdaptiveHostedFault {
                 if (@($foreignListeners|Where-Object {$_.OwningProcess -ne $foreignProcess.Id -or $_.LocalAddress -cne '127.0.0.1'}).Count){throw 'REAL_CI: independent listener ownership mismatch.'}
                 if ((Invoke-AdaptiveLocalRequest '/api/version' $null 5 ([datetime]::UtcNow.AddSeconds(8)) -Port $foreignPort).Data.version -cne '0.40.21'){throw 'REAL_CI: independent server not healthy.'}
             }
-            $faultState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -Cache $cache
+            $faultState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -CpuOnly -Cache $cache
             $faultProbe=New-AdaptiveProbe "real-ci-$faultKind-2k" 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
             $faultObserver={
                 Assert-AdaptiveOwnedServer $faultState.Session
@@ -808,7 +815,7 @@ public static class AdaptiveHostedFault {
             $faultProfileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $faultState.Session $cursor) $cache -Probe $p}
             $faultMeasure={param($candidate,$interruptedProbe)
                 $faultOnce={Invoke-AdaptiveRuntimeProbe $candidate $interruptedProbe $faultDeadline $admit $faultJournal -Request $faultRequest -ProfileStart $faultProfileStart -ProfileVerify $faultProfileVerify}
-                $faultRestart={Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -Cache $cache}
+                $faultRestart={Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -CpuOnly -Cache $cache}
                 Invoke-AdaptiveRestartablePrivateProbe $faultState $root $faultDeadline $faultOnce $faultRestart
             }
             $faultResult=Invoke-AdaptiveCheckpointedProbe $store $local $faultProbe $faultMeasure

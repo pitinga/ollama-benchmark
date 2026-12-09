@@ -309,7 +309,7 @@ function Start-AdaptiveOwnedServerAttempt {
         [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
-        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair,[scriptblock]$StartupObserver)
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair,[scriptblock]$StartupObserver,[switch]$CpuOnly)
     Initialize-AdaptiveOwnedJob
     $digest=ConvertTo-AdaptiveDigest $ManifestDigest
     if (!$digest) {throw 'SERVER: invalid manifest digest.'}
@@ -374,7 +374,7 @@ function Start-AdaptiveOwnedServerAttempt {
         foreach($key in @($info.Environment.Keys)){
             if ($key -match '(?i)^(OLLAMA_|LLAMA_ARG_)' -or $key -match '(?i)^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$') {$null=$info.Environment.Remove($key)}
         }
-        $environment=Get-AdaptiveControlledServerEnvironment $Cache $layout.ModelsDirectory -Port $Port
+        $environment=Get-AdaptiveControlledServerEnvironment $Cache $layout.ModelsDirectory -Port $Port -CpuOnly:$CpuOnly
         foreach($key in $environment.Keys){$info.Environment[$key]=$environment[$key]}
         foreach($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'OwnedServerChild.ps1'),'-SessionDirectory',$directory,'-OllamaExecutable',$exe,'-Nonce',$nonce)){$info.ArgumentList.Add($arg)}
         $session.Job=[AdaptiveBenchmark.OwnedJob]::new($nonce)
@@ -429,7 +429,7 @@ function Start-AdaptiveOwnedServerAttempt {
         if (($running -isnot [array] -and $running -isnot [Collections.IList]) -or $running.Count) {throw 'SERVER: private server not idle.'}
         $session.Version=$version;$session.ExecutableSha256=$hash;$session.ModelsDirectory=$layout.ModelsDirectory
         Write-Host "[SERVER] Verified Ollama $version, private inventory and idle state on port $Port"
-        $session.ModelName=$layout.ModelName;$session.Show=$show;$session.RequestedKvCache=$Cache
+        $session.ModelName=$layout.ModelName;$session.Show=$show;$session.RequestedKvCache=$Cache;$session.CpuOnly=[bool]$CpuOnly
         Write-AdaptiveAtomicBytes $session.Receipt (Get-AdaptiveJsonBytes @{Schema=1;State='RUNNING_VERIFIED_INVENTORY';ManifestDigest=$digest;Cache=$Cache;Port=$Port;Pid=$session.Process.Id;StartedUtc=$session.StartedUtc;WrapperPid=$session.Wrapper.Id;WrapperStartedUtcTicks=$session.Wrapper.StartTime.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture);ExecutableSha256=$hash;JobProof='NAMED_KILL_ON_CLOSE_V1';JobNonce=$nonce;OllamaVersion=$version}) -Replace
         $session
     } catch {
@@ -454,11 +454,11 @@ function Start-AdaptiveOwnedServer {
         [Parameter(Mandatory)][string]$ProtectedModelsDirectory,[Parameter(Mandatory)][string]$OllamaExecutable,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
         [ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',[ValidateRange(11435,65535)][int]$Port=11435,
-        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair,[scriptblock]$StartupObserver)
+        [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes},$ExternalDraftPair,[scriptblock]$StartupObserver,[switch]$CpuOnly)
     $observerArgs=@{}
     if ($StartupObserver){$observerArgs.StartupObserver=$StartupObserver}
     for($attempt=1;$attempt -le 2;$attempt++){
-        try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair @observerArgs)}
+        try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair -CpuOnly:$CpuOnly @observerArgs)}
         catch {
             if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.','SERVER: private port taken during startup.','HTTP_TIMEOUT: bounded request timed out.') -or
                 $DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or

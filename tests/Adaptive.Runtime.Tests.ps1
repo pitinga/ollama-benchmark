@@ -59,6 +59,12 @@ Assert-Equal $d.MemoryObservation.ObservedSystemFreeRamDropBytes 0 'no inferred 
 Assert-Equal $d.MemoryObservation.RunnerAllocationBytes 2GB 'actual runner allocation kept separate'
 Assert-Equal $d.MemoryObservation.RunnerGpuAllocationBytes 0 'CPU placement actual'
 Assert-Equal $d.MemoryObservation.CalibrationStatus 'OBSERVED_NOT_CALIBRATED' 'not a calibrated prediction'
+$script:events.Clear()
+$largeRam={if($script:loaded){4GB}else{12GB}}
+$largeObservation=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $largeRam
+Assert-Equal $largeObservation.Status 'OK' 'large observed RAM delta does not overflow'
+Assert-Equal $largeObservation.MemoryObservation.ObservedSystemFreeRamDropBytes 8GB '64-bit runtime RAM observation'
+$script:events.Clear()
 Assert-Equal $d.Samples[0].Workload 'RAW_CODE_CONTINUATION_V1' 'workload recorded'
 Assert-Equal ($d.Samples[0].PromptSha256 -cne $d.Samples[1].PromptSha256) $true 'repeat identities distinct'
 Assert-Equal $script:performancePrompts[0] (New-AdaptivePerformancePrompt $p.InputTarget 0) 'fixed prompt across equivalent settings'

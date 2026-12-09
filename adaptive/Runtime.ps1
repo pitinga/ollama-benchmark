@@ -325,7 +325,7 @@ function Invoke-AdaptiveRuntimeProbe {
         }
     }
     if ($placementRejected){
-        Write-Warning "[PROFILE] $($Probe.Id): requested CPU/GPU placement not respected; verified idle, skipping configuration."
+        Write-Warning "[PROFILE] $($Probe.Id): requested CPU/GPU placement not respected; requested GPU=$($Probe.Gpu), observed GPU bytes=$($allocation.size_vram), total bytes=$($allocation.size); verified idle, skipping configuration."
         return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status='PROFILE_UNVERIFIED';Reason='PLACEMENT_NOT_HONORED';Samples=@();Stable=$false;RetrievalPassed=$false;RuntimeGpuBytes=$allocation.size_vram;RuntimeBytes=$allocation.size}
     }
     if ($generationDeferred -or $timeDeferred){
@@ -346,7 +346,7 @@ function Invoke-AdaptiveRuntimeProbe {
     $memoryObservation=[ordered]@{Schema=1;Method='SYSTEM_FREE_RAM_SAMPLED_V1';CalibrationStatus='OBSERVED_NOT_CALIBRATED'
         EstimatedWorkloadRamBytes=$admission.RequiredRamBytes;EstimatedDedicatedCreditBytes=$admission.DedicatedCreditBytes
         BeforeLoadFreeBytes=$stats.BeforeLoad;MinimumActiveFreeBytes=$stats.ActiveMinimum;AfterUnloadFreeBytes=$stats.AfterUnload
-        ObservedSystemFreeRamDropBytes=[long][math]::Max(0,($stats.BeforeLoad-$stats.ActiveMinimum))
+        ObservedSystemFreeRamDropBytes=[math]::Max(0L,([long]$stats.BeforeLoad-[long]$stats.ActiveMinimum))
         RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$allocation.size_vram}
     Write-Host ("[RAM] {0} | pre-load {1:N2} GiB | active min {2:N2} GiB | after unload {3:N2} GiB" -f $Probe.Id,($stats.BeforeLoad/1GB),($stats.ActiveMinimum/1GB),($stats.AfterUnload/1GB))
     [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
