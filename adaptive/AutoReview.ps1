@@ -38,6 +38,33 @@ function Get-AdaptiveRecognizedLicenseText {
         }
     }
 }
+# Inventory evidence is intentionally separate from authorization to stage.
+# A missing, pointer-only or unrecognized license is not an exclusion rule.
+function Get-AdaptiveLicenseInventoryEvidence {
+    param($Catalog,$Manifest)
+    $refs=Get-AdaptiveLicenseReferences
+    $digests=@($Manifest.LicenseDigests|Sort-Object -Unique)
+    $records=@(foreach($digest in $digests){
+        $status='UNKNOWN';$id=$null
+        if($digest -cnotmatch '^[a-f0-9]{64}$'){$status='INVALID_DIGEST'}
+        elseif(!$Catalog.LicenseTexts -or !$Catalog.LicenseTexts.Contains($digest)){$status='MISSING_TEXT'}
+        else{
+            $licenseText=$Catalog.LicenseTexts[$digest]
+            if($licenseText -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($licenseText) -gt 256KB -or
+                (Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($licenseText))) -cne $digest){$status='INVALID_TEXT_IDENTITY'}
+            elseif(!$licenseText.Trim()){$status='EMPTY_TEXT'}
+            elseif($licenseText.Trim() -cmatch '^(?:\.\.?/)+[A-Za-z0-9._/-]+$'){$status='POINTER_ONLY'}
+            else{
+                $id=Get-AdaptiveRecognizedLicenseText $licenseText $refs
+                $status=if($id){'RECOGNIZED_REFERENCE'}else{'UNRECOGNIZED_TEXT'}
+            }
+        }
+        [ordered]@{Digest=$digest;Status=$status;LicenseId=$id}
+    })
+    [ordered]@{Policy='PERSONAL_LOCAL_FREE_V1';Status=if(!$records.Count){'MISSING_LAYER'}elseif(@($records|Where-Object {$_.Status -cne 'RECOGNIZED_REFERENCE'}).Count){'REVIEW_REQUIRED'}else{'RECOGNIZED_REFERENCES'}
+        ApprovedExclusionConditions=@('PAYMENT_REQUIRED','PROHIBITS_INTENDED_USE')
+        Layers=$records;ExclusionDecision='NOT_EVALUATED';Authorization='NOT_ESTABLISHED'}
+}
 function Get-AdaptiveApprovedLicense {
     param($Catalog,$Manifest)
     $references=Get-AdaptiveLicenseReferences
@@ -357,6 +384,7 @@ function New-AdaptiveAutomaticReviews {
             if ($manifest.Digest -cne $item.Digest -or $manifest.SizeBytes -ne $item.SizeBytes -or
                 (@($manifest.LicenseDigests|Sort-Object -Unique) -join ',') -cne (@($item.LicenseDigests|Sort-Object -Unique) -join ',')){$row.Status='REMOTE_MANIFEST_CHANGED';continue}
             $reviewPhase='LICENSE'
+            $row.LicenseInventory=Get-AdaptiveLicenseInventoryEvidence $Catalog $manifest
             $license=Get-AdaptiveApprovedLicense $Catalog $manifest
             if (!$license){$row.Status='LICENSE_REVIEW_REQUIRED';continue}
             $reviewPhase='MODEL_DESCRIPTOR'

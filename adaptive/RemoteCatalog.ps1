@@ -201,6 +201,7 @@ function Get-AdaptiveRemoteCatalog {
     $started=[datetime]::UtcNow
     $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{}
     $configCache=@{};$configCacheBytes=0L;$configCacheHits=0
+    $consumedConfigs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $work=[Collections.Generic.List[object]]::new()
     for($round=0;$round -lt $roundCount;$round++) {
         foreach($family in $families) {
@@ -294,16 +295,18 @@ function Get-AdaptiveRemoteCatalog {
                 if (!(ConvertTo-AdaptiveDigest $manifest.Digest) -or $manifest.SizeBytes -le 0) {throw 'METADATA: invalid manifest evidence.'}
                 $row.Digest=$manifest.Digest;$row.SizeBytes=$manifest.SizeBytes
                 $row.ConfigDigest=$manifest.ConfigDigest;$row.LicenseDigests=@($manifest.LicenseDigests)
+                $row.ManifestDigestHeaderVerified=($manifest.DigestHeaderVerified -eq $true)
                 if (!$manifest.HasLocalWeightLayer) {$row.Status='UNSUPPORTED_PROFILE';$row.MetadataIssue='NO_RECOGNIZED_LOCAL_WEIGHT_LAYER';$rows.Add($row);continue}
                 $metadataPhase='CONFIG_DESCRIPTOR'
                 $config=@($manifest.Descriptors|Where-Object {$_.Digest -ceq $manifest.ConfigDigest -and $_.MediaType -ceq 'application/vnd.docker.container.image.v1+json'})
                 if ($config.Count -ne 1) {throw 'METADATA: missing exact config descriptor.'}
                 $metadataPhase='CONFIG_FETCH'
-                if($configCache.ContainsKey($manifest.ConfigDigest)){$bytes=$configCache[$manifest.ConfigDigest];$configCacheHits++}
-                elseif($parallel -and $windowConfigs.ContainsKey($manifest.ConfigDigest)){$bytes=$windowConfigs[$manifest.ConfigDigest];$configCacheHits++}
+                if($configCache.ContainsKey($manifest.ConfigDigest)){$bytes=$configCache[$manifest.ConfigDigest];if($consumedConfigs.Contains($manifest.ConfigDigest)){$configCacheHits++}}
+                elseif($parallel -and $windowConfigs.ContainsKey($manifest.ConfigDigest)){$bytes=$windowConfigs[$manifest.ConfigDigest];if($consumedConfigs.Contains($manifest.ConfigDigest)){$configCacheHits++}}
                 else{$bytes=& $BlobFetcher $row.Family $config[0] $Deadline}
                 $metadataPhase='CONFIG_VALIDATE'
                 $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight
+                $null=$consumedConfigs.Add($manifest.ConfigDigest)
                 if(!$configCache.ContainsKey($manifest.ConfigDigest) -and $configCacheBytes+$bytes.Length -le 8MB){$configCache[$manifest.ConfigDigest]=$bytes;$configCacheBytes+=$bytes.Length}
                 if ($row.Status -ceq 'REMOTE_REVIEW_REQUIRED') {
                     $metadataPhase='LICENSE_FETCH'
@@ -331,10 +334,16 @@ function Get-AdaptiveRemoteCatalog {
             $rows.Add($row)
         }
     }
+    $digestGroups=@($rows|Where-Object {ConvertTo-AdaptiveDigest $_.Digest}|Group-Object -Property {$_.Digest})
+    $aliases=@(foreach($group in $digestGroups){if($group.Count -gt 1){
+        $names=@($group.Group|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){1}else{0}}},@{Expression={$_.Name}}|ForEach-Object {$_.Name})
+        [ordered]@{Digest=$group.Name;Names=$names;PreferredDisplayName=$names[0]}
+    }})
     [ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion=$OllamaVersion
         DiscoveryCoverage=$Discovery.Coverage;Coverage='OBSERVED_REMOTE_METADATA_ONLY';DiscoveredTags=$rows.Count
         ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})
         ThrottleLimit=if($parallel){$ThrottleLimit}else{1};ElapsedSeconds=([datetime]::UtcNow-$started).TotalSeconds;ConfigCacheBytes=$configCacheBytes;ConfigCacheHits=$configCacheHits
+        DistinctManifestDigests=$digestGroups.Count;ManifestAliasGroups=@($aliases|Sort-Object {$_.Digest})
         MetadataSweepComplete=($attempts -eq $work.Count -and !@($rows|Where-Object {$_.Status -ceq 'REMOTE_METADATA_REQUIRED'}).Count)}
 }
 function Read-AdaptiveRemoteCatalog {

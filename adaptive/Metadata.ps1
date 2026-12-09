@@ -61,6 +61,7 @@ function Get-AdaptiveRegistryManifest {
         $header=if ($response.Headers.Contains('Docker-Content-Digest')) {@($response.Headers.GetValues('Docker-Content-Digest'))[0]} else {''}
         $raw=$memory.ToArray()
         $manifest=ConvertFrom-AdaptiveRegistryManifest $raw $header
+        $manifest.DigestHeaderVerified=[bool]$header
         if ($IncludeRaw) {$manifest.RawBytes=$raw}
         $manifest
     } finally {

@@ -252,3 +252,17 @@ Assert-Equal $ramReview.Outcomes[0].Status 'HARDWARE_INELIGIBLE' 'lower bound re
 Assert-Equal $ramReview.Outcomes[0].RequiredRamBytes 9GB 'exact RAM operands'
 Assert-Equal $ramReview.Outcomes[0].DeficitBytes 1GB 'exact RAM deficit'
 Assert-Equal $ramReview.ManifestAttempts 0 'ineligible model no network'
+
+# Inventory can explain unknown license evidence without authorizing staging
+# or assigning a restrictive exclusion by keyword.
+$pointer='../../../Qwen/Qwen2-7B/LICENSE'
+$pointerDigest=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($pointer))
+$licenseFixture=@{LicenseTexts=@{$pointerDigest=$pointer}}
+$licenseManifest=@{LicenseDigests=@($pointerDigest)}
+$licenseEvidence=Get-AdaptiveLicenseInventoryEvidence $licenseFixture $licenseManifest
+Assert-Equal $licenseEvidence.Layers[0].Status 'POINTER_ONLY' 'relative license reference'
+Assert-Equal $licenseEvidence.ExclusionDecision 'NOT_EVALUATED' 'unknown not restrictive exclusion'
+Assert-Equal $licenseEvidence.Authorization 'NOT_ESTABLISHED' 'inventory is not authorization'
+Assert-Equal (Get-AdaptiveLicenseInventoryEvidence @{} @{LicenseDigests=@()}).Status 'MISSING_LAYER' 'missing layer retained'
+$licenseFixture.LicenseTexts[$pointerDigest]='changed'
+Assert-Equal (Get-AdaptiveLicenseInventoryEvidence $licenseFixture $licenseManifest).Layers[0].Status 'INVALID_TEXT_IDENTITY' 'tampered license evidence'
