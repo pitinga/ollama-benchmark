@@ -2,6 +2,10 @@
 
 Read [HANDOFF.md](HANDOFF.md), current main, active PRs, current workflow definitions and the owner's global engineering policy in the private repository `pitinga/pitinga-development`, `docs/CI-DEVELOPMENT-CYCLES.md`, before making changes. If the private policy is not accessible, follow the rules below; do not assume other private access.
 
+## PowerShell CSV convention (owner, 2026-12-08)
+
+Never use the obsolete `-NoTypeInformation` parameter in PowerShell scripts. CSV export already omits type information by default. Use `-IncludeTypeInformation` only when the output contract explicitly requires it. Remove obsolete occurrences during review rather than suppressing the warning; preserve existing CSV encoding, delimiter and schema.
+
 ## Mandatory development cycles
 
 - One substantial coherent development cycle: code, tests, corrections, documentation and handoff together. Prefer one atomic multi-file commit.
