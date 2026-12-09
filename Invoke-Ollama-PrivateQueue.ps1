@@ -103,6 +103,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'PENDING'})) {
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
+            $node.EverAttempted=($old[0].EverAttempted -eq $true -or $old[0].AttemptedThisRun -eq $true -or @($old[0].Profiles).Count -gt 0)
             Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
             foreach($profile in @($old[0].Profiles)){
                 $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
@@ -117,6 +118,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             $node.Q5AuthorizationSha256=$auth.Sha256;$node.Status='PENDING'
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1){throw 'Q5: missing saved candidate.'}
+            $node.EverAttempted=($old[0].EverAttempted -eq $true -or $old[0].AttemptedThisRun -eq $true -or @($old[0].Profiles).Count -gt 0)
             Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
             foreach($profile in @($old[0].Profiles)){
                 $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
@@ -142,12 +144,16 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     }
     $save={
         param($queueRows)
-        $rows=@(foreach($row in $queueRows){[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
+        $rows=@(foreach($row in $queueRows){$record=[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
-            Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;LicensePolicy=$row.Review.LicensePolicy;LicensePolicySha256=$row.Review.LicensePolicySha256;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}})
+            Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;LicensePolicy=$row.Review.LicensePolicy;LicensePolicySha256=$row.Review.LicensePolicySha256;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}
+            if($row.EverAttempted){$record.EverAttempted=$true}
+            if($row.BranchPrune){$record.BranchPrune=$row.BranchPrune;$record.BranchPruneSha256=$row.BranchPruneSha256}
+            $record
+        })
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
             GlobalCoverageComplete=$false;QualityComplete=$false;FamilyHistory=$queueFamilyHistory.ToArray();FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
-            WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
+            BranchInventory=(Get-AdaptivePrivateBranchInventory $queueRows);WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
     }
     $reject={
         param($queueNode,$until)
@@ -253,7 +259,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory
+    $applyBranchPruning={param($queueRows) Set-AdaptivePrivateBranchPruning $root $queueRows $queueId}
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning
     if ($Discover -and $inputs){$null=Set-AdaptiveAutomaticBatchAdvance $root $inputs $nodes}
     $attemptedCount=@($nodes|Where-Object Attempted).Count
     $profileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count}

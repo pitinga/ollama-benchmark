@@ -93,7 +93,7 @@ function Make-Profile([string]$Cache,[double]$Rate,[bool]$Complete=$true,[string
     $summary=@{Protocol='3.8';Campaign=$id;Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT';Completed=$Complete;TraversalFinished=$Complete
         Candidates=@(@{Name='benchmark-model:latest';Digest=$digest;DeferredProbes=0})
         Qualifications=@(@{Name='benchmark-model:latest';Digest=$digest;Status='BELOW_PERFORMANCE_FLOOR';StopReason='BELOW_PERFORMANCE_FLOOR'
-            Prune=$true;QualityEligible=$false;Measurements=@(@{Status='OK';EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$Effective;FlashAttention=$true}})
+            Prune=$true;QualityEligible=$false;Measurements=@(@{Status='OK';Samples=@(1..2|ForEach-Object {@{Status='OK';Rate=$Rate;OutputTokens=64;DoneReason='length'}});EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$Effective;FlashAttention=$true}})
             Screen=@{Context=2048;AllProbesConfirmed=$true;ProbeCount=1;MaximumObservedRate=$Rate}})}
     $data=Get-AdaptiveJsonBytes $summary
     Write-AdaptiveAtomicBytes (Join-Path $dir 'performance-summary.json') $data -Replace
@@ -126,6 +126,41 @@ try {
     $n.Profiles[1]=Make-Profile 'q4_0' 4.9
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'CONFIRMED_REJECTED' 'both exact cache profiles below floor'
     Assert-Throws {Get-AdaptivePrivateQueueOutcome $root $n ('8'*64)} 'different queue identity rejected'
+    function New-ReviewedBranchFixture($Name,$Digest,$Size,$Release='v1',$Quant='Q4_K_M'){
+        $node=@{Name=$Name;Family='fixture';Digest=$Digest;ParametersB=$Size;Quantization=$Quant;Status='PENDING';InitialStatus='PENDING';Profiles=@();Attempted=$false;EverAttempted=$false;Candidate=@{}}
+        $e=[ordered]@{Method='EXPLICIT_REVIEWED_COMPARABLE_BRANCH_V1';ManifestDigest=$Digest;Family='fixture';ParametersB=$Size
+            Quantization=$Quant;Release=$Release;Architecture='llama';ModelKind='dense';Tuning='instruct';BackendProfile='PRIVATE_ADAPTIVE_DUAL_CACHE_V1'
+            SourceRevision=('https://github.com/example/model/tree/'+('1'*40));SourceSha256=('2'*64);SourceReviewed=$true}
+        $node.Review=@{ManifestDigest=$Digest;GeometryVerified=$true;Geometry=@{Architecture='llama';MemoryGeometry=@{}}
+            BranchEvidence=$e;BranchEvidenceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e))}
+        $node
+    }
+    $ancestor=New-ReviewedBranchFixture 'fixture:3b' $digest 3
+    $ancestor.Status='CONFIRMED_REJECTED';$ancestor.Profiles=@($n.Profiles)
+    $descendant=New-ReviewedBranchFixture 'fixture:7b' ('3'*64) 7
+    $equal=New-ReviewedBranchFixture 'fixture:3b-alt' ('4'*64) 3
+    $different=New-ReviewedBranchFixture 'fixture:7b-v2' ('5'*64) 7 'v2'
+    $quantized=New-ReviewedBranchFixture 'fixture:7b-q2' ('6'*64) 7 'v1' 'Q2_K'
+    $unknownBranch=New-ReviewedBranchFixture 'fixture:8b-unknown' ('7'*64) 8
+    $unknownBranch.Review.BranchEvidenceSha256='0'*64
+    $priorWork=New-ReviewedBranchFixture 'fixture:9b-resumable' ('8'*64) 9
+    $priorWork.EverAttempted=$true
+    $branchNodes=@($ancestor,$descendant,$equal,$different,$quantized,$unknownBranch,$priorWork)
+    Set-AdaptivePrivateBranchPruning $root $branchNodes $queueId
+    Assert-Equal $descendant.Status 'SKIPPED_ANCESTOR_BELOW_FLOOR' 'larger verified branch skipped'
+    Assert-Equal $descendant.Profiles.Count 0 'skip is not measured'
+    Assert-Equal $descendant.BranchPrune.AncestorProfiles.Count 2 'both immutable profiles retained'
+    foreach($independent in @($equal,$different,$quantized,$unknownBranch,$priorWork)){Assert-Equal $independent.Status 'PENDING' 'independent or resumable model preserved'}
+    Assert-Equal (Get-AdaptivePrivateBranchInventory $branchNodes).SkippedDescendants 1 'inventory counts skip'
+    # Reconstruct the decision on resume, rather than trusting a persisted label.
+    $receiptHash=$descendant.BranchPruneSha256
+    $descendant.Status='PENDING';$descendant.Remove('BranchPrune');$descendant.Remove('BranchPruneSha256')
+    Set-AdaptivePrivateBranchPruning $root $branchNodes $queueId
+    Assert-Equal $descendant.BranchPruneSha256 $receiptHash 'same evidence reconstructs same decision'
+    $descendant.Status='PENDING';$descendant.Remove('BranchPrune');$descendant.Remove('BranchPruneSha256')
+    Assert-Throws {Set-AdaptivePrivateBranchPruning $root $branchNodes ('8'*64)} 'cross queue evidence rejected'
+    Assert-Equal $descendant.Status 'PENDING' 'different queue cannot skip'
+
     Write-AdaptivePrivateQueueRejection $root $n $queueId
     Write-AdaptivePrivateQueueRejection $root $n $queueId
     $decision=Get-AdaptiveStageRetentionDecision (Join-Path $root 'download-staging') $digest

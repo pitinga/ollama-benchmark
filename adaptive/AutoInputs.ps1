@@ -18,7 +18,13 @@ function Save-AdaptiveInputSnapshot {
 function Set-AdaptiveAutomaticBatchAdvance {
     param([string]$Root,$Inputs,[object[]]$Nodes)
     $admitted=@($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})
-    if (!$admitted.Count -or @($admitted|Where-Object {$_.Status -cnotin @('PERFORMANCE_RECORDED','CONFIRMED_REJECTED','QUALITY_COMPLETED','LOCAL_CAPABILITY_UNSUPPORTED')}).Count){return $false}
+    if (!$admitted.Count -or @($admitted|Where-Object {$_.Status -cnotin @('PERFORMANCE_RECORDED','CONFIRMED_REJECTED','QUALITY_COMPLETED','LOCAL_CAPABILITY_UNSUPPORTED','SKIPPED_ANCESTOR_BELOW_FLOOR')}).Count){return $false}
+    # Branch skips are terminal only for scheduling; never grant retention or score.
+    foreach($skipped in @($admitted|Where-Object Status -ceq 'SKIPPED_ANCESTOR_BELOW_FLOOR')){
+        if(!$skipped.BranchPrune -or $skipped.BranchPruneSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $skipped.BranchPrune)) -cne $skipped.BranchPruneSha256 -or
+            $skipped.BranchPrune.DescendantDigest -cne $skipped.Digest -or @($skipped.Profiles).Count){return $false}
+    }
     if ($Inputs.Selection -cnotmatch '^[a-f0-9]{64}$'){throw 'INPUT: invalid selection identity.'}
     $pointer=Assert-AdaptiveStagePath (Join-Path $Root "automatic-inputs/$($Inputs.Selection).json")
     $record=Read-AdaptiveStageJson $pointer
@@ -224,7 +230,7 @@ function Get-AdaptiveAutomaticQueueInputs {
         [string]$PinnedCatalogPath,[string]$PinnedCatalogSha256,[switch]$PrefetchNext,[switch]$AlternateBatches,
         [scriptblock]$LookaheadFreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$Discover={param($until) Get-OfficialLibraryDiscovery -Deadline $until},
-        [scriptblock]$Enrich={param($discovery,$until,$priorNames) Get-AdaptiveAutomaticRemoteCatalog $discovery $until $priorNames},
+        [scriptblock]$Enrich={param($discovery,$until,$priorNames) Get-AdaptiveAutomaticRemoteCatalog $discovery $until $priorNames -MetadataCacheDirectory (Join-Path $Root 'metadata-blobs')},
         [scriptblock]$Review={param($catalog,$sha,$until,$ram) New-AdaptiveAutomaticReviews $catalog $sha $until $ram})
     $selection=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Identity)
     $dir=Assert-AdaptiveStagePath (Join-Path $Root 'automatic-inputs') -MayNotExist

@@ -57,6 +57,105 @@ function Get-AdaptiveRegistryMetadataBlob {
         $cts.Dispose();$client.Dispose()
     }
 }
+# Immutable public metadata cache. Never cache a mutable tag resolution.
+# Caller supplies a benchmark-owned directory, not the user's model store.
+function New-AdaptiveMetadataCache {
+    param([string]$Directory)
+    if (!$Directory){return $null}
+    $path=Assert-AdaptiveStagePath $Directory -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($path)
+    $bytes=0L;$count=0
+    foreach($file in Get-ChildItem -LiteralPath $path -File -Force){
+        if($file.Name -cnotmatch '^[a-f0-9]{64}\.bin$' -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
+        $bytes+=[long]$file.Length;$count++
+        if($count -ge 100000 -or $bytes -ge 64MB){break}
+    }
+    @{Directory=$path;Bytes=$bytes;Count=$count;Hits=0;Writes=0;BudgetSkipped=0}
+}
+function Read-AdaptiveMetadataCacheBlob {
+    param($Cache,$Descriptor)
+    if (!$Cache){return}
+    if ($Descriptor.Digest -cnotmatch '^[a-f0-9]{64}$' -or $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB -or
+        $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license')){throw 'METADATA_CACHE: invalid descriptor.'}
+    $path=Assert-AdaptiveStagePath (Join-Path $Cache.Directory "$($Descriptor.Digest).bin") -MayNotExist
+    if (![IO.File]::Exists($path)){return}
+    if ([IO.FileInfo]::new($path).Length -ne $Descriptor.Bytes){throw 'METADATA_CACHE: cached length mismatch.'}
+    $bytes=[IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -ne $Descriptor.Bytes -or (Get-AdaptiveSha256 $bytes) -cne $Descriptor.Digest){throw 'METADATA_CACHE: cached digest mismatch.'}
+    $Cache.Hits++
+    return ,$bytes
+}
+function Save-AdaptiveMetadataCacheBlob {
+    param($Cache,$Descriptor,[byte[]]$Bytes)
+    if (!$Cache){return}
+    if($Descriptor.Digest -cnotmatch '^[a-f0-9]{64}$' -or $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license') -or
+        $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB -or $Bytes.Length -ne $Descriptor.Bytes -or (Get-AdaptiveSha256 $Bytes) -cne $Descriptor.Digest){throw 'METADATA_CACHE: refusing unverified bytes.'}
+    $path=Assert-AdaptiveStagePath (Join-Path $Cache.Directory "$($Descriptor.Digest).bin") -MayNotExist
+    if([IO.File]::Exists($path)){
+        $null=Read-AdaptiveMetadataCacheBlob $Cache $Descriptor
+        $Cache.Hits--
+        return
+    }
+    if($Cache.Count -ge 100000 -or $Cache.Bytes+$Bytes.Length -gt 64MB -or
+        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).AvailableFreeSpace-$Bytes.Length -lt (Get-AdaptivePolicy).ReportDiskReserveBytes){
+        $Cache.BudgetSkipped++;return
+    }
+    try{Write-AdaptiveAtomicBytes $path $Bytes}
+    catch{
+        if(![IO.File]::Exists($path)){throw}
+        $null=Read-AdaptiveMetadataCacheBlob $Cache $Descriptor
+        $Cache.Hits--
+        return
+    }
+    $Cache.Count++;$Cache.Writes++;$Cache.Bytes+=$Bytes.Length
+}
+function Get-AdaptiveCachedMetadataBlob {
+    param($Cache,[string]$Family,$Descriptor,[datetime]$Deadline,[scriptblock]$Fetcher)
+    if($Deadline -le [datetime]::UtcNow){throw 'METADATA: deadline reached.'}
+    $bytes=Read-AdaptiveMetadataCacheBlob $Cache $Descriptor
+    if($null -eq $bytes){
+        $bytes=& $Fetcher $Family $Descriptor $Deadline
+        if($Cache){Save-AdaptiveMetadataCacheBlob $Cache $Descriptor $bytes}
+    }
+    return ,$bytes
+}
+function Get-AdaptiveMetadataWindow {
+    param($Requests,[datetime]$Deadline,[int]$ThrottleLimit,$Cache)
+    $resolved=@{};$network=[Collections.Generic.List[object]]::new()
+    foreach($request in $Requests){
+        if($Deadline -le [datetime]::UtcNow){break}
+        try{
+            $bytes=Read-AdaptiveMetadataCacheBlob $Cache $request.Descriptor
+            if($null -ne $bytes){$resolved[$request.Descriptor.Digest]=$bytes;continue}
+            $network.Add($request)
+        }catch{
+            # Row-level path revalidates corrupt cache entries and records
+            # their actual failure, rather than retrying an untrusted blob.
+        }
+    }
+    if(!$network.Count){return $resolved}
+    $moduleRoot=$PSScriptRoot
+    $results=@($network.ToArray()|ForEach-Object -Parallel {
+        $ErrorActionPreference='Stop'
+        $root=$using:moduleRoot;$until=$using:Deadline;$request=$_
+        try{
+            foreach($module in @('Metadata','Checkpoint','RemoteCatalog')){. (Join-Path $root "$module.ps1")}
+            $bytes=Get-AdaptiveRegistryMetadataBlob $request.Family $request.Descriptor $until
+            [ordered]@{Descriptor=$request.Descriptor;Bytes=$bytes}
+        }catch{[ordered]@{Descriptor=$request.Descriptor;Bytes=$null}}
+    } -ThrottleLimit $ThrottleLimit)
+    foreach($result in $results){
+        if($result.Bytes -isnot [byte[]] -or $result.Bytes.Length -ne $result.Descriptor.Bytes -or
+            (Get-AdaptiveSha256 $result.Bytes) -cne $result.Descriptor.Digest){continue}
+        try{
+            Save-AdaptiveMetadataCacheBlob $Cache $result.Descriptor $result.Bytes
+            $resolved[$result.Descriptor.Digest]=$result.Bytes
+        }catch{
+            # Do not authorize from an inconsistent cache.
+        }
+    }
+    $resolved
+}
 function ConvertFrom-AdaptiveRemoteConfig {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)]$Manifest,[Parameter(Mandatory)][byte[]]$Config,
         [Parameter(Mandatory)][string]$OllamaVersion,$LegacyCompletionReview,[switch]$AllowCapabilityPreflight)
@@ -158,7 +257,7 @@ function Get-AdaptiveDiscoveryPriority {
     $rank
 }
 function Get-AdaptiveAutomaticRemoteCatalog {
-    param($Discovery,[datetime]$Deadline,[string[]]$PriorAttemptedNames)
+    param($Discovery,[datetime]$Deadline,[string[]]$PriorAttemptedNames,[string]$MetadataCacheDirectory)
     $seed=Get-AdaptiveKnownBootstrapReview
     $inputDiscovery=[ordered]@{}
     foreach($key in $Discovery.Keys){$inputDiscovery[$key]=$Discovery[$key]}
@@ -168,14 +267,14 @@ function Get-AdaptiveAutomaticRemoteCatalog {
         $inputDiscovery.Coverage='OBSERVED_PAGES_PLUS_REVIEWED_BOOTSTRAP'
         Write-Host '[METADATA] Adding independently reviewed bootstrap tag absent from observed pages.'
     }
-    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted
+    Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $Deadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,100000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
         [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
-        [ValidateRange(1,64)][int]$ThrottleLimit=16)
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -199,6 +298,8 @@ function Get-AdaptiveRemoteCatalog {
     Write-Host ("[{0:HH:mm:ss}] [METADATA] {1} tags; manifest budget: {2}" -f (Get-Date),$Discovery.Candidates.Count,$MaximumManifests)
     # Preserve every discovered row, including metadata not attempted.
     $started=[datetime]::UtcNow
+    $persistentCache=New-AdaptiveMetadataCache $MetadataCacheDirectory
+    $manifestElapsed=0.0;$configElapsed=0.0;$licenseElapsed=0.0;$licensePrefetches=0
     $attempts=0;$licenseBytes=0L;$licenseCache=[ordered]@{}
     $configCache=@{};$configCacheBytes=0L;$configCacheHits=0
     $consumedConfigs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -231,6 +332,7 @@ function Get-AdaptiveRemoteCatalog {
         $requests=@($window|Select-Object -First $take)
         $prefetched=@{}
         if($parallel){
+            $phaseClock=[Diagnostics.Stopwatch]::StartNew()
             $results=@($requests|ForEach-Object -Parallel {
                 $ErrorActionPreference='Stop'
                 $root=$using:moduleRoot
@@ -244,6 +346,7 @@ function Get-AdaptiveRemoteCatalog {
                     [ordered]@{Name=$item.Name;Manifest=$null;ErrorType=$_.Exception.GetType().FullName;ErrorHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))).ToLowerInvariant()}
                 }
             } -ThrottleLimit $ThrottleLimit)
+            $manifestElapsed+=$phaseClock.Elapsed.TotalSeconds
             foreach($result in $results){$prefetched[$result.Name]=$result}
             # Configs are immutable by digest; fetch at most one per window
             # and never trust a cache entry until ConvertFrom validates it.
@@ -255,27 +358,36 @@ function Get-AdaptiveRemoteCatalog {
                 if($d.Count -ne 1 -or $configCache.ContainsKey($m.ConfigDigest) -or $blobRequests.ContainsKey($m.ConfigDigest)){continue}
                 $blobRequests[$m.ConfigDigest]=[ordered]@{Family=$item.Family;Descriptor=$d[0]}
             }
-            $blobs=@($blobRequests.Values|ForEach-Object -Parallel {
-                $ErrorActionPreference='Stop'
-                $root=$using:moduleRoot
-                $until=$using:Deadline
-                $request=$_
-                try{
-                    foreach($module in @('Metadata','Checkpoint','RemoteCatalog')){. (Join-Path $root "$module.ps1")}
-                    $bytes=Get-AdaptiveRegistryMetadataBlob $request.Family $request.Descriptor $until
-                    [ordered]@{Digest=$request.Descriptor.Digest;Bytes=$bytes}
-                }catch{[ordered]@{Digest=$request.Descriptor.Digest;Bytes=$null}}
-            } -ThrottleLimit $ThrottleLimit)
-            # The persistent per-call cache is bounded. This small window
-            # also keeps large simultaneous metadata buffers bounded.
-            $windowConfigs=@{}
-            foreach($blob in $blobs){
-                if($blob.Bytes -isnot [byte[]]){continue}
-                $windowConfigs[$blob.Digest]=$blob.Bytes
-                if($configCacheBytes+$blob.Bytes.Length -le 8MB -and !$configCache.ContainsKey($blob.Digest)){
-                    $configCache[$blob.Digest]=$blob.Bytes;$configCacheBytes+=$blob.Bytes.Length
+            $phaseClock.Restart()
+            $windowConfigs=Get-AdaptiveMetadataWindow $blobRequests.Values $Deadline $ThrottleLimit $persistentCache
+            $configElapsed+=$phaseClock.Elapsed.TotalSeconds
+            foreach($digest in $windowConfigs.Keys){
+                $bytes=$windowConfigs[$digest]
+                if($configCacheBytes+$bytes.Length -le 8MB -and !$configCache.ContainsKey($digest)){
+                    $configCache[$digest]=$bytes;$configCacheBytes+=$bytes.Length
                 }
             }
+            # Only prefetch licenses for successfully validated configs.
+            # Each sequential stage shares the same concurrency limit.
+            $licenseRequests=@{};$plannedLicenseBytes=$licenseBytes
+            foreach($item in $requests){
+                $m=$prefetched[$item.Name].Manifest
+                if(!$m -or !$m.HasLocalWeightLayer){continue}
+                $bytes=if($configCache.ContainsKey($m.ConfigDigest)){$configCache[$m.ConfigDigest]}else{$windowConfigs[$m.ConfigDigest]}
+                if($bytes -isnot [byte[]]){continue}
+                try{$check=ConvertFrom-AdaptiveRemoteConfig $item $m $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight}catch{continue}
+                if($check.Status -cne 'REMOTE_REVIEW_REQUIRED'){continue}
+                foreach($d in @($m.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.license'}|Sort-Object {$_.Digest} -Unique|Select-Object -First 4)){
+                    if($d.Digest -cnotmatch '^[a-f0-9]{64}$' -or $licenseCache.Contains($d.Digest) -or $licenseRequests.ContainsKey($d.Digest) -or
+                        $d.Bytes -le 0 -or $d.Bytes -gt 256KB -or $plannedLicenseBytes+$d.Bytes -gt 8MB){continue}
+                    $licenseRequests[$d.Digest]=[ordered]@{Family=$item.Family;Descriptor=$d}
+                    $plannedLicenseBytes+=$d.Bytes
+                }
+            }
+            $phaseClock.Restart()
+            $windowLicenses=Get-AdaptiveMetadataWindow $licenseRequests.Values $Deadline $ThrottleLimit $persistentCache
+            $licenseElapsed+=$phaseClock.Elapsed.TotalSeconds
+            $licensePrefetches+=$windowLicenses.Count
         }
         $requestNames=@($requests|ForEach-Object {$_.Name})
         foreach($row in $window){
@@ -303,7 +415,7 @@ function Get-AdaptiveRemoteCatalog {
                 $metadataPhase='CONFIG_FETCH'
                 if($configCache.ContainsKey($manifest.ConfigDigest)){$bytes=$configCache[$manifest.ConfigDigest];if($consumedConfigs.Contains($manifest.ConfigDigest)){$configCacheHits++}}
                 elseif($parallel -and $windowConfigs.ContainsKey($manifest.ConfigDigest)){$bytes=$windowConfigs[$manifest.ConfigDigest];if($consumedConfigs.Contains($manifest.ConfigDigest)){$configCacheHits++}}
-                else{$bytes=& $BlobFetcher $row.Family $config[0] $Deadline}
+                else{$bytes=Get-AdaptiveCachedMetadataBlob $persistentCache $row.Family $config[0] $Deadline $BlobFetcher}
                 $metadataPhase='CONFIG_VALIDATE'
                 $row=ConvertFrom-AdaptiveRemoteConfig $row $manifest $bytes $OllamaVersion $LegacyCompletionReview -AllowCapabilityPreflight:$AllowCapabilityPreflight
                 $null=$consumedConfigs.Add($manifest.ConfigDigest)
@@ -316,9 +428,12 @@ function Get-AdaptiveRemoteCatalog {
                             if ($licenseDescriptor.Bytes -le 0 -or $licenseDescriptor.Bytes -gt 256KB -or $licenseBytes+$licenseDescriptor.Bytes -gt 8MB) {
                                 $row.LicenseMetadataIssue='LICENSE_METADATA_BUDGET';continue
                             }
-                            try{$textBytes=& $BlobFetcher $row.Family $licenseDescriptor $Deadline}
+                            try{
+                                if($parallel -and $windowLicenses.ContainsKey($licenseDescriptor.Digest)){$textBytes=$windowLicenses[$licenseDescriptor.Digest]}
+                                else{$textBytes=Get-AdaptiveCachedMetadataBlob $persistentCache $row.Family $licenseDescriptor $Deadline $BlobFetcher}
+                            }
                             catch{
-                                if($_.Exception.Message -cin @('METADATA: blob identity mismatch.','METADATA: blob length mismatch.','METADATA: blob exceeds descriptor size.','METADATA: redirect outside exact blob allowlist.')){throw}
+                                if($_.Exception.Message -cin @('METADATA: blob identity mismatch.','METADATA: blob length mismatch.','METADATA: blob exceeds descriptor size.','METADATA: redirect outside exact blob allowlist.','METADATA_CACHE: cached length mismatch.','METADATA_CACHE: cached digest mismatch.','METADATA_CACHE: refusing unverified bytes.')){throw}
                                 $row.LicenseMetadataIssue='REGISTRY_LICENSE_FETCH_UNAVAILABLE_OR_INVALID'
                                 $row.LicenseMetadataErrorType=$_.Exception.GetType().FullName
                                 $row.LicenseMetadataErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))
@@ -346,11 +461,16 @@ function Get-AdaptiveRemoteCatalog {
         $names=@($group.Group|Sort-Object @{Expression={if($_.Tag -ceq 'latest'){1}else{0}}},@{Expression={$_.Name}}|ForEach-Object {$_.Name})
         [ordered]@{Digest=$group.Name;Names=$names;PreferredDisplayName=$names[0]}
     }})
+    $statusCounts=[ordered]@{}
+    foreach($group in @($rows|Group-Object -Property {$_.Status}|Sort-Object Name)){$statusCounts[$group.Name]=$group.Count}
     [ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion=$OllamaVersion
         DiscoveryCoverage=$Discovery.Coverage;Coverage='OBSERVED_REMOTE_METADATA_ONLY';DiscoveredTags=$rows.Count
         ManifestAttempts=$attempts;MaximumManifests=$MaximumManifests;LicenseBlobBytes=$licenseBytes;LicenseTexts=$licenseCache;Candidates=@($rows.ToArray()|Sort-Object {$_.Name})
         ThrottleLimit=if($parallel){$ThrottleLimit}else{1};ElapsedSeconds=([datetime]::UtcNow-$started).TotalSeconds;ConfigCacheBytes=$configCacheBytes;ConfigCacheHits=$configCacheHits
         DistinctManifestDigests=$digestGroups.Count;ManifestAliasGroups=@($aliases|Sort-Object {$_.Digest})
+        MetadataCache=if($persistentCache){[ordered]@{Bytes=$persistentCache.Bytes;Files=$persistentCache.Count;Hits=$persistentCache.Hits;Writes=$persistentCache.Writes;BudgetSkipped=$persistentCache.BudgetSkipped;BudgetBytes=64MB}}else{$null}
+        ParallelStages=[ordered]@{ManifestSeconds=$manifestElapsed;ConfigSeconds=$configElapsed;LicenseSeconds=$licenseElapsed;ResolvedLicensePrefetches=$licensePrefetches}
+        StatusCounts=$statusCounts
         MetadataSweepComplete=($attempts -eq $work.Count -and !@($rows|Where-Object {$_.Status -ceq 'REMOTE_METADATA_REQUIRED'}).Count)}
 }
 function Read-AdaptiveRemoteCatalog {

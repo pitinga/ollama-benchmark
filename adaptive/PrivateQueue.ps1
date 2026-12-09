@@ -1,6 +1,37 @@
 #requires -Version 7.2
 # Explicit reviewed-candidate queue. No automatic trust in discovered tags,
 # no scoring of blocked candidates, no inference on the user's model store.
+# Explicit branch review is separate from tag-derived hints. The caller
+# already pins the catalog/review document to exact SHA-256 identities.
+# Automatic metadata cannot invent a release, tuning or model kind.
+function Get-AdaptivePrivateReviewedBranch {
+    param($Node)
+    $review=$Node.Review;$e=$review.BranchEvidence
+    if (!$e -or $review.BranchEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $review.BranchEvidenceSha256 -or
+        $e.Method -cne 'EXPLICIT_REVIEWED_COMPARABLE_BRANCH_V1' -or
+        $e.ManifestDigest -cne $Node.Digest -or $review.ManifestDigest -cne $Node.Digest -or
+        $e.Family -cne $Node.Family -or $e.Quantization -cne $Node.Quantization -or
+        $e.ParametersB -ne $Node.ParametersB -or $e.Architecture -cne $review.Geometry.Architecture -or
+        $review.GeometryVerified -ne $true -or $e.BackendProfile -cne 'PRIVATE_ADAPTIVE_DUAL_CACHE_V1' -or
+        $e.SourceRevision -cnotmatch '^https://(?:huggingface\.co|github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:blob|tree)/[a-f0-9]{40}(?:/[A-Za-z0-9_./-]+)?$' -or
+        $e.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $e.SourceReviewed -ne $true -or
+        $review.ExternalDraft -or $Node.Candidate.DraftConfig -or $Node.Quantization -cnotin @('Q2_K','Q3_K_M','Q4_K_M')){
+        return
+    }
+    # An explicit reviewed source, not merely a self-declared GGUF revision.
+    # The source content is supplied/reviewed externally; no automatic
+    # extraction/verification of developer or release is claimed here.
+    foreach($key in @('Family','Release','Architecture','ModelKind','Tuning','Quantization','BackendProfile')){
+        if($e.$key -isnot [string] -or $e.$key -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'){return}
+    }
+    if($e.ParametersB -isnot [ValueType] -or $e.ParametersB -is [bool]){return}
+    if($e.ModelKind -ceq 'moe'){
+        if(!$review.Geometry.MemoryGeometry.ExpertGeometry -or $e.ActiveParametersB -isnot [ValueType] -or $e.ActiveParametersB -is [bool]){return}
+    }elseif($e.ModelKind -cne 'dense' -or $review.Geometry.MemoryGeometry.ExpertGeometry -or $null -ne $e.ActiveParametersB){return}
+    $key=Get-ComparableBranchKey $e
+    if($key){[ordered]@{Key=$key;Identity=$e;EvidenceSha256=$review.BranchEvidenceSha256}}
+}
 function New-AdaptivePrivateQueue {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$ReviewDocument)
     if ($ReviewDocument.Schema -ne 1 -or $ReviewDocument.Reviews -isnot [Collections.IList]) {throw 'QUEUE: invalid review document.'}
@@ -47,7 +78,7 @@ function New-AdaptivePrivateQueue {
         }
         $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
             Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
-            Candidate=$item;Review=$review;ReviewStatus=$reviewOutcomes[[string]$item.Name];Attempted=$false;Quality=$null;StorageStatus=$null})
+            Candidate=$item;Review=$review;ReviewStatus=$reviewOutcomes[[string]$item.Name];Attempted=$false;EverAttempted=$false;Quality=$null;StorageStatus=$null})
     }
     # Unknown review digests cannot silently authorize a future catalog.
     foreach($digest in $reviews.Keys){if (!@($rows|Where-Object {$_.Digest -ceq $digest}).Count){throw 'QUEUE: review digest absent from catalog.'}}
@@ -119,6 +150,74 @@ function Get-AdaptivePrivateQueueOutcome {
     # Full performance alone is not full quality/comparison completion.
     'PERFORMANCE_RECORDED'
 }
+# A branch skip does not imply a measured result or an eviction receipt.
+# Scope is the same immutable queue identity (catalog/review/hardware/source).
+function Set-AdaptivePrivateBranchPruning {
+    param([string]$Root,$Nodes,[string]$QueueIdentity)
+    if($QueueIdentity -cnotmatch '^[a-f0-9]{64}$'){throw 'QUEUE: invalid pruning identity.'}
+    $branches=@{}
+    foreach($node in @($Nodes|Where-Object {$_.Status -cin @('PENDING','CONFIRMED_REJECTED')})){
+        # Most auto-discovered rows do not have reviewed branch evidence.
+        if(!$node.Review.BranchEvidence){continue}
+        $branch=Get-AdaptivePrivateReviewedBranch $node
+        if(!$branch){continue}
+        if(!$branches.ContainsKey($branch.Key)){$branches[$branch.Key]=[Collections.Generic.List[object]]::new()}
+        $branches[$branch.Key].Add(@{Node=$node;Branch=$branch})
+    }
+    foreach($key in @($branches.Keys|Sort-Object -CaseSensitive)){
+        $members=@($branches[$key].ToArray()|Sort-Object {$_.Node.ParametersB},{$_.Node.Name})
+        $pending=@($members|Where-Object {$_.Node.Status -ceq 'PENDING' -and !$_.Node.Attempted -and !$_.Node.EverAttempted -and !@($_.Node.Profiles).Count})
+        if(!$pending.Count){continue}
+        foreach($entry in @($members|Where-Object {$_.Node.Status -ceq 'CONFIRMED_REJECTED'})){
+            $ancestor=$entry.Node
+            # Re-open both immutable receipts; never inherit a stale label.
+            if((Get-AdaptivePrivateQueueOutcome $Root $ancestor $QueueIdentity) -cne 'CONFIRMED_REJECTED'){continue}
+            $rates=[Collections.Generic.List[double]]::new();$complete=$true
+            foreach($profile in $ancestor.Profiles){
+                $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ancestor.Digest $QueueIdentity
+                $q=$data.Qualifications[0]
+                foreach($measurement in $q.Measurements){
+                    $d=Get-AdaptiveRateDecision -Samples @($measurement.Samples) -ScreeningComplete
+                    if(!$d.Prune -or $d.ValidSamples -ne @($measurement.Samples).Count){$complete=$false;break}
+                    $rates.Add([double]$d.MaximumRate)
+                }
+                if(!$complete){break}
+            }
+            if(!$complete -or !$rates.Count){continue}
+            $maximum=($rates.ToArray()|Measure-Object -Maximum).Maximum
+            if($maximum -ge (Get-AdaptivePolicy).PruneBelowTokensPerSecond){continue}
+            foreach($target in $pending){
+                $node=$target.Node
+                if($node.Status -cne 'PENDING' -or $node.Digest -ceq $ancestor.Digest -or
+                    [double]$node.ParametersB -le [double]$ancestor.ParametersB){continue}
+                $receipt=[ordered]@{Schema=1;Method='VERIFIED_SAME_QUEUE_BRANCH_PRUNE_V1';Queue=$QueueIdentity
+                    BranchKey=$key;AncestorName=$ancestor.Name;AncestorDigest=$ancestor.Digest;AncestorParametersB=$ancestor.ParametersB
+                    AncestorEvidenceSha256=$entry.Branch.EvidenceSha256;AncestorProfiles=@($ancestor.Profiles);MaximumObservedRate=$maximum
+                    DescendantDigest=$node.Digest;DescendantParametersB=$node.ParametersB;DescendantEvidenceSha256=$target.Branch.EvidenceSha256}
+                $node.BranchPrune=$receipt
+                $node.BranchPruneSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt)
+                $node.Status='SKIPPED_ANCESTOR_BELOW_FLOOR'
+                Write-AdaptiveOperationalEvent 'BRANCH_DESCENDANT_SKIPPED' @{Digest=$node.Digest;AncestorDigest=$ancestor.Digest;EvidenceSha256=$node.BranchPruneSha256}
+            }
+        }
+    }
+}
+function Get-AdaptivePrivateBranchInventory {
+    param($Nodes)
+    $keys=@{};$singletons=0;$verified=0;$skipped=0;$sizes=@{}
+    foreach($node in $Nodes){
+        if($node.InitialStatus -cne 'PENDING'){continue}
+        if($node.Status -ceq 'SKIPPED_ANCESTOR_BELOW_FLOOR'){$skipped++}
+        $branch=if($node.Review.BranchEvidence){Get-AdaptivePrivateReviewedBranch $node}
+        if(!$branch){$singletons++;continue}
+        $verified++
+        if(!$keys.ContainsKey($branch.Key)){$keys[$branch.Key]=[Collections.Generic.HashSet[double]]::new()}
+        $null=$keys[$branch.Key].Add([double]$node.ParametersB)
+    }
+    foreach($set in $keys.Values){$sizes[[string]$set.Count]=1+[int]$sizes[[string]$set.Count]}
+    [ordered]@{Scope='ADMITTED_Q2_Q3_Q4_SAME_QUEUE';VerifiedCandidates=$verified;UnverifiedSingletons=$singletons;VerifiedBranches=$keys.Count
+        TotalBranches=$keys.Count+$singletons;VerifiedBranchDistinctSizeCounts=$sizes;SkippedDescendants=$skipped}
+}
 function Write-AdaptivePrivateQueueRejection {
     param([string]$Root,$Node,[string]$QueueIdentity)
     if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'CONFIRMED_REJECTED') {throw 'QUEUE: incomplete rejection evidence.'}
@@ -147,9 +246,10 @@ function Invoke-AdaptivePrivateQueue {
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
         [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional,
-        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new())
+        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning)
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
+    if($ApplyBranchPruning){$null=& $ApplyBranchPruning $Nodes}
     & $Save $Nodes
     # Resume quality of previously qualified candidates without re-running
     # their complete performance traversal.
@@ -170,7 +270,7 @@ function Invoke-AdaptivePrivateQueue {
         }
         $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $FamilyHistory.ToArray()
         if (!$node) {break}
-        $node.Attempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
+        $node.Attempted=$true;$node.EverAttempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
         Write-Host ("[{0:HH:mm:ss}] [MODEL] {1} | {2} | {3:N1} MiB | preparing verified private store" -f (Get-Date),$node.Name,$node.Quantization,($node.SizeBytes/1MB))
         & $Save $Nodes
         Write-AdaptiveOperationalEvent 'MODEL_STARTED' @{Digest=$node.Digest;RemainingSeconds=[math]::Max(0,[math]::Floor(($DeadlineUtc-[datetime]::UtcNow).TotalSeconds));SizeBytes=$node.SizeBytes}
@@ -199,7 +299,10 @@ function Invoke-AdaptivePrivateQueue {
             # Save the decision before eviction; a failed eviction can be
             # recovered from the durable per-digest evidence.
             & $Save $Nodes
-            if ($node.Status -ceq 'CONFIRMED_REJECTED') {& $Reject $node $DeadlineUtc}
+            if ($node.Status -ceq 'CONFIRMED_REJECTED') {
+                if($ApplyBranchPruning){$null=& $ApplyBranchPruning $Nodes;& $Save $Nodes}
+                & $Reject $node $DeadlineUtc
+            }
             elseif ($node.Status -ceq 'QUALITY_PENDING' -and $RunQuality -and $DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
                 $node.Quality=& $RunQuality $node $DeadlineUtc
                 if ($node.Quality.FunctionalComplete -eq $true){$node.Status='QUALITY_COMPLETED'}

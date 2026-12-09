@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Catalog','Checkpoint','RemoteCatalog')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Catalog','Checkpoint','RemoteCatalog','Download')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Assert-Throws([scriptblock]$Action,[string]$Label){$failed=$false;try{& $Action|Out-Null}catch{$failed=$true};Assert-Equal $failed $true $Label}
 $cfg=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='qwen2';model_type='3B';file_type='Q4_K_M';capabilities=@('completion');context_length=32768;requires='0.40.0'}
@@ -115,3 +115,32 @@ $skippedBatch=Get-AdaptiveRemoteCatalog $priority '0.40.21' ([datetime]::UtcNow.
 Assert-Equal ($script:requested -ccontains 'zzz:135m-instruct-q2_K') $false 'prior batch tag not fetched again'
 Assert-Equal ($skippedBatch.Candidates|Where-Object Name -ceq 'zzz:135m-instruct-q2_K').MetadataIssue 'PRIOR_BATCH_ATTEMPTED' 'previous metadata attempt remains visible'
 Write-Host 'Remote metadata and merge tests passed.'
+
+# Local cache files with synthetic public registry metadata. Mutable tags
+# must still resolve manifests on every fresh sweep; only blobs are reused.
+$cacheRoot=Join-Path ([IO.Path]::GetTempPath()) ('metadata-cache-'+[guid]::NewGuid())
+try{
+    $script:blobReads=0;$script:manifestReads=0
+    $cachedManifest={param($f,$t,$u);$script:manifestReads++;$manifest}
+    $cachedBlob={param($f,$d,$u);$script:blobReads++;if($d.Digest -ceq $cd){return ,$cfg};return ,$fixtureLicenseBytes}
+    $cacheDisk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($cacheRoot)).AvailableFreeSpace
+    if($cacheDisk -gt (Get-AdaptivePolicy).ReportDiskReserveBytes+1MB){
+        $cold=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $cachedManifest -BlobFetcher $cachedBlob -MetadataCacheDirectory $cacheRoot
+        Assert-Equal $cold.MetadataCache.Writes 2 'verified config and license persisted'
+        Assert-Equal $script:blobReads 2 'cold metadata fetched twice'
+        $warm=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $cachedManifest -BlobFetcher {throw 'unexpected network blob'} -MetadataCacheDirectory $cacheRoot
+        Assert-Equal $warm.MetadataCache.Hits 2 'warm exact digest cache'
+        Assert-Equal $script:manifestReads 2 'mutable tag resolved again'
+        Assert-Equal $warm.StatusCounts.REMOTE_REVIEW_REQUIRED 1 'all statuses reconciled'
+        $path=Join-Path $cacheRoot "$cd.bin"
+        $changed=[byte[]]$cfg.Clone();$changed[0]=$changed[0] -bxor 1
+        [IO.File]::WriteAllBytes($path,$changed)
+        $corrupt=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $cachedManifest -BlobFetcher {throw 'unexpected network blob'} -MetadataCacheDirectory $cacheRoot
+        Assert-Equal $corrupt.Candidates[0].Status 'REMOTE_METADATA_REQUIRED' 'corrupt config is not trusted'
+        Assert-Equal $corrupt.Candidates[0].MetadataIssue 'REGISTRY_CONFIG_FETCH_UNAVAILABLE_OR_INVALID' 'cache integrity diagnostic'
+    }else{
+        Write-Host 'Cache write fixture deferred: disk reserve not available.'
+        $empty=New-AdaptiveMetadataCache $cacheRoot
+        Assert-Equal $empty.Writes 0 'empty cache counters'
+    }
+}finally{if(Test-Path -LiteralPath $cacheRoot){Remove-Item -LiteralPath $cacheRoot -Recurse -Force}}
