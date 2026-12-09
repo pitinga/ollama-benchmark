@@ -289,3 +289,53 @@ try{
     Assert-Throws {Read-AdaptiveRemoteCatalog $invPath (Get-AdaptiveSha256 $tampered) '0.40.21'} 'inner config integrity checked even with new outer hash'
 }finally{if(Test-Path -LiteralPath $invRoot){Remove-Item -LiteralPath $invRoot -Recurse -Force}}
 Write-Host 'Complete inventory and duplicate descriptor controls passed.'
+
+# CAT-01 regression for the observed 539-byte descriptor / 542-byte
+# Content-Length discrepancy. Synthetic JSON, NOT the actual Qwen blob.
+$prefix='{"fixture":"';$suffix='"}'
+[byte[]]$fixture539=[Text.Encoding]::UTF8.GetBytes($prefix+('x'*(539-$prefix.Length-$suffix.Length))+$suffix)
+Assert-Equal $fixture539.Length 539 'fixture matches observed descriptor size'
+$desc539=@{Digest=(Get-AdaptiveSha256 $fixture539);Bytes=539;MediaType='application/vnd.docker.container.image.v1+json'}
+Assert-Equal (Get-AdaptiveMetadataReadLimit $desc539) 592 '10 percent floor on 539 bytes'
+$rawExact=Get-AdaptiveVerifiedMetadataBytes $desc539 $fixture539
+Assert-Equal ($rawExact -is [byte[]]) $true 'exact response remains byte array'
+Assert-Equal (Get-AdaptiveSha256 $rawExact) $desc539.Digest 'exact response unchanged'
+[byte[]]$bom542=([byte[]](0xef,0xbb,0xbf)+$fixture539)
+Assert-Equal $bom542.Length 542 'three-byte BOM reproduces observed length'
+$verified=Get-AdaptiveVerifiedMetadataBytes $desc539 $bom542
+Assert-Equal ($verified -is [byte[]]) $true 'recovered response remains byte array'
+Assert-Equal $verified.Length 539 'only BOM removed'
+Assert-Equal (Get-AdaptiveSha256 $verified) $desc539.Digest 'original descriptor digest mandatory'
+[byte[]]$wrongBom=$bom542.Clone();$wrongBom[10]=$wrongBom[10] -bxor 1
+try{
+    $null=Get-AdaptiveVerifiedMetadataBytes $desc539 $wrongBom
+    throw 'fixture: changed payload accepted'
+}catch{
+    $e=Get-AdaptiveBlobFailureEvidence $_.Exception
+    Assert-Equal $e.Code 'BODY_DIGEST_MISMATCH' 'BOM never hides modified payload'
+    Assert-Equal $e.Utf8BomPresent $true 'BOM diagnostic'
+    Assert-Equal $e.ObservedBytes 542 'actual length diagnostic'
+    Assert-Equal $e.ReadLimitBytes 592 'bounded read diagnostic'
+    Assert-Equal $e.ReceivedSha256 (Get-AdaptiveSha256 $wrongBom) 'raw hash diagnostic'
+    Assert-Equal ($e.NormalizedSha256 -cne $desc539.Digest) $true 'normalized mismatch diagnostic'
+}
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $desc539 ([byte[]]([byte[]](0,0,0)+$fixture539))} 'non-BOM prefix rejected'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $desc539 ([byte[]]($fixture539+[byte[]](10,13,32)))} 'no arbitrary trailing trim'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $desc539 ([byte[]]([byte[]](0xef,0xbb,0xbf)+$bom542))} 'multiple BOMs rejected'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $desc539 ([byte[]]($fixture539+[byte[]]::new(54)))} 'outside 10 percent rejected'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $desc539 ([byte[]]$fixture539[0..537])} 'short response rejected'
+[byte[]]$sameLengthChanged=$fixture539.Clone();$sameLengthChanged[10]=$sameLengthChanged[10] -bxor 1
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $desc539 $sameLengthChanged} 'same length does not imply valid digest'
+$license539=@{}+$desc539;$license539.MediaType='application/vnd.ollama.image.license'
+Assert-Equal (Get-AdaptiveMetadataReadLimit $license539) 539 'licenses retain exact read bound'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $license539 $bom542} 'license normalization prohibited'
+$maxDesc=@{}+$desc539;$maxDesc.Bytes=256KB
+Assert-Equal (Get-AdaptiveMetadataReadLimit $maxDesc) 256KB 'absolute metadata cap unchanged'
+$maxDesc.Bytes=256KB+1
+Assert-Throws {Get-AdaptiveMetadataReadLimit $maxDesc} 'oversized descriptor refused'
+$weightDesc=@{}+$desc539;$weightDesc.MediaType='application/vnd.ollama.image.model'
+Assert-Throws {Get-AdaptiveMetadataReadLimit $weightDesc} 'never read weight through metadata margin'
+# Canonical byte identity still required at the cache and config boundaries.
+$fixtureManifest=@{ConfigBytes=539;ConfigDigest=$desc539.Digest;Digest=('b'*64);SizeBytes=2GB;HasLocalWeightLayer=$true;LicenseDigests=@()}
+Assert-Throws {ConvertFrom-AdaptiveRemoteConfig $c $fixtureManifest $bom542 '0.40.21'} 'unverified transport bytes rejected downstream'
+Write-Host 'Bounded UTF-8 BOM recovery controls passed.'

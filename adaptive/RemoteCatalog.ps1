@@ -41,10 +41,67 @@ function New-AdaptiveBlobLengthException {
 function Get-AdaptiveBlobFailureEvidence {
     param($Exception)
     if($Exception.Data['MetadataBlobCode'] -cin @('CONTENT_LENGTH_MISMATCH','RESPONSE_LIMIT_EXCEEDED','BODY_LENGTH_MISMATCH','BODY_DIGEST_MISMATCH')){
-        return [ordered]@{Code=$Exception.Data['MetadataBlobCode'];ExpectedBytes=[long]$Exception.Data['ExpectedBytes'];ObservedBytes=[long]$Exception.Data['ObservedBytes'];ExactRangeAttempted=($Exception.Data['ExactRangeAttempted'] -eq $true)}
+        $evidence=[ordered]@{Code=$Exception.Data['MetadataBlobCode'];ExpectedBytes=[long]$Exception.Data['ExpectedBytes'];ObservedBytes=[long]$Exception.Data['ObservedBytes'];ExactRangeAttempted=($Exception.Data['ExactRangeAttempted'] -eq $true)}
+        foreach($key in @('ReadLimitBytes','Utf8BomPresent','ReceivedSha256','NormalizedSha256')){
+            if($Exception.Data.Contains($key)){$evidence[$key]=$Exception.Data[$key]}
+        }
+        return $evidence
     }
     if($Exception.Message -ceq 'METADATA: redirect outside exact blob allowlist.'){return [ordered]@{Code='REDIRECT_REJECTED'}}
     if($Exception.Message -ceq 'METADATA: blob unavailable.'){return [ordered]@{Code='HTTP_UNAVAILABLE'}}
+}
+# Owner-authorized transport headroom: config responses only, at most
+# floor(expected * 1.10), never above the existing 256 KiB absolute cap.
+# This is a read limit, NOT a tolerance in the manifest identity.
+function Get-AdaptiveMetadataReadLimit {
+    param($Descriptor)
+    if($Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB -or
+        $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license')){
+        throw 'METADATA: unsupported or oversized blob descriptor.'
+    }
+    [long]$expected=$Descriptor.Bytes
+    if($Descriptor.MediaType -ceq 'application/vnd.docker.container.image.v1+json'){
+        [long]$headroom=[math]::Floor($expected/10.0)
+        return [math]::Min([long]256KB,($expected+$headroom))
+    }
+    $expected
+}
+# Accept exact bytes unchanged. The only permitted transformation is
+# removing ONE leading UTF-8 BOM when its removal restores the precise
+# descriptor length AND original digest. Never trim arbitrary bytes,
+# whitespace, reserialize JSON, or relax cache/inference identity checks.
+function Get-AdaptiveVerifiedMetadataBytes {
+    param($Descriptor,[byte[]]$Bytes)
+    $limit=Get-AdaptiveMetadataReadLimit $Descriptor
+    $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
+    if(!$digest -or $Descriptor.Digest -cne $digest){throw 'METADATA: invalid blob digest.'}
+    [long]$expected=$Descriptor.Bytes
+    if($Bytes.Length -gt $limit){
+        $failure=New-AdaptiveBlobLengthException 'RESPONSE_LIMIT_EXCEEDED' 'METADATA: blob exceeds descriptor size.' $expected $Bytes.Length
+        $failure.Data['ReadLimitBytes']=$limit
+        throw $failure
+    }
+    $rawHash=if($Bytes.Length){Get-AdaptiveSha256 $Bytes}else{$null}
+    if($Bytes.Length -eq $expected -and $rawHash -ceq $digest){return ,$Bytes}
+    $hasBom=($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xef -and $Bytes[1] -eq 0xbb -and $Bytes[2] -eq 0xbf)
+    $normalizedHash=$null
+    if($Descriptor.MediaType -ceq 'application/vnd.docker.container.image.v1+json' -and
+        $Bytes.Length -eq ($expected+3) -and $hasBom){
+        $normalized=[byte[]]::new([int]$expected)
+        [Array]::Copy($Bytes,3,$normalized,0,[int]$expected)
+        $normalizedHash=Get-AdaptiveSha256 $normalized
+        if($normalizedHash -ceq $digest){
+            Write-Host "[METADATA] UTF8_BOM_RECOVERED: sha256=$digest; received=$($Bytes.Length); verified=$expected; receivedSha256=$rawHash"
+            return ,$normalized
+        }
+    }
+    $code=if($Bytes.Length -eq $expected -or $normalizedHash){'BODY_DIGEST_MISMATCH'}else{'BODY_LENGTH_MISMATCH'}
+    $failure=New-AdaptiveBlobLengthException $code 'METADATA: blob identity mismatch.' $expected $Bytes.Length
+    $failure.Data['ReadLimitBytes']=$limit
+    $failure.Data['Utf8BomPresent']=$hasBom
+    if($rawHash){$failure.Data['ReceivedSha256']=$rawHash}
+    if($normalizedHash){$failure.Data['NormalizedSha256']=$normalizedHash}
+    throw $failure
 }
 function Test-AdaptiveExactBlobRange {
     param($Range,[long]$ExpectedBytes)
@@ -78,6 +135,7 @@ function Get-AdaptiveRegistryMetadataBlobCore {
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
     if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license') -or
         $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB) {throw 'METADATA: unsupported or oversized blob descriptor.'}
+    $readLimit=Get-AdaptiveMetadataReadLimit $Descriptor
     $seconds=[math]::Min(30,($Deadline-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0) {throw 'METADATA: deadline reached.'}
     $handler=[Net.Http.HttpClientHandler]::new()
@@ -102,23 +160,42 @@ function Get-AdaptiveRegistryMetadataBlobCore {
             break
         }
         if (!$response -or ([int]$response.StatusCode -ne 200 -and (!$ExactRange -or [int]$response.StatusCode -ne 206))) {throw 'METADATA: blob unavailable.'}
-        if([int]$response.StatusCode -eq 206 -and !(Test-AdaptiveExactBlobRange $response.Content.Headers.ContentRange $Descriptor.Bytes)){throw 'METADATA: exact range does not describe entire blob.'}
-        if ($null -ne $response.Content.Headers.ContentLength -and $response.Content.Headers.ContentLength -ne $Descriptor.Bytes) {
-            throw (New-AdaptiveBlobLengthException 'CONTENT_LENGTH_MISMATCH' 'METADATA: blob length mismatch.' $Descriptor.Bytes $response.Content.Headers.ContentLength)
+        if([int]$response.StatusCode -eq 206){
+            if(!(Test-AdaptiveExactBlobRange $response.Content.Headers.ContentRange $Descriptor.Bytes)){throw 'METADATA: exact range does not describe entire blob.'}
+            # A 206 response must agree with its exact Content-Range.
+            # Headroom is for complete (200) config responses only.
+            $readLimit=[long]$Descriptor.Bytes
+        }
+        $reportedLength=$response.Content.Headers.ContentLength
+        if ($null -ne $reportedLength -and ($reportedLength -lt $Descriptor.Bytes -or $reportedLength -gt $readLimit)) {
+            $failure=New-AdaptiveBlobLengthException 'CONTENT_LENGTH_MISMATCH' 'METADATA: blob length mismatch.' $Descriptor.Bytes $reportedLength
+            $failure.Data['ReadLimitBytes']=$readLimit
+            throw $failure
         }
         $stream=$response.Content.ReadAsStreamAsync($cts.Token).GetAwaiter().GetResult()
         $memory=[IO.MemoryStream]::new()
         $buffer=[byte[]]::new(8192)
-        while (($n=$stream.ReadAsync($buffer,0,$buffer.Length,$cts.Token).GetAwaiter().GetResult()) -gt 0) {
-            if ($memory.Length+$n -gt $Descriptor.Bytes) {
-                throw (New-AdaptiveBlobLengthException 'RESPONSE_LIMIT_EXCEEDED' 'METADATA: blob exceeds descriptor size.' $Descriptor.Bytes ($memory.Length+$n))
+        # Read at most the budget plus one byte to detect overrun; never
+        # buffer an arbitrary extra chunk or accept truncated content.
+        while($true){
+            $readCount=[int][math]::Min([long]$buffer.Length,($readLimit-$memory.Length+1))
+            $n=$stream.ReadAsync($buffer,0,$readCount,$cts.Token).GetAwaiter().GetResult()
+            if($n -eq 0){break}
+            if($memory.Length+$n -gt $readLimit){
+                $failure=New-AdaptiveBlobLengthException 'RESPONSE_LIMIT_EXCEEDED' 'METADATA: blob exceeds descriptor size.' $Descriptor.Bytes ($memory.Length+$n)
+                $failure.Data['ReadLimitBytes']=$readLimit
+                throw $failure
             }
             $memory.Write($buffer,0,$n)
         }
         $bytes=$memory.ToArray()
-        if ($bytes.Length -ne $Descriptor.Bytes) {throw (New-AdaptiveBlobLengthException 'BODY_LENGTH_MISMATCH' 'METADATA: blob identity mismatch.' $Descriptor.Bytes $bytes.Length)}
-        if ((Get-AdaptiveSha256 $bytes) -cne $digest) {throw (New-AdaptiveBlobLengthException 'BODY_DIGEST_MISMATCH' 'METADATA: blob identity mismatch.' $Descriptor.Bytes $bytes.Length)}
-        return ,$bytes
+        if($null -ne $reportedLength -and $bytes.Length -ne $reportedLength){
+            $failure=New-AdaptiveBlobLengthException 'BODY_LENGTH_MISMATCH' 'METADATA: blob identity mismatch.' $Descriptor.Bytes $bytes.Length
+            $failure.Data['ReadLimitBytes']=$readLimit
+            throw $failure
+        }
+        $verified=Get-AdaptiveVerifiedMetadataBytes $Descriptor $bytes
+        return ,$verified
     } finally {
         if ($memory) {$memory.Dispose()}
         if ($stream) {$stream.Dispose()}

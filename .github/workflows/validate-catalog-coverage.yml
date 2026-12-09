@@ -6,8 +6,9 @@ on:
     paths:
       - '.github/workflows/validate-catalog-coverage.yml'
       # Deliberate full-sweep audit, not a routine per-code-change job.
-      # New workflow creation triggers this authorized cycle; use dispatch
-      # for later full-sweep measurements.
+      # CAT-01 transport recovery audit: this workflow change deliberately
+      # triggers the full coverage gate once for the new implementation.
+      # Use dispatch for subsequent full-sweep measurements.
 permissions:
   contents: read
 concurrency:
