@@ -65,6 +65,19 @@ function Get-AdaptiveLicenseInventoryEvidence {
         ApprovedExclusionConditions=@('PAYMENT_REQUIRED','PROHIBITS_INTENDED_USE')
         Layers=$records;ExclusionDecision='NOT_EVALUATED';Authorization='NOT_ESTABLISHED'}
 }
+function Get-AdaptiveLicensePolicyDecision {
+    param($Catalog,$Manifest,[Collections.IDictionary]$Rules=(Get-AdaptiveLicenseRestrictionRules))
+    $inventory=Get-AdaptiveLicenseInventoryEvidence $Catalog $Manifest
+    $digests=@($Manifest.LicenseDigests|Sort-Object -Unique)
+    $excluded=@(Get-AdaptiveLicenseExclusions $digests $Rules)
+    $integrityIssue=@($inventory.Layers|Where-Object {$_.Status -cin @('INVALID_DIGEST','INVALID_TEXT_IDENTITY')}).Count -gt 0
+    $disposition=if($integrityIssue){'METADATA_INTEGRITY_REQUIRED'}elseif($excluded.Count){'EXCLUDED_LICENSE'}else{'CANDIDATE'}
+    $authorization=if($inventory.Status -ceq 'RECOGNIZED_REFERENCES'){'RECOGNIZED_REFERENCE_ONLY'}else{'NOT_ESTABLISHED'}
+    [ordered]@{Policy='PERSONAL_LOCAL_FREE_V1';ManifestDigest=$Manifest.Digest;LicenseDigests=$digests
+        RulesSha256=(Get-AdaptiveLicenseRuleIdentity $Rules);Disposition=$disposition
+        Exclusions=$excluded;Authorization=$authorization;Inventory=$inventory}
+}
+# Historical exact-reference recognizer retained for reporting/compatibility.
 function Get-AdaptiveApprovedLicense {
     param($Catalog,$Manifest)
     $references=Get-AdaptiveLicenseReferences
@@ -384,9 +397,12 @@ function New-AdaptiveAutomaticReviews {
             if ($manifest.Digest -cne $item.Digest -or $manifest.SizeBytes -ne $item.SizeBytes -or
                 (@($manifest.LicenseDigests|Sort-Object -Unique) -join ',') -cne (@($item.LicenseDigests|Sort-Object -Unique) -join ',')){$row.Status='REMOTE_MANIFEST_CHANGED';continue}
             $reviewPhase='LICENSE'
-            $row.LicenseInventory=Get-AdaptiveLicenseInventoryEvidence $Catalog $manifest
-            $license=Get-AdaptiveApprovedLicense $Catalog $manifest
-            if (!$license){$row.Status='LICENSE_REVIEW_REQUIRED';continue}
+            $licenseDecision=Get-AdaptiveLicensePolicyDecision $Catalog $manifest
+            $row.LicenseInventory=$licenseDecision.Inventory;$row.LicensePolicy=$licenseDecision
+            if($licenseDecision.Disposition -cne 'CANDIDATE'){$row.Status=$licenseDecision.Disposition;continue}
+            $licenseRecognized=($licenseDecision.Authorization -ceq 'RECOGNIZED_REFERENCE_ONLY')
+            $license=if($licenseRecognized){(@($licenseDecision.Inventory.Layers|ForEach-Object {$_.LicenseId}|Sort-Object -Unique) -join ' + ')}else{'UNVERIFIED_PERSONAL_LOCAL_POLICY'}
+            $licensePolicyHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $licenseDecision)
             $reviewPhase='MODEL_DESCRIPTOR'
             $model=@($manifest.Descriptors|Where-Object {$_.MediaType -ceq 'application/vnd.ollama.image.model'})
             if ($model.Count -ne 1 -or $model[0].Bytes -lt 24){$row.Status='UNSUPPORTED_STAGING_MANIFEST';continue}
@@ -411,7 +427,8 @@ function New-AdaptiveAutomaticReviews {
                     if ($item.Quantization -ceq 'Q5_K_M'){$row.Status='EXTERNAL_Q5_COMPARISON_REQUIRED';continue}
                     $initial=Get-AdaptiveExternalDraftRungEstimate $e 2048
                     if (!$initial -or $initial.RequiredRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
-                    $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+                    $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$licenseRecognized;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+                        LicensePolicy=$licenseDecision;LicensePolicySha256=$licensePolicyHash
                         GeometryVerified=$true;Context=2048;ContextBufferBytes=$initial.BufferBytes
                         Method='BOUNDED_EXTERNAL_DRAFT_REVIEW_V1';License=$license;ExternalDraft=$e
                         ExternalDraftSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e))})
@@ -429,10 +446,11 @@ function New-AdaptiveAutomaticReviews {
             if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';$row.ReviewIssue='GGUF_GEOMETRY_UNVERIFIED';continue}
             $row.ContextBufferBytes=$geometry.ContextBufferBytes;$row.Architecture=$geometry.Architecture
             $row.RequiredRamBytes=$item.SizeBytes+$geometry.ContextBufferBytes+$row.ReserveBytes
-            $row.DeficitBytes=[math]::Max(0,$row.RequiredRamBytes-$TotalRamBytes);$row.EstimateMethod='VERIFIED_PREFIX_ESTIMATE_NO_VRAM_CREDIT'
+            $row.DeficitBytes=[math]::Max(0L,([long]$row.RequiredRamBytes-[long]$TotalRamBytes));$row.EstimateMethod='VERIFIED_PREFIX_ESTIMATE_NO_VRAM_CREDIT'
             if ($row.RequiredRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
             $pair=if(!$capabilityPending){Get-AdaptiveRemotePairEvidence $item $manifest $geometry}
-            $approved=[ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$true;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+            $approved=[ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$licenseRecognized;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
+                        LicensePolicy=$licenseDecision;LicensePolicySha256=$licensePolicyHash
                 GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
                 Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair}
             if ($capabilityPending){$approved.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$approved.ConfigDigest=$item.ConfigDigest}

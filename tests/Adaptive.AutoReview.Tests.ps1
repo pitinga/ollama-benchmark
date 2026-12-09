@@ -51,6 +51,11 @@ $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMi
 Assert-Equal $review.Reviews.Count 1 'auto review produced'
 Assert-Equal $review.Reviews[0].GeometryVerified $true 'bounded geometry accepted'
 Assert-Equal $review.Reviews[0].ModelBlobDigest ('b'*64) 'pinned layer'
+$unknownLicenseCatalog=@{Candidates=@($candidate);LicenseTexts=@{}}
+$unknownReview=New-AdaptiveAutomaticReviews $unknownLicenseCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {$manifest} -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $unknownReview.Reviews.Count 1 'missing license text does not exclude valid geometry'
+Assert-Equal $unknownReview.Reviews[0].LocalUseApproved $false 'unknown remains legally unverified'
+Assert-Equal (Test-AdaptiveLicenseReviewAdmission $manifest.Digest $manifest.LicenseDigests $unknownReview.Reviews[0]) $true 'shared policy gate accepts exact unknown receipt'
 $candidate.CapabilityEvidence='LOCAL_SHOW_REQUIRED';$candidate.ConfigDigest='d'*64;$manifest.ConfigDigest=$candidate.ConfigDigest
 $provisional=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher { $manifest } -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}
 Assert-Equal $provisional.Reviews[0].CapabilityPreflight 'LOCAL_SHOW_REQUIRED' 'provisional review retains local gate'
@@ -266,3 +271,51 @@ Assert-Equal $licenseEvidence.Authorization 'NOT_ESTABLISHED' 'inventory is not 
 Assert-Equal (Get-AdaptiveLicenseInventoryEvidence @{} @{LicenseDigests=@()}).Status 'MISSING_LAYER' 'missing layer retained'
 $licenseFixture.LicenseTexts[$pointerDigest]='changed'
 Assert-Equal (Get-AdaptiveLicenseInventoryEvidence $licenseFixture $licenseManifest).Layers[0].Status 'INVALID_TEXT_IDENTITY' 'tampered license evidence'
+
+# Policy review, not legal approval: unknown and absent license layers stay
+# candidates. Only owner-reviewed exact digest rules may exclude by license.
+$licenseManifest.Digest='a'*64
+$licenseFixture.LicenseTexts[$pointerDigest]=$pointer
+$policyReceipt=Get-AdaptiveLicensePolicyDecision $licenseFixture $licenseManifest
+Assert-Equal $policyReceipt.Disposition 'CANDIDATE' 'pointer-only remains candidate'
+Assert-Equal $policyReceipt.Authorization 'NOT_ESTABLISHED' 'no legal permission inferred'
+foreach($reason in @('PAYMENT_REQUIRED','PROHIBITS_INTENDED_USE')){
+    $rules=@{$pointerDigest=$reason}
+    $excluded=Get-AdaptiveLicensePolicyDecision $licenseFixture $licenseManifest -Rules $rules
+    Assert-Equal $excluded.Disposition 'EXCLUDED_LICENSE' 'exact approved restriction'
+    Assert-Equal $excluded.Exclusions[0].Reason $reason 'explicit reason'
+}
+Assert-Throws {Get-AdaptiveLicensePolicyDecision $licenseFixture $licenseManifest -Rules @{$pointerDigest='NONCOMMERCIAL_ONLY'}} 'noncommercial alone not an exclusion'
+$licenseFixture.LicenseTexts[$pointerDigest]='changed'
+Assert-Equal (Get-AdaptiveLicensePolicyDecision $licenseFixture $licenseManifest).Disposition 'METADATA_INTEGRITY_REQUIRED' 'corruption distinct from license exclusion'
+$missingManifest=@{Digest=('e'*64);LicenseDigests=@()}
+$missingPolicy=Get-AdaptiveLicensePolicyDecision @{} $missingManifest
+Assert-Equal $missingPolicy.Disposition 'CANDIDATE' 'no license layer stays candidate'
+$missingReview=@{ManifestDigest=$missingManifest.Digest;LicenseDigests=@();LocalUseApproved=$false;LicensePolicy=$missingPolicy
+    LicensePolicySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $missingPolicy))}
+Assert-Equal (Test-AdaptiveLicenseReviewAdmission $missingManifest.Digest @() $missingReview) $true 'new policy admits unknown without legal approval'
+$missingReview.LicensePolicySha256='f'*64
+Assert-Equal (Test-AdaptiveLicenseReviewAdmission $missingManifest.Digest @() $missingReview) $false 'tampered policy receipt rejected'
+
+# Actual no-license manifest: retain exact descriptors and exercise all
+# automatic review/staging admission gates without network or weight loads.
+$fixtureConfig=[Text.Encoding]::UTF8.GetBytes('{"model_format":"gguf"}')
+$fixtureConfigDigest=Get-AdaptiveSha256 $fixtureConfig
+$fixtureModelDigest=Get-AdaptiveSha256 $prefix
+$noLicenseRaw=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
+    config=@{digest="sha256:$fixtureConfigDigest";size=$fixtureConfig.Length;mediaType='application/vnd.docker.container.image.v1+json'}
+    layers=@(@{digest="sha256:$fixtureModelDigest";size=$prefix.Length;mediaType='application/vnd.ollama.image.model'})}
+$noLicenseManifest=ConvertFrom-AdaptiveRegistryManifest $noLicenseRaw
+$noLicenseCandidate=@{Name='fixture:1b-q4_K_M';Family='fixture';Tag='1b-q4_K_M';Digest=$noLicenseManifest.Digest;SizeBytes=$noLicenseManifest.SizeBytes
+    Quantization='Q4_K_M';ParametersB=1;Status='REMOTE_REVIEW_REQUIRED';LicenseDigests=@();Installed=$false
+    Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';TextGeneration=$true;ModelFormat='gguf'}
+$noLicenseCatalog=@{Candidates=@($noLicenseCandidate);LicenseTexts=@{}}
+$noLicenseReviews=New-AdaptiveAutomaticReviews $noLicenseCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(2)) 16GB -ManifestFetcher {$noLicenseManifest} -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}
+Assert-Equal $noLicenseReviews.Reviews.Count 1 'no license does not exclude valid candidate'
+$noLicenseReview=$noLicenseReviews.Reviews[0]
+Assert-Equal $noLicenseReview.LocalUseApproved $false 'legal authorization unknown'
+$noLicenseReview=ConvertFrom-AdaptiveJson ([Text.Encoding]::UTF8.GetString((Get-AdaptiveJsonBytes $noLicenseReview)))
+$fixtureHardware=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB}
+Assert-Equal (New-AdaptiveStagingPlan $noLicenseCandidate $noLicenseRaw $noLicenseReview $fixtureHardware $noLicenseReview.ContextBufferBytes).Status 'STAGING_ADMITTED' 'no-license policy round trip and staging'
+$noLicenseReview.LicensePolicy.ManifestDigest='0'*64
+Assert-Equal (New-AdaptiveStagingPlan $noLicenseCandidate $noLicenseRaw $noLicenseReview $fixtureHardware $noLicenseReview.ContextBufferBytes).Status 'REMOTE_REVIEW_REQUIRED' 'changed receipt refused'

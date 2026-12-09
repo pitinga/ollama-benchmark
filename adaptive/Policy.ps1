@@ -31,6 +31,61 @@ function Get-AdaptivePolicy {
         HistoricalRoot = 'ollama-benchmark-overnight'
     }
 }
+# Owner-approved personal/local/free-use policy. Only reviewed exact license
+# digests may be added here. No actual restrictive digest has been verified
+# against the intended use yet. Do not populate this table from keywords.
+function Get-AdaptiveLicenseRestrictionRules {
+    [ordered]@{}
+}
+function Get-AdaptiveLicenseRuleIdentity {
+    param([Collections.IDictionary]$Rules=(Get-AdaptiveLicenseRestrictionRules))
+    Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Rules -Compress -Depth 5)))
+}
+function Get-AdaptiveLicenseExclusions {
+    param([AllowEmptyCollection()][string[]]$LicenseDigests=@(),[Collections.IDictionary]$Rules=(Get-AdaptiveLicenseRestrictionRules))
+    foreach($key in $Rules.Keys){
+        if ($key -cnotmatch '^[a-f0-9]{64}$' -or $Rules[$key] -cnotin @('PAYMENT_REQUIRED','PROHIBITS_INTENDED_USE')){
+            throw 'LICENSE: invalid reviewed restriction rule.'
+        }
+    }
+    foreach($digest in @($LicenseDigests|Sort-Object -Unique)){
+        if($digest -cmatch '^[a-f0-9]{64}$' -and $Rules.Contains($digest)){[ordered]@{Digest=$digest;Reason=$Rules[$digest]}}
+    }
+}
+# Preserve explicit historical reviews but require the new policy receipt to
+# match the exact manifest and license layers. Unknown is NOT legal approval.
+function Test-AdaptiveLicenseReviewAdmission {
+    param([string]$ManifestDigest,[AllowEmptyCollection()][string[]]$LicenseDigests=@(),$Review)
+    if(!$Review -or $ManifestDigest -cnotmatch '^[a-f0-9]{64}$' -or $Review.ManifestDigest -cne $ManifestDigest -or $Review.LocalUseApproved -isnot [bool]){return $false}
+    $digests=@($LicenseDigests|Sort-Object -Unique)
+    if (@($digests|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -or
+        ($digests -join ',') -cne (@($Review.LicenseDigests|Sort-Object -Unique) -join ',')){return $false}
+    $rules=Get-AdaptiveLicenseRestrictionRules
+    if (@(Get-AdaptiveLicenseExclusions $digests $rules).Count){return $false}
+    $receipt=$Review.LicensePolicy
+    if (!$receipt -and !$Review.LicensePolicySha256){
+        return ($Review.LocalUseApproved -eq $true -and $digests.Count -gt 0)
+    }
+    if ($receipt -isnot [Collections.IDictionary] -or $Review.LicensePolicySha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt)) -cne $Review.LicensePolicySha256 -or
+        $receipt.Policy -cne 'PERSONAL_LOCAL_FREE_V1' -or $receipt.ManifestDigest -cne $ManifestDigest -or
+        $receipt.RulesSha256 -cne (Get-AdaptiveLicenseRuleIdentity $rules) -or
+        $receipt.Disposition -cne 'CANDIDATE' -or $receipt.Exclusions -isnot [Collections.IList] -or @($receipt.Exclusions).Count -or
+        $receipt.LicenseDigests -isnot [Collections.IList] -or $receipt.Inventory.Layers -isnot [Collections.IList] -or
+        $receipt.Inventory.Layers.Count -ne $digests.Count -or
+        $receipt.Authorization -cnotin @('RECOGNIZED_REFERENCE_ONLY','NOT_ESTABLISHED') -or
+        ($digests -join ',') -cne (@($receipt.LicenseDigests|Sort-Object -Unique) -join ',') -or
+        $receipt.Inventory.Policy -cne 'PERSONAL_LOCAL_FREE_V1' -or
+        ($digests -join ',') -cne (@($receipt.Inventory.Layers|ForEach-Object {$_.Digest}|Sort-Object -Unique) -join ',')){
+        return $false
+    }
+    if (@($receipt.Inventory.Layers|Where-Object {$_.Status -cnotin @('RECOGNIZED_REFERENCE','MISSING_TEXT','EMPTY_TEXT','POINTER_ONLY','UNRECOGNIZED_TEXT','UNKNOWN')}).Count){return $false}
+    if($receipt.Authorization -ceq 'RECOGNIZED_REFERENCE_ONLY'){
+        return ($Review.LocalUseApproved -eq $true -and $digests.Count -gt 0 -and
+            @($receipt.Inventory.Layers|Where-Object {$_.Status -cne 'RECOGNIZED_REFERENCE'}).Count -eq 0)
+    }
+    return ($Review.LocalUseApproved -eq $false)
+}
 function Get-AdaptiveRamAction {
     param([Parameter(Mandatory)][long]$AvailableBytes)
     $policy = Get-AdaptivePolicy

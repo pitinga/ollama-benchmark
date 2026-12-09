@@ -316,7 +316,14 @@ function Get-AdaptiveRemoteCatalog {
                             if ($licenseDescriptor.Bytes -le 0 -or $licenseDescriptor.Bytes -gt 256KB -or $licenseBytes+$licenseDescriptor.Bytes -gt 8MB) {
                                 $row.LicenseMetadataIssue='LICENSE_METADATA_BUDGET';continue
                             }
-                            $textBytes=& $BlobFetcher $row.Family $licenseDescriptor $Deadline
+                            try{$textBytes=& $BlobFetcher $row.Family $licenseDescriptor $Deadline}
+                            catch{
+                                if($_.Exception.Message -cin @('METADATA: blob identity mismatch.','METADATA: blob length mismatch.','METADATA: blob exceeds descriptor size.','METADATA: redirect outside exact blob allowlist.')){throw}
+                                $row.LicenseMetadataIssue='REGISTRY_LICENSE_FETCH_UNAVAILABLE_OR_INVALID'
+                                $row.LicenseMetadataErrorType=$_.Exception.GetType().FullName
+                                $row.LicenseMetadataErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))
+                                continue
+                            }
                             if ($textBytes.Length -ne $licenseDescriptor.Bytes -or (Get-AdaptiveSha256 $textBytes) -cne $licenseDescriptor.Digest) {throw 'METADATA: license digest mismatch.'}
                             $licenseCache[$licenseDescriptor.Digest]=[Text.UTF8Encoding]::new($false,$true).GetString($textBytes)
                             $licenseBytes+=$licenseDescriptor.Bytes

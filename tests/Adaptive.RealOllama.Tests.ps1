@@ -118,7 +118,7 @@ try {
     }
     $catalogHash=$inputRefs.Catalog.Sha256
     $reviews=Read-AdaptiveStageJson $inputRefs.Review.Path
-    if (@($reviews.Reviews).Count -ne 1 -or $reviews.Outcomes[0].Status -cne 'AUTO_REVIEWED'){throw "REAL_CI: automatic admission $($reviews.Outcomes[0].Status)"}
+    if (@($reviews.Reviews).Count -ne 1 -or $reviews.Outcomes[0].Status -cne 'AUTO_REVIEWED'){throw "REAL_CI: automatic admission $($reviews.Outcomes[0].Status); stage=$($reviews.Outcomes[0].ReviewIssue); type=$($reviews.Outcomes[0].ErrorType); errorHash=$($reviews.Outcomes[0].ErrorSha256)"}
     $review=$reviews.Reviews[0]
     if ($candidate.CapabilityEvidence -cne 'LOCAL_SHOW_REQUIRED' -or $null -ne $candidate.TextGeneration -or
         $review.CapabilityPreflight -cne 'LOCAL_SHOW_REQUIRED' -or $review.ConfigDigest -cne $candidate.ConfigDigest){throw 'REAL_CI: provisional legacy path not exercised.'}

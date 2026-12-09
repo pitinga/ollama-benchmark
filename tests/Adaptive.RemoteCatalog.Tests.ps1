@@ -95,6 +95,9 @@ Assert-Equal $noLocal.Candidates[0].Status 'UNSUPPORTED_PROFILE' 'unknown local 
 Assert-Equal $noLocal.Candidates[0].MetadataIssue 'NO_RECOGNIZED_LOCAL_WEIGHT_LAYER' 'locality diagnosis'
 $bad=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$manifest} -BlobFetcher {throw 'private url'}
 Assert-Equal $bad.Candidates[0].MetadataIssue 'REGISTRY_CONFIG_FETCH_UNAVAILABLE_OR_INVALID' 'config category without raw exception'
+$missingLicense=Get-AdaptiveRemoteCatalog $single '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher {$manifest} -BlobFetcher {param($f,$d,$u);if($d.Digest -ceq $cd){return ,$cfg};throw 'fixture license unavailable'}
+Assert-Equal $missingLicense.Candidates[0].Status 'REMOTE_REVIEW_REQUIRED' 'license text unavailable remains candidate'
+Assert-Equal $missingLicense.Candidates[0].LicenseMetadataIssue 'REGISTRY_LICENSE_FETCH_UNAVAILABLE_OR_INVALID' 'license failure visible'
 $script:requested.Clear()
 $priority=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@(
     @{Name='aaa:70b-q4_k_m';Family='aaa';Tag='70b-q4_k_m'},

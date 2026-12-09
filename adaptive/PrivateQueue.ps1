@@ -28,7 +28,9 @@ function New-AdaptivePrivateQueue {
         $digest=ConvertTo-AdaptiveDigest $item.Digest
         $review=if($digest){$reviews[$digest]}else{$null}
         $status=[string]$item.Status
-        if ($status -cnotin @('DUPLICATE_DIGEST','EXCLUDED_REMOTE','EXCLUDED_WEIGHT_QUANTIZATION','UNSUPPORTED_PROFILE','EXCLUDED_VERSION_REQUIREMENT')) {
+        if ($status -ceq 'EXCLUDED_LICENSE'){$status='REMOTE_METADATA_REQUIRED'}
+        if ($digest -and @(Get-AdaptiveLicenseExclusions @($item.LicenseDigests)).Count){$status='EXCLUDED_LICENSE'}
+        if ($status -cnotin @('DUPLICATE_DIGEST','EXCLUDED_REMOTE','EXCLUDED_WEIGHT_QUANTIZATION','UNSUPPORTED_PROFILE','EXCLUDED_VERSION_REQUIREMENT','EXCLUDED_LICENSE')) {
             $status='REMOTE_METADATA_REQUIRED'
             if ($digest -and $item.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $item.Installed -eq $false -and
                 $item.Locality -ceq 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -and
@@ -36,10 +38,8 @@ function New-AdaptivePrivateQueue {
                 $item.ModelFormat -ceq 'gguf' -and $item.SizeBytes -gt 0 -and $item.Quantization -in (Get-AdaptivePolicy).AllowedWeightQuantizations) {
                 $status='REMOTE_REVIEW_REQUIRED'
                 $licenses=@($item.LicenseDigests|Sort-Object -Unique)
-                $reviewLicenses=@($review.LicenseDigests|Sort-Object -Unique)
-                if ($review -and (Test-AdaptiveReviewedStageCapability $item $review) -and $review.LocalUseApproved -eq $true -and $review.GeometryVerified -eq $true -and $licenses.Count -gt 0 -and
-                    ($licenses -join ',') -ceq ($reviewLicenses -join ',') -and
-                    @($licenses|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -eq 0) {
+                if ($review -and (Test-AdaptiveReviewedStageCapability $item $review) -and $review.GeometryVerified -eq $true -and
+                    (Test-AdaptiveLicenseReviewAdmission $digest $licenses $review)) {
                     $status=if($item.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}
                     if ($status -cin @('PENDING','WAITING_Q4_EVIDENCE') -and !$digests.Add($digest)) {$status='DUPLICATE_DIGEST'}
                 }

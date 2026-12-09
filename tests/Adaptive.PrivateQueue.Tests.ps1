@@ -21,6 +21,15 @@ Assert-Equal (@($nodes|Where-Object {$_.Status -ceq 'PENDING'}).Count) 3 'three 
 Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'one:latest'}).Status 'DUPLICATE_DIGEST' 'alias not repeated'
 Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'three:8b'}).Status 'REMOTE_REVIEW_REQUIRED' 'unreviewed not admitted'
 Assert-Equal ($nodes|Where-Object {$_.Name -ceq 'two:q5'}).Status 'WAITING_Q4_EVIDENCE' 'Q5 blocked'
+$unknown=Candidate unknown 1b ('7'*64) 1
+$unknown.LicenseDigests=@()
+$unknownReceipt=[ordered]@{Policy='PERSONAL_LOCAL_FREE_V1';ManifestDigest=$unknown.Digest;LicenseDigests=@();RulesSha256=(Get-AdaptiveLicenseRuleIdentity)
+    Disposition='CANDIDATE';Exclusions=@();Authorization='NOT_ESTABLISHED';Inventory=@{Policy='PERSONAL_LOCAL_FREE_V1';Layers=@()}}
+$unknownReview=Review $unknown.Digest;$unknownReview.LicenseDigests=@();$unknownReview.LocalUseApproved=$false
+$unknownReview.LicensePolicy=$unknownReceipt;$unknownReview.LicensePolicySha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $unknownReceipt)
+Assert-Equal (New-AdaptivePrivateQueue @{Candidates=@($unknown)} @{Schema=1;Reviews=@($unknownReview)})[0].Status 'PENDING' 'new receipt allows unknown license'
+$unknownReview.LicensePolicySha256='0'*64
+Assert-Equal (New-AdaptivePrivateQueue @{Candidates=@($unknown)} @{Schema=1;Reviews=@($unknownReview)})[0].Status 'REMOTE_REVIEW_REQUIRED' 'tampered receipt cannot stage'
 $pending=Candidate four 2b ('9'*64) 2
 $pending.TextGeneration=$null;$pending.CapabilityEvidence='LOCAL_SHOW_REQUIRED';$pending.MetadataIssue='CONFIG_CAPABILITIES_MISSING';$pending.ConfigCapabilities=@();$pending.ConfigDigest='8'*64
 $pendingReview=Review $pending.Digest

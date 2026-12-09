@@ -28,8 +28,8 @@ function Get-AdaptiveHardwareAdmission {
     }
     $result.RequiredRamBytes = [long]$Candidate.SizeBytes - $result.DedicatedCreditBytes + $ContextBufferBytes
     $result.RequiredWithReserveBytes=$result.RequiredRamBytes+$p.ReserveRamBytes
-    $result.TotalDeficitBytes=[math]::Max(0,$result.RequiredWithReserveBytes-$Hardware.TotalRamBytes)
-    $result.AvailableDeficitBytes=[math]::Max(0,$result.RequiredWithReserveBytes-$Hardware.AvailableRamBytes)
+    $result.TotalDeficitBytes=[math]::Max(0L,([long]$result.RequiredWithReserveBytes-[long]$Hardware.TotalRamBytes))
+    $result.AvailableDeficitBytes=[math]::Max(0L,([long]$result.RequiredWithReserveBytes-[long]$Hardware.AvailableRamBytes))
     if ($result.RequiredRamBytes + $p.ReserveRamBytes -gt $Hardware.TotalRamBytes) { $result.Status='HARDWARE_INELIGIBLE'; return $result }
     if ($Hardware.AvailableRamBytes -lt $p.ReserveRamBytes -or $result.RequiredRamBytes + $p.ReserveRamBytes -gt $Hardware.AvailableRamBytes) { $result.Status='RAM_ADMISSION_DEFERRED'; return $result }
     $needed=if ($AdditionalDiskBytes -ge 0) {$AdditionalDiskBytes}else{$result.DownloadBytes}

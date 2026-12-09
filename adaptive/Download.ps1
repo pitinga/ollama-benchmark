@@ -52,8 +52,7 @@ function New-AdaptiveStagingPlan {
     # receipt or a cryptographic signature. Geometry must be independently
     # obtained and rechecked after installation, before loading.
     $licenses=@($manifest.LicenseDigests|Sort-Object -Unique)
-    if (!$licenses.Count -or $Reviewed.ManifestDigest -cne $digest -or $Reviewed.LocalUseApproved -ne $true -or
-        (@($Reviewed.LicenseDigests|Sort-Object -Unique) -join ',') -cne ($licenses -join ',') -or
+    if (!(Test-AdaptiveLicenseReviewAdmission $digest $licenses $Reviewed) -or
         $Reviewed.GeometryVerified -ne $true -or $Reviewed.Context -ne 2048 -or
         $Reviewed.ContextBufferBytes -ne $ContextBufferBytes -or $ContextBufferBytes -le 0) {return $result}
     if ($Candidate.Quantization -ieq $p.ConditionalWeightQuantization) {

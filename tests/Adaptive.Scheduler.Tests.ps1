@@ -14,6 +14,9 @@ $a=Get-AdaptiveHardwareAdmission $c $h 1GB
 Assert-Equal $a.Status 'PENDING' 'normal admission'
 Assert-Equal $a.DedicatedCreditBytes 0 'shared not double-counted'
 Assert-Equal $a.DownloadBytes 6GB 'download estimate'
+Assert-Equal $a.RequiredWithReserveBytes 8GB '64-bit required RAM'
+Assert-Equal $a.TotalDeficitBytes 0 'large negative difference clamps to zero'
+Assert-Equal $a.AvailableDeficitBytes 0 '64-bit available difference'
 $h.AvailableRamBytes=7GB
 Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'RAM_ADMISSION_DEFERRED' 'current RAM'
 $h.AvailableRamBytes=8GB
@@ -38,6 +41,7 @@ Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'PENDING' 'exact r
 $h.TotalRamBytes=16GB;$h.AvailableRamBytes=8GB;$h.ModelDiskFreeBytes=50GB
 $c.SizeBytes=16GB
 Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'HARDWARE_INELIGIBLE' 'physical upper limit'
+Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).AvailableDeficitBytes 10GB 'large positive difference'
 $c.Locality='UNVERIFIED'
 Assert-Equal (Get-AdaptiveHardwareAdmission $c $h 1GB).Status 'METADATA_REQUIRED' 'unknown locality'
 $configs=@(Get-AdaptiveInitialConfigurations 12 8192 -GpuAvailable)
