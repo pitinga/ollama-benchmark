@@ -52,7 +52,8 @@ function Get-AdaptiveBlobFailureEvidence {
 }
 # Owner-authorized transport headroom: config responses only, at most
 # floor(expected * 1.10), never above the existing 256 KiB absolute cap.
-# This is a read limit, NOT a tolerance in the manifest identity.
+# The owner accepts a bounded declared-size discrepancy ONLY when the
+# exact content digest is verified. The manifest is never rewritten.
 function Get-AdaptiveMetadataReadLimit {
     param($Descriptor)
     if($Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB -or
@@ -66,10 +67,28 @@ function Get-AdaptiveMetadataReadLimit {
     }
     $expected
 }
-# Accept exact bytes unchanged. The only permitted transformation is
-# removing ONE leading UTF-8 BOM when its removal restores the precise
-# descriptor length AND original digest. Never trim arbitrary bytes,
-# whitespace, reserialize JSON, or relax cache/inference identity checks.
+function Test-AdaptiveMetadataLength {
+    param($Descriptor,[long]$ActualBytes)
+    if($ActualBytes -le 0 -or $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB -or
+        $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license')){return $false}
+    [long]$expected=$Descriptor.Bytes
+    $minimum=$expected
+    if($Descriptor.MediaType -ceq 'application/vnd.docker.container.image.v1+json'){
+        $minimum=$expected-[long][math]::Floor($expected/10.0)
+    }
+    $ActualBytes -ge $minimum -and $ActualBytes -le (Get-AdaptiveMetadataReadLimit $Descriptor)
+}
+# Common non-transforming predicate for transport, cache, parallel windows,
+# parsing and immutable snapshots. Only config sizes may differ.
+function Test-AdaptiveMetadataIdentity {
+    param($Descriptor,[byte[]]$Bytes)
+    if($Descriptor.Digest -cnotmatch '^[a-f0-9]{64}$' -or
+        !(Test-AdaptiveMetadataLength $Descriptor $Bytes.Length)){return $false}
+    (Get-AdaptiveSha256 $Bytes) -ceq $Descriptor.Digest
+}
+# Prefer the actual digest-matching bytes, even if the declared config
+# length is inaccurate. Retain the previous exact single-BOM recovery.
+# Never trim arbitrary bytes, reserialize JSON or relax license/weight checks.
 function Get-AdaptiveVerifiedMetadataBytes {
     param($Descriptor,[byte[]]$Bytes)
     $limit=Get-AdaptiveMetadataReadLimit $Descriptor
@@ -82,7 +101,12 @@ function Get-AdaptiveVerifiedMetadataBytes {
         throw $failure
     }
     $rawHash=if($Bytes.Length){Get-AdaptiveSha256 $Bytes}else{$null}
-    if($Bytes.Length -eq $expected -and $rawHash -ceq $digest){return ,$Bytes}
+    if((Test-AdaptiveMetadataLength $Descriptor $Bytes.Length) -and $rawHash -ceq $digest){
+        if($Bytes.Length -ne $expected){
+            Write-Host "[METADATA] CONFIG_SIZE_MISMATCH_HASH_VERIFIED: sha256=$digest; declared=$expected; verified=$($Bytes.Length)"
+        }
+        return ,$Bytes
+    }
     $hasBom=($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xef -and $Bytes[1] -eq 0xbb -and $Bytes[2] -eq 0xbf)
     $normalizedHash=$null
     if($Descriptor.MediaType -ceq 'application/vnd.docker.container.image.v1+json' -and
@@ -95,7 +119,7 @@ function Get-AdaptiveVerifiedMetadataBytes {
             return ,$normalized
         }
     }
-    $code=if($Bytes.Length -eq $expected -or $normalizedHash){'BODY_DIGEST_MISMATCH'}else{'BODY_LENGTH_MISMATCH'}
+    $code=if((Test-AdaptiveMetadataLength $Descriptor $Bytes.Length) -or $normalizedHash){'BODY_DIGEST_MISMATCH'}else{'BODY_LENGTH_MISMATCH'}
     $failure=New-AdaptiveBlobLengthException $code 'METADATA: blob identity mismatch.' $expected $Bytes.Length
     $failure.Data['ReadLimitBytes']=$limit
     $failure.Data['Utf8BomPresent']=$hasBom
@@ -167,7 +191,8 @@ function Get-AdaptiveRegistryMetadataBlobCore {
             $readLimit=[long]$Descriptor.Bytes
         }
         $reportedLength=$response.Content.Headers.ContentLength
-        if ($null -ne $reportedLength -and ($reportedLength -lt $Descriptor.Bytes -or $reportedLength -gt $readLimit)) {
+        if ($null -ne $reportedLength -and (!(Test-AdaptiveMetadataLength $Descriptor $reportedLength) -or $reportedLength -gt $readLimit -or
+            ([int]$response.StatusCode -eq 206 -and $reportedLength -ne $Descriptor.Bytes))) {
             $failure=New-AdaptiveBlobLengthException 'CONTENT_LENGTH_MISMATCH' 'METADATA: blob length mismatch.' $Descriptor.Bytes $reportedLength
             $failure.Data['ReadLimitBytes']=$readLimit
             throw $failure
@@ -194,6 +219,7 @@ function Get-AdaptiveRegistryMetadataBlobCore {
             $failure.Data['ReadLimitBytes']=$readLimit
             throw $failure
         }
+        if([int]$response.StatusCode -eq 206 -and $bytes.Length -ne $Descriptor.Bytes){throw 'METADATA: exact range body length mismatch.'}
         $verified=Get-AdaptiveVerifiedMetadataBytes $Descriptor $bytes
         return ,$verified
     } finally {
@@ -225,9 +251,9 @@ function Read-AdaptiveMetadataCacheBlob {
         $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license')){throw 'METADATA_CACHE: invalid descriptor.'}
     $path=Assert-AdaptiveStagePath (Join-Path $Cache.Directory "$($Descriptor.Digest).bin") -MayNotExist
     if (![IO.File]::Exists($path)){return}
-    if ([IO.FileInfo]::new($path).Length -ne $Descriptor.Bytes){throw 'METADATA_CACHE: cached length mismatch.'}
+    if (!(Test-AdaptiveMetadataLength $Descriptor ([IO.FileInfo]::new($path).Length))){throw 'METADATA_CACHE: cached length mismatch.'}
     $bytes=[IO.File]::ReadAllBytes($path)
-    if ($bytes.Length -ne $Descriptor.Bytes -or (Get-AdaptiveSha256 $bytes) -cne $Descriptor.Digest){throw 'METADATA_CACHE: cached digest mismatch.'}
+    if (!(Test-AdaptiveMetadataIdentity $Descriptor $bytes)){throw 'METADATA_CACHE: cached digest mismatch.'}
     $Cache.Hits++
     return ,$bytes
 }
@@ -235,7 +261,7 @@ function Save-AdaptiveMetadataCacheBlob {
     param($Cache,$Descriptor,[byte[]]$Bytes)
     if (!$Cache){return}
     if($Descriptor.Digest -cnotmatch '^[a-f0-9]{64}$' -or $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license') -or
-        $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB -or $Bytes.Length -ne $Descriptor.Bytes -or (Get-AdaptiveSha256 $Bytes) -cne $Descriptor.Digest){throw 'METADATA_CACHE: refusing unverified bytes.'}
+        !(Test-AdaptiveMetadataIdentity $Descriptor $Bytes)){throw 'METADATA_CACHE: refusing unverified bytes.'}
     $path=Assert-AdaptiveStagePath (Join-Path $Cache.Directory "$($Descriptor.Digest).bin") -MayNotExist
     if([IO.File]::Exists($path)){
         $null=Read-AdaptiveMetadataCacheBlob $Cache $Descriptor
@@ -261,6 +287,7 @@ function Get-AdaptiveCachedMetadataBlob {
     $bytes=Read-AdaptiveMetadataCacheBlob $Cache $Descriptor
     if($null -eq $bytes){
         $bytes=& $Fetcher $Family $Descriptor $Deadline
+        if($bytes -isnot [byte[]] -or !(Test-AdaptiveMetadataIdentity $Descriptor $bytes)){throw 'METADATA_CACHE: refusing unverified bytes.'}
         if($Cache){Save-AdaptiveMetadataCacheBlob $Cache $Descriptor $bytes}
     }
     return ,$bytes
@@ -291,8 +318,7 @@ function Get-AdaptiveMetadataWindow {
         }catch{[ordered]@{Descriptor=$request.Descriptor;Bytes=$null}}
     } -ThrottleLimit $ThrottleLimit)
     foreach($result in $results){
-        if($result.Bytes -isnot [byte[]] -or $result.Bytes.Length -ne $result.Descriptor.Bytes -or
-            (Get-AdaptiveSha256 $result.Bytes) -cne $result.Descriptor.Digest){continue}
+        if($result.Bytes -isnot [byte[]] -or !(Test-AdaptiveMetadataIdentity $result.Descriptor $result.Bytes)){continue}
         try{
             Save-AdaptiveMetadataCacheBlob $Cache $result.Descriptor $result.Bytes
             $resolved[$result.Descriptor.Digest]=$result.Bytes
@@ -305,7 +331,8 @@ function Get-AdaptiveMetadataWindow {
 function ConvertFrom-AdaptiveRemoteConfig {
     param([Parameter(Mandatory)]$Candidate,[Parameter(Mandatory)]$Manifest,[Parameter(Mandatory)][byte[]]$Config,
         [Parameter(Mandatory)][string]$OllamaVersion,$LegacyCompletionReview,[switch]$AllowCapabilityPreflight)
-    if ($Config.Length -ne $Manifest.ConfigBytes -or (Get-AdaptiveSha256 $Config) -cne $Manifest.ConfigDigest) {throw 'METADATA: configuration digest mismatch.'}
+    $configDescriptor=@{Digest=$Manifest.ConfigDigest;Bytes=$Manifest.ConfigBytes;MediaType='application/vnd.docker.container.image.v1+json'}
+    if (!(Test-AdaptiveMetadataIdentity $configDescriptor $Config)) {throw 'METADATA: configuration digest mismatch.'}
     $data=[Text.UTF8Encoding]::new($false,$true).GetString($Config)|ConvertFrom-Json -AsHashtable
     if ($data -isnot [Collections.IDictionary]) {throw 'METADATA: invalid configuration.'}
     $row=[ordered]@{}
@@ -313,6 +340,10 @@ function ConvertFrom-AdaptiveRemoteConfig {
     $row.Digest=$Manifest.Digest;$row.SizeBytes=$Manifest.SizeBytes;$row.Installed=$false
     $row.MetadataSource='official-manifest-and-config-v1'
     $row.ConfigDigest=$Manifest.ConfigDigest;$row.LicenseDigests=@($Manifest.LicenseDigests)
+    $row.ConfigBytes=[long]$Manifest.ConfigBytes
+    $row.ConfigVerifiedBytes=[long]$Config.Length
+    $row.ConfigSizeMismatch=($row.ConfigBytes -ne $row.ConfigVerifiedBytes)
+    $row.ConfigSizeWarning=if($row.ConfigSizeMismatch){'CONFIG_SIZE_MISMATCH_HASH_VERIFIED'}else{$null}
     $row.Quantization=if($data.file_type -is [string]){$data.file_type.ToUpperInvariant()}else{$null}
     $row.ParametersB=Get-AdaptiveParameterBillions $data.model_type
     $row.ConfigModelFamily=$data.model_family
@@ -854,7 +885,17 @@ function Read-AdaptiveRemoteCatalog {
             }
             $config=Get-AdaptiveExactConfigDescriptor @{ConfigDigest=$row.ConfigDigest;ConfigBytes=$row.ConfigBytes;Descriptors=$entry.Descriptors}
             $configBytes=[Convert]::FromBase64String($row.ConfigBase64)
-            if($configBytes.Length -ne $config.Bytes -or (Get-AdaptiveSha256 $configBytes) -cne $config.Digest){throw 'CATALOG: changed collected config bytes.'}
+            if(!(Test-AdaptiveMetadataIdentity $config $configBytes)){throw 'CATALOG: changed collected config bytes.'}
+            # Backward compatibility: older exact-size V2 snapshots omit
+            # verified-size fields. A discrepancy always requires a complete
+            # consistent receipt, independently recomputed from raw bytes.
+            $mismatch=($configBytes.Length -ne $config.Bytes)
+            if($mismatch -or $row.Contains('ConfigVerifiedBytes') -or $row.Contains('ConfigSizeMismatch') -or $row.Contains('ConfigSizeWarning')){
+                if($row.ConfigVerifiedBytes -ne $configBytes.Length -or $row.ConfigSizeMismatch -ne $mismatch -or
+                    [string]$row.ConfigSizeWarning -cne $(if($mismatch){'CONFIG_SIZE_MISMATCH_HASH_VERIFIED'}else{''})){
+                    throw 'CATALOG: inconsistent verified config size receipt.'
+                }
+            }
             $licenses=@($entry.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.license'|Sort-Object Digest -Unique)
             if(($licenses.Digest -join ';') -cne (@($row.LicenseDigests|Sort-Object) -join ';')){throw 'CATALOG: missing collected license descriptors.'}
             foreach($license in $licenses){
@@ -909,7 +950,7 @@ function Export-AdaptiveCatalogCsv {
             LicenseDigests=(@($row.LicenseDigests) -join ';');SizeBytes=$row.SizeBytes;ParametersB=$row.ParametersB;Quantization=$row.Quantization
             MetadataStatus=$row.Status;MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue;SweepAttempts=$row.SweepAttempts
             InventoryStatus=$row.InventoryStatus;ManifestObserved=$row.ManifestObserved;ConfigVerified=$row.ConfigVerified;LicensesVerified=$row.LicensesVerified
-            RegistryManifestUrl=$row.RegistryManifestUrl;ConfigBytes=$row.ConfigBytes;BlobFailureCode=$row.MetadataBlobFailure.Code;ObservedBlobBytes=$row.MetadataBlobFailure.ObservedBytes
+            RegistryManifestUrl=$row.RegistryManifestUrl;ConfigBytes=$row.ConfigBytes;ConfigVerifiedBytes=$row.ConfigVerifiedBytes;ConfigSizeMismatch=$row.ConfigSizeMismatch;ConfigSizeWarning=$row.ConfigSizeWarning;BlobFailureCode=$row.MetadataBlobFailure.Code;ObservedBlobBytes=$row.MetadataBlobFailure.ObservedBytes
             SelectionStatus=$decision.Status;SelectionReason=$decision.Reason;ActualDeveloper=$decision.ActualDeveloper
             Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision}
     })

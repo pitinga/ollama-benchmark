@@ -22,7 +22,7 @@ $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddS
 $clock.Stop()
 $proc=Get-Process -Id $PID
 $rows=@(foreach($row in $catalog.Candidates){
-    [ordered]@{Name=$row.Name;Status=$row.Status;Digest=$row.Digest;ConfigDigest=$row.ConfigDigest;LicenseDigests=@($row.LicenseDigests);MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue;InventoryStatus=$row.InventoryStatus;ConfigVerified=$row.ConfigVerified;LicensesVerified=$row.LicensesVerified}
+    [ordered]@{Name=$row.Name;Status=$row.Status;Digest=$row.Digest;ConfigDigest=$row.ConfigDigest;LicenseDigests=@($row.LicenseDigests);MetadataIssue=$row.MetadataIssue;LicenseMetadataIssue=$row.LicenseMetadataIssue;InventoryStatus=$row.InventoryStatus;ConfigVerified=$row.ConfigVerified;ConfigBytes=$row.ConfigBytes;ConfigVerifiedBytes=$row.ConfigVerifiedBytes;ConfigSizeMismatch=$row.ConfigSizeMismatch;LicensesVerified=$row.LicensesVerified}
 })
 $record=[ordered]@{Schema=1;Method='LIVE_FROZEN_SAMPLE_V1';DiscoverySha256=$DiscoverySha256;Throttle=$ThrottleLimit
     PowerShellVersion=$PSVersionTable.PSVersion.ToString();Observed=$sample.Count;ManifestAttempts=$catalog.ManifestAttempts;Resolved=@(Get-AdaptiveResolvedSweepNames $catalog).Count

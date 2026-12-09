@@ -62,11 +62,15 @@ if (![IO.File]::Exists($path)) {
     Write-AdaptiveAtomicBytes $path $bytes
 }
 if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha) {throw 'CATALOG: saved snapshot mismatch.'}
+# Revalidate even the last batch (which otherwise may never be reopened).
+$null=Read-AdaptiveRemoteCatalog $path $sha $OllamaVersion
 Write-Host "Remote catalog snapshot: $path"
 Write-Host "SHA256: $sha"
 Write-Host "Discovery SHA256: $discoverySha"
 Write-Host "Observed tags: $($catalog.DiscoveredTags); resolved: $($catalog.SweepResolvedTags); manifest attempts (batch / sweep): $($catalog.ManifestAttempts) / $($catalog.SweepManifestAttempts)"
 Write-Host "Verified manifests: $($catalog.SweepManifestObserved); configs: $($catalog.SweepConfigVerified); complete metadata: $($catalog.SweepCollectedTags); cloud-name policy skips: $($catalog.SweepCloudNameSkipped)"
+$sizeWarnings=@($catalog.Candidates|Where-Object ConfigSizeMismatch -eq $true)
+Write-Host "Verified config size discrepancies: $($sizeWarnings.Count) tags / $(@($sizeWarnings.ConfigDigest|Sort-Object -Unique).Count) config digests"
 Write-Host "Metadata coverage: $($catalog.SweepCoverage); discovery coverage: $($catalog.DiscoveryCoverage); selection: $($catalog.SelectionPolicy)"
 $csv=Export-AdaptiveCatalogCsv $catalog (Join-Path $root "$sha.csv") $sha
 Write-Host "CSV: $($csv.Path); rows: $($csv.Rows); SHA256: $($csv.Sha256)"
@@ -76,4 +80,4 @@ if(!$PassThru){
 }
 if(!$catalog.MetadataSweepComplete){Write-Host "Resume frozen discovery: -ResumeCatalogSha256 $sha (retain same evidence and policy parameters). New run without resume refreshes tags."}
 
-if($PassThru){[ordered]@{Path=$path;Sha256=$sha;DiscoverySha256=$discoverySha;MetadataSweepComplete=$catalog.MetadataSweepComplete;DiscoveryCoverage=$catalog.DiscoveryCoverage;ObservedTags=$catalog.DiscoveredTags;ResolvedTags=$catalog.SweepResolvedTags;CollectedTags=$catalog.SweepCollectedTags;ManifestObserved=$catalog.SweepManifestObserved;ConfigVerified=$catalog.SweepConfigVerified;LicenseVerified=$catalog.SweepLicenseVerified;CloudNameSkipped=$catalog.SweepCloudNameSkipped;InventoryCounts=$catalog.InventoryCounts;SweepManifestAttempts=$catalog.SweepManifestAttempts;Csv=$csv}}
+if($PassThru){[ordered]@{Path=$path;Sha256=$sha;DiscoverySha256=$discoverySha;MetadataSweepComplete=$catalog.MetadataSweepComplete;DiscoveryCoverage=$catalog.DiscoveryCoverage;ObservedTags=$catalog.DiscoveredTags;ResolvedTags=$catalog.SweepResolvedTags;CollectedTags=$catalog.SweepCollectedTags;ManifestObserved=$catalog.SweepManifestObserved;ConfigVerified=$catalog.SweepConfigVerified;LicenseVerified=$catalog.SweepLicenseVerified;CloudNameSkipped=$catalog.SweepCloudNameSkipped;InventoryCounts=$catalog.InventoryCounts;ConfigSizeMismatchTags=$sizeWarnings.Count;ConfigSizeMismatchDigests=@($sizeWarnings.ConfigDigest|Sort-Object -Unique).Count;SweepManifestAttempts=$catalog.SweepManifestAttempts;Csv=$csv}}

@@ -339,3 +339,73 @@ Assert-Throws {Get-AdaptiveMetadataReadLimit $weightDesc} 'never read weight thr
 $fixtureManifest=@{ConfigBytes=539;ConfigDigest=$desc539.Digest;Digest=('b'*64);SizeBytes=2GB;HasLocalWeightLayer=$true;LicenseDigests=@()}
 Assert-Throws {ConvertFrom-AdaptiveRemoteConfig $c $fixtureManifest $bom542 '0.40.21'} 'unverified transport bytes rejected downstream'
 Write-Host 'Bounded UTF-8 BOM recovery controls passed.'
+
+# The real registry returned 542 bytes with the exact declared digest,
+# no BOM. Synthetic contents reproduce the size contract, not the actual
+# Qwen bytes. Never rewrite the manifest or weaken other blob types.
+$actualText='{"model_format":"gguf","model_family":"qwen2","model_type":"3B","file_type":"Q4_K_M","capabilities":["completion"],"fixture":"'
+[byte[]]$actual542=[Text.Encoding]::UTF8.GetBytes($actualText+('x'*(542-$actualText.Length-2))+'"}')
+Assert-Equal $actual542.Length 542 'actual config length fixture'
+$actualDigest=Get-AdaptiveSha256 $actual542
+$sizeDesc=@{Digest=$actualDigest;Bytes=539;MediaType='application/vnd.docker.container.image.v1+json'}
+$accepted=Get-AdaptiveVerifiedMetadataBytes $sizeDesc $actual542
+Assert-Equal $accepted.Length 542 'digest-matching bytes kept unchanged'
+Assert-Equal (Get-AdaptiveSha256 $accepted) $actualDigest 'exact digest preserved'
+Assert-Equal (Test-AdaptiveMetadataIdentity $sizeDesc $actual542) $true 'shared identity predicate'
+[byte[]]$altered542=$actual542.Clone();$altered542[10]=$altered542[10] -bxor 1
+Assert-Equal (Test-AdaptiveMetadataIdentity $sizeDesc $altered542) $false 'wrong hash within margin rejected'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $sizeDesc $altered542} 'wrong hash not accepted'
+$outside=@{}+$sizeDesc;$outside.Bytes=490
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $outside $actual542} 'correct hash outside upper margin rejected'
+$shortOutside=@{}+$sizeDesc;$shortOutside.Bytes=603
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $shortOutside $actual542} 'correct hash outside lower margin rejected'
+$shortInside=@{}+$sizeDesc;$shortInside.Bytes=550
+Assert-Equal (Test-AdaptiveMetadataIdentity $shortInside $actual542) $true 'small lower discrepancy with exact digest accepted'
+$licenseSize=@{}+$sizeDesc;$licenseSize.MediaType='application/vnd.ollama.image.license'
+Assert-Equal (Test-AdaptiveMetadataIdentity $licenseSize $actual542) $false 'license size still exact even with correct hash'
+Assert-Throws {Get-AdaptiveVerifiedMetadataBytes $licenseSize $actual542} 'no license tolerance'
+$sizeManifest=@{Digest=('8'*64);SizeBytes=3GB;HasLocalWeightLayer=$true;ConfigDigest=$actualDigest;ConfigBytes=539;LicenseDigests=@($ld)
+    Descriptors=@($sizeDesc,$manifest.Descriptors[1])}
+$sizeDiscovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='OBSERVED_PAGES_ONLY';Candidates=@(
+    @{Name='qwen-size:30b';Family='qwen-size';Tag='30b'},@{Name='qwen-size:latest';Family='qwen-size';Tag='latest'})}
+$sizeFetcher={param($family,$tag,$until);$sizeManifest}
+$sizeBlob={param($family,$desc,$until);if($desc.Digest -ceq $actualDigest){return ,$actual542};return ,$fixtureLicenseBytes}
+$sizeRoot=Join-Path ([IO.Path]::GetTempPath()) ('config-size-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($sizeRoot)
+    $sizeCache=Join-Path $sizeRoot 'cache'
+    $first=Get-AdaptiveRemoteCatalog $sizeDiscovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $sizeFetcher -BlobFetcher $sizeBlob -CompleteInventory -MetadataCacheDirectory $sizeCache
+    $first=Merge-AdaptiveCatalogSweep $first $null ('c'*64) ''
+    Assert-Equal $first.SweepCollectedTags 1 'first alias collected'
+    $row=$first.Candidates|Where-Object InventoryStatus -ceq 'COLLECTED'
+    Assert-Equal $row.ConfigBytes 539 'declared size preserved'
+    Assert-Equal $row.ConfigVerifiedBytes 542 'actual verified length preserved'
+    Assert-Equal $row.ConfigSizeMismatch $true 'size discrepancy visible'
+    Assert-Equal $row.ConfigSizeWarning 'CONFIG_SIZE_MISMATCH_HASH_VERIFIED' 'explicit warning'
+    Assert-Equal $row.Status 'REMOTE_REVIEW_REQUIRED' 'still requires eligibility review'
+    $firstBytes=Get-AdaptiveJsonBytes $first
+    $firstPath=Join-Path $sizeRoot 'first.json'
+    Write-AdaptiveAtomicBytes $firstPath $firstBytes
+    $first=Read-AdaptiveRemoteCatalog $firstPath (Get-AdaptiveSha256 $firstBytes) '0.40.21'
+    $cacheExists=[IO.File]::Exists((Join-Path $sizeCache "$actualDigest.bin"))
+    if($cacheExists){
+        Assert-Equal ([IO.FileInfo]::new((Join-Path $sizeCache "$actualDigest.bin")).Length) 542 'actual cache length'
+        $cache=New-AdaptiveMetadataCache $sizeCache
+        Assert-Equal (Get-AdaptiveSha256 (Read-AdaptiveMetadataCacheBlob $cache $sizeDesc)) $actualDigest 'warm cache verified'
+        Assert-Throws {Read-AdaptiveMetadataCacheBlob $cache $licenseSize} 'same digest does not relax license length'
+    }
+    $second=Get-AdaptiveRemoteCatalog $sizeDiscovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 1 -ManifestFetcher $sizeFetcher -BlobFetcher $sizeBlob -CompleteInventory -MetadataCacheDirectory $sizeCache -PriorAttemptedNames @(Get-AdaptiveResolvedSweepNames $first) -SkipPriorAttempted
+    $second=Merge-AdaptiveCatalogSweep $second $first ('c'*64) (Get-AdaptiveSha256 $firstBytes)
+    Assert-Equal $second.SweepCollectedTags 2 'both aliases collected after resume'
+    Assert-Equal $second.MetadataSweepComplete $true 'size discrepancy no longer blocks inventory'
+    Assert-Equal @($second.Candidates|Where-Object ConfigSizeMismatch -eq $true).Count 2 'warning retained for every alias'
+    $secondBytes=Get-AdaptiveJsonBytes $second;$secondPath=Join-Path $sizeRoot 'second.json'
+    Write-AdaptiveAtomicBytes $secondPath $secondBytes
+    $verifiedSnapshot=Read-AdaptiveRemoteCatalog $secondPath (Get-AdaptiveSha256 $secondBytes) '0.40.21'
+    Assert-Equal $verifiedSnapshot.SweepCollectedTags 2 'final snapshot verified'
+    $verifiedSnapshot.Candidates[0].ConfigVerifiedBytes=539
+    $badBytes=Get-AdaptiveJsonBytes $verifiedSnapshot
+    Write-AdaptiveAtomicBytes $secondPath $badBytes -Replace
+    Assert-Throws {Read-AdaptiveRemoteCatalog $secondPath (Get-AdaptiveSha256 $badBytes) '0.40.21'} 'tampered actual size receipt rejected even with new outer hash'
+}finally{if(Test-Path -LiteralPath $sizeRoot){Remove-Item -LiteralPath $sizeRoot -Recurse -Force}}
+Write-Host 'Digest-verified config size discrepancy controls passed.'
