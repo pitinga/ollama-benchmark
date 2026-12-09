@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/validate-catalog-coverage.yml'
       # Deliberate full-sweep audit, not a routine per-code-change job.
-      # CAT-01 digest-verified size recovery audit: this workflow change deliberately
+      # CAT-01 callback byte representation regression audit: this change deliberately
       # triggers the full coverage gate once for the new implementation.
       # Use dispatch for subsequent full-sweep measurements.
 permissions:

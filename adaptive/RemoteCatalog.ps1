@@ -281,13 +281,31 @@ function Save-AdaptiveMetadataCacheBlob {
     }
     $Cache.Count++;$Cache.Writes++;$Cache.Bytes+=$Bytes.Length
 }
+# PowerShell enumerates byte arrays on the success stream unless the
+# producer explicitly suppresses enumeration. Existing callback fixtures
+# and callers can therefore return Object[] containing boxed System.Byte
+# values, or a single Byte. Restore only that lossless representation;
+# never coerce strings, integers, nested arrays or arbitrary objects.
+function ConvertTo-AdaptiveMetadataByteArray {
+    param($Value,$Descriptor)
+    $limit=Get-AdaptiveMetadataReadLimit $Descriptor
+    if($Value -is [byte[]]){
+        if(!$Value.Length -or $Value.Length -gt $limit){throw 'METADATA_CACHE: refusing unverified bytes.'}
+        return ,$Value
+    }
+    if($Value -is [byte]){return ,([byte[]]@($Value))}
+    if($Value -isnot [object[]] -or !$Value.Length -or $Value.Length -gt $limit){throw 'METADATA_CACHE: refusing unverified bytes.'}
+    foreach($item in $Value){if($item -isnot [byte]){throw 'METADATA_CACHE: refusing unverified bytes.'}}
+    return ,([byte[]]$Value)
+}
 function Get-AdaptiveCachedMetadataBlob {
     param($Cache,[string]$Family,$Descriptor,[datetime]$Deadline,[scriptblock]$Fetcher)
     if($Deadline -le [datetime]::UtcNow){throw 'METADATA: deadline reached.'}
     $bytes=Read-AdaptiveMetadataCacheBlob $Cache $Descriptor
     if($null -eq $bytes){
-        $bytes=& $Fetcher $Family $Descriptor $Deadline
-        if($bytes -isnot [byte[]] -or !(Test-AdaptiveMetadataIdentity $Descriptor $bytes)){throw 'METADATA_CACHE: refusing unverified bytes.'}
+        $responseBytes=& $Fetcher $Family $Descriptor $Deadline
+        $bytes=ConvertTo-AdaptiveMetadataByteArray $responseBytes $Descriptor
+        if(!(Test-AdaptiveMetadataIdentity $Descriptor $bytes)){throw 'METADATA_CACHE: refusing unverified bytes.'}
         if($Cache){Save-AdaptiveMetadataCacheBlob $Cache $Descriptor $bytes}
     }
     return ,$bytes

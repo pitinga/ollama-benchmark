@@ -23,6 +23,31 @@ Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8be
 Assert-Equal (Test-AdaptiveRegistryBlobUri ([uri]"https://dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com/ollama/docker/registry/v2/blobs/sha256/$(if($cd.StartsWith('00')){'ff'}else{'00'})/$cd/data") $cd) $false 'wrong object path'
 $script:requested=[Collections.Generic.List[string]]::new()
 $discovery=@{SchemaVersion=1;Method='official-html-links-v1';Coverage='PARTIAL';Candidates=@($c,@{Name='one:q4_k_m';Family='one';Tag='q4_k_m'},@{Name='two:latest';Family='two';Tag='latest'},@{Name='three:cloud';Family='three';Tag='cloud'})}
+# Explicit regression at the actual failing callback boundary. Force a
+# boxed-byte array even if an upstream helper later preserves byte[].
+$boxedConfig=[object[]]$cfg
+$boxedDescriptor=$manifest.Descriptors[0]
+$boxedFetcher={param($family,$descriptor,$deadline);return ,$boxedConfig}
+$boxedBytes=Get-AdaptiveCachedMetadataBlob $null 'one' $boxedDescriptor ([datetime]::UtcNow.AddMinutes(1)) $boxedFetcher
+Assert-Equal ($boxedBytes -is [byte[]]) $true 'boxed byte callback normalized losslessly'
+Assert-Equal (Get-AdaptiveSha256 $boxedBytes) $cd 'boxed callback exact digest'
+$enumeratingFetcher={param($family,$descriptor,$deadline);[byte[]]$cfg}
+$enumeratedBytes=Get-AdaptiveCachedMetadataBlob $null 'one' $boxedDescriptor ([datetime]::UtcNow.AddMinutes(1)) $enumeratingFetcher
+Assert-Equal ($enumeratedBytes -is [byte[]]) $true 'enumerating callback normalized'
+Assert-Equal (Get-AdaptiveSha256 $enumeratedBytes) $cd 'enumerated callback exact digest'
+$nativeFetcher={param($family,$descriptor,$deadline);return ,([byte[]]$cfg)}
+Assert-Equal (Get-AdaptiveSha256 (Get-AdaptiveCachedMetadataBlob $null 'one' $boxedDescriptor ([datetime]::UtcNow.AddMinutes(1)) $nativeFetcher)) $cd 'native byte array unchanged'
+# Reject types that could be silently coerced into the same valid hash.
+$integers=[object[]]@($cfg|ForEach-Object {[int]$_})
+Assert-Throws {Get-AdaptiveCachedMetadataBlob $null 'one' $boxedDescriptor ([datetime]::UtcNow.AddMinutes(1)) {return ,$integers}} 'integer array not silently coerced'
+$strings=[object[]]@($cfg|ForEach-Object {[string]$_})
+Assert-Throws {Get-AdaptiveCachedMetadataBlob $null 'one' $boxedDescriptor ([datetime]::UtcNow.AddMinutes(1)) {return ,$strings}} 'string array not silently coerced'
+$wrongBoxed=[object[]]$boxedConfig.Clone();$wrongBoxed[0]=[byte]($wrongBoxed[0] -bxor 1)
+Assert-Throws {Get-AdaptiveCachedMetadataBlob $null 'one' $boxedDescriptor ([datetime]::UtcNow.AddMinutes(1)) {return ,$wrongBoxed}} 'boxed bytes still require exact digest'
+$oneByte=[byte[]](65)
+$oneByteDescriptor=@{Bytes=1;Digest=(Get-AdaptiveSha256 $oneByte);MediaType='application/vnd.ollama.image.license'}
+Assert-Equal (Get-AdaptiveSha256 (Get-AdaptiveCachedMetadataBlob $null 'one' $oneByteDescriptor ([datetime]::UtcNow.AddMinutes(1)) { [byte]65 })) $oneByteDescriptor.Digest 'single byte callback supported'
+Write-Host 'Metadata callback byte representation controls passed.'
 $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddMinutes(1)) 2 -ManifestFetcher {
     param($family,$tag,$deadline)
     $script:requested.Add("$($family):$tag")
