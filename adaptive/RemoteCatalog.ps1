@@ -209,7 +209,7 @@ function ConvertFrom-AdaptiveRemoteConfig {
     if ($row.TextGeneration -eq $false) {$row.Status='UNSUPPORTED_PROFILE';return $row}
     if ($data.model_format -and $data.model_format -cne 'gguf') {$row.Status='UNSUPPORTED_PROFILE';return $row}
     if ($data.requires) {
-        $minimum=$null;$current=$null
+        [version]$minimum=$null;[version]$current=$null
         if (![version]::TryParse(([string]$data.requires).TrimStart('v'),[ref]$minimum) -or
             ![version]::TryParse($OllamaVersion.TrimStart('v'),[ref]$current)) {return $row}
         if ($minimum -gt $current) {$row.Status='EXCLUDED_VERSION_REQUIREMENT';return $row}
@@ -246,7 +246,7 @@ function Get-AdaptiveDiscoveryPriority {
     if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name -and (!$PriorAttempts -or !$PriorAttempts.Contains([string]$Item.Name))){return -1.0}
     $rank=100002.0
     $sizeMatch=[regex]::Match([string]$Item.Tag,'(?i)(?:^|[-_])(?<number>[0-9]+(?:\.[0-9]+)?)(?<unit>[mb])(?:[-_]|$)')
-    $n=0.0
+    [double]$n=0.0
     # Tag size is a scheduling hint only, never a resource or trust decision.
     if ($sizeMatch.Success -and $Item.Tag -match '(?i)(?:^|[-_])(q4_k_m|q3_k_m|q2_k|q5_k_m)(?:[-_]|$)' -and
         [double]::TryParse($sizeMatch.Groups['number'].Value,[Globalization.NumberStyles]::Float,[cultureinfo]::InvariantCulture,[ref]$n)){
@@ -517,7 +517,7 @@ function Update-AdaptiveCatalogInventory {
 function Get-AdaptiveResolvedSweepNames {
     param($Catalog)
     foreach($row in $Catalog.Candidates){
-        if($row.Status -ceq 'EXCLUDED_REMOTE' -and !$row.MetadataAttempted){$row.Name;continue}
+        if($row.Status -ceq 'EXCLUDED_REMOTE' -and !$row.MetadataAttempted -and $row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)'){$row.Name;continue}
         if($row.MetadataAttempted -eq $true -and (ConvertTo-AdaptiveDigest $row.Digest) -and !$row.LicenseMetadataIssue -and
             $row.Status -cin @('REMOTE_REVIEW_REQUIRED','EXCLUDED_REMOTE','UNSUPPORTED_PROFILE','EXCLUDED_WEIGHT_QUANTIZATION','EXCLUDED_VERSION_REQUIREMENT')){$row.Name}
     }
@@ -607,8 +607,9 @@ function Read-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Sha256,[Parameter(Mandatory)][string]$OllamaVersion)
     if ($Sha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'CATALOG: invalid remote snapshot digest.'}
     $file=Get-Item -LiteralPath $Path -ErrorAction Stop
-    if ($file.Length -gt 64MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'CATALOG: remote snapshot exceeds budget or is a link.'}
+    if ($file -isnot [IO.FileInfo] -or $file.Length -gt 64MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'CATALOG: remote snapshot exceeds budget or is not a regular file.'}
     $bytes=[IO.File]::ReadAllBytes($file.FullName)
+    if($bytes.Length -gt 64MB){throw 'CATALOG: remote snapshot exceeds budget.'}
     if ((Get-AdaptiveSha256 $bytes) -cne $Sha256) {throw 'CATALOG: remote snapshot digest mismatch.'}
     $data=ConvertFrom-AdaptiveJson ([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
     if ($data.SchemaVersion -ne 1 -or $data.Method -cne 'official-remote-metadata-v1' -or $data.OllamaVersion -cne $OllamaVersion -or

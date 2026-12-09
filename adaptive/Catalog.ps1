@@ -4,8 +4,8 @@
 function ConvertTo-OfficialLibraryPath {
     param([string]$Href)
     if ([string]::IsNullOrWhiteSpace($Href)) { return }
-    $uri = $null
-    if (![uri]::TryCreate([uri]'https://ollama.com/', $Href, [ref]$uri)) { return }
+    [uri]$uri = $null
+    if (![uri]::TryCreate([uri]'https://ollama.com/', [string]$Href, [ref]$uri)) { return }
     if ($uri.Scheme -cne 'https' -or $uri.Host -cne 'ollama.com' -or !$uri.IsDefaultPort -or $uri.UserInfo) { return }
     if ($uri.Query -or $uri.Fragment) { return }
     $uri.AbsolutePath
@@ -39,8 +39,12 @@ function Get-OfficialLibrarySourceLinks {
     param([string[]]$Hrefs)
     $links=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach($href in $Hrefs){
-        $uri=$null
-        if(![uri]::TryCreate($href,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -cne 'https' -or
+        # Null/relative links are normal in HTML. Explicit argument and
+        # out types prevent PS7 choosing the (Uri, Uri, out Uri) overload.
+        if([string]::IsNullOrWhiteSpace($href) -or $href.Length -gt 512 -or $href -cnotmatch '^https://' -or
+            $href -match '/\.\.?(?:/|$)' -or $href -match '[%\\\s]'){continue}
+        [uri]$uri=$null
+        if(![uri]::TryCreate([string]$href,[System.UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -cne 'https' -or
             !$uri.IsDefaultPort -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsoluteUri.Length -gt 512){continue}
         if($uri.Host -cnotin @('huggingface.co','github.com')){continue}
         if($uri.AbsolutePath -cnotmatch '^/(?<owner>[A-Za-z0-9_.-]+)/(?<repo>[A-Za-z0-9_.-]+)(?:/(?:tree|blob)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)?/?$'){continue}
@@ -201,10 +205,16 @@ function Save-OfficialCatalogSnapshot {
 function Read-OfficialCatalogSnapshot {
     param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$ExpectedSha256)
     if ($ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid snapshot SHA256.' }
-    $bytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($Path))
+    $file=Get-Item -LiteralPath ([IO.Path]::GetFullPath($Path)) -ErrorAction Stop
+    if($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 64MB){throw 'Catalog snapshot exceeds budget or is not a regular file.'}
+    $bytes = [IO.File]::ReadAllBytes($file.FullName)
+    if($bytes.Length -gt 64MB){throw 'Catalog snapshot exceeds budget.'}
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
     if ($hash -cne $ExpectedSha256) { throw 'Catalog snapshot SHA256 mismatch.' }
-    $data = [Text.UTF8Encoding]::new($false,$true).GetString($bytes) | ConvertFrom-Json -AsHashtable
+    $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+    $data=if($PSVersionTable.PSVersion -ge [version]'7.5.0'){
+        ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -ErrorAction Stop
+    }else{ConvertFrom-Json -InputObject $json -AsHashtable -ErrorAction Stop}
     if ($data.SchemaVersion -ne 1 -or $data.Source -cne 'https://ollama.com/library' -or $data.Method -cne 'official-html-links-v1') {
         throw 'Incompatible catalog snapshot.'
     }

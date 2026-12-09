@@ -184,3 +184,8 @@ Assert-Equal ($fairSweep.Candidates|Where-Object Name -ceq 'one:latest').Metadat
 Assert-Equal ($fairSweep.Candidates|Where-Object Name -ceq 'one:latest').SweepAttempts 1 'attempt count preserved'
 Assert-Equal $fairSweep.SweepResolvedTags 1 'successful second row retained'
 Assert-Equal $fairSweep.MetadataSweepComplete $false 'failure prevents complete coverage'
+
+# The resumed inventory must not equate an arbitrary pre-labelled remote
+# row with the explicit cloud-name policy when no manifest was examined.
+$unverifiedRemote=@{Candidates=@(@{Name='one:latest';Status='EXCLUDED_REMOTE';MetadataAttempted=$false},@{Name='two:cloud';Status='EXCLUDED_REMOTE';MetadataAttempted=$false})}
+Assert-Equal (@(Get-AdaptiveResolvedSweepNames $unverifiedRemote) -join ',') 'two:cloud' 'only explicit cloud-name hint resolved without manifest'

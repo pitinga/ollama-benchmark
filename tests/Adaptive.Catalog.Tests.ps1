@@ -61,7 +61,7 @@ try {
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
-Write-Host "$script:Checks catalog assertions passed."
+
 
 # A hosting link does not establish the actual author; reject collection
 # paths such as /collections/google even when the owner sounds familiar.
@@ -80,3 +80,66 @@ Assert-Equal $sourceDiscovery.FamilySourceHints['new-family'].Status 'LINK_HINTS
 Assert-Equal $sourceDiscovery.SourceHintFamilyPagesParsed 1 'separate source page coverage'
 Assert-Equal $sourceDiscovery.FamilySourceHints['new-family'].Links.Count 1 'collection not a model link'
 Assert-Equal $sourceDiscovery.Candidates[0].Status 'METADATA_REQUIRED' 'link does not authorize metadata or model'
+
+# Reproduce the exact CI overload failure with normal HTML null/relative
+# href values and a partial family page. No network or relaxed URL policy.
+$mixedLinks=@(Get-OfficialLibrarySourceLinks @($null,'',' ','/library/a:latest','//huggingface.co/Qwen/new-model','http://huggingface.co/Qwen/new-model','https://huggingface.co/Qwen/../new-model','https://huggingface.co/Qwen/%6eew-model','https://user@huggingface.co/Qwen/new-model','https://huggingface.co:444/Qwen/new-model','https://huggingface.co/Qwen/new-model#fragment','https://huggingface.co/Qwen/new-model'))
+Assert-Equal $mixedLinks.Count 1 'null, relative, malformed and unsafe source links do not throw or pass'
+Assert-Equal $mixedLinks[0] 'https://huggingface.co/Qwen/new-model' 'valid source retained'
+Assert-Equal $partial.FamilySourceHints.b.Status 'SOURCE_UNKNOWN' 'failed page remains unknown'
+Assert-Equal $partial.FamilySourceHints.b.FamilyPageFetched $false 'failed page not counted'
+. (Join-Path $PSScriptRoot '../adaptive/Checkpoint.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/SourceInventory.ps1')
+$fixtureRevision='a'*40
+[byte[]]$metadataFixture=Get-AdaptiveJsonBytes @{id='Example/new-model';sha=$fixtureRevision;author='Example';pipeline_tag='text-generation';cardData=@{base_model=@('Meta/base');base_model_relation='finetune'};tags=@('text-generation','gguf');private=$false}
+$cardFixture=[Text.Encoding]::UTF8.GetBytes('# Model card fixture: published repository is not proof of training authorship.')
+$script:sourceRequests=[Collections.Generic.List[string]]::new()
+$sourceFetcher={
+    param($repo,$kind,$revision,$until)
+    $script:sourceRequests.Add("$repo/$kind")
+    if($repo -cne 'Example/new-model'){throw 'unexpected repository'}
+    if($kind -ceq 'metadata'){return ,$metadataFixture}
+    if($revision -cne $fixtureRevision){throw 'unpinned README'}
+    return ,$cardFixture
+}
+$inventoryCatalog=@{FamilySourceHints=[ordered]@{
+    'family-a'=@{Links=@('https://huggingface.co/Example/new-model','https://github.com/example/model')}
+    'family-b'=@{Links=@('https://huggingface.co/Example/new-model/blob/main/README.md','https://huggingface.co/Other/model')}
+}}
+$sourceInventory=Get-AdaptiveUpstreamSourceInventory $inventoryCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) -MaximumRepositories 1 -Fetcher $sourceFetcher
+Assert-Equal $sourceInventory.Repositories.Count 2 'unattempted source repository retained'
+Assert-Equal $sourceInventory.UnsupportedGitHubLinks 1 'unimplemented provider visible'
+Assert-Equal $sourceInventory.Repositories[0].Status 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED' 'card collected at exact revision'
+Assert-Equal $sourceInventory.Repositories[0].Families.Count 2 'links deduplicated across families'
+Assert-Equal $sourceInventory.Repositories[0].RepositoryOwner 'Example' 'repository namespace recorded'
+Assert-Equal $sourceInventory.Repositories[0].ReportedAuthor 'Example' 'API reported author separate'
+Assert-Equal ($null -eq $sourceInventory.Repositories[0].ActualDeveloper) $true 'repository owner never becomes actual developer'
+Assert-Equal $sourceInventory.Repositories[0].BaseModels[0] 'Meta/base' 'base model recorded separately'
+Assert-Equal $sourceInventory.Repositories[0].Specialties.Count 0 'task tags never authorize classification'
+Assert-Equal $sourceInventory.Repositories[0].SourceSha256 (Get-AdaptiveSha256 $cardFixture) 'exact model-card bytes hash'
+Assert-Equal $sourceInventory.Repositories[0].MetadataSha256 (Get-AdaptiveSha256 $metadataFixture) 'exact API bytes hash'
+Assert-Equal ($script:sourceRequests -join ',') 'Example/new-model/metadata,Example/new-model/card' 'two bounded requests'
+Assert-Equal $sourceInventory.Repositories[1].Status 'SOURCE_BUDGET_DEFERRED' 'budget deferred visible'
+Assert-Equal $sourceInventory.ThrottleLimit 1 'fixture uses serial callbacks'
+Assert-Equal $sourceInventory.NextRepositoryOffset 1 'next offset only advances for attempted repositories'
+Assert-Equal (Get-AdaptiveSha256 ([Convert]::FromBase64String($sourceInventory.Repositories[0].ModelCardBase64))) $sourceInventory.Repositories[0].SourceSha256 'raw card preserved'
+$expiredSource=Get-AdaptiveUpstreamSourceInventory $inventoryCatalog ('c'*64) ([datetime]::UtcNow.AddSeconds(-1)) -RepositoryOffset 1 -Fetcher {throw 'must not call'}
+Assert-Equal $expiredSource.AttemptedRepositories 0 'expired budget does not query source'
+Assert-Equal $expiredSource.NextRepositoryOffset 1 'expired budget does not skip unvisited source'
+Assert-Throws {Get-AdaptiveUpstreamSourceInventory $inventoryCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) -RepositoryOffset 3 -Fetcher {throw 'must not call'}} 'invalid offset refused'
+$emptySources=Get-AdaptiveUpstreamSourceInventory @{FamilySourceHints=@{}} ('d'*64) ([datetime]::UtcNow.AddMinutes(1)) -Fetcher {throw 'must not call'}
+Assert-Equal $emptySources.RepositoryCount 0 'empty hint inventory is valid'
+Assert-Equal $emptySources.NextRepositoryOffset 0 'empty hint inventory has no next work'
+$failedCard=Get-AdaptiveUpstreamSourceObservation 'Example/new-model' ([datetime]::UtcNow.AddMinutes(1)) {
+    param($repo,$kind,$revision,$until)
+    if($kind -ceq 'metadata'){return ,$metadataFixture};throw 'fixture card unavailable'
+}
+Assert-Equal $failedCard.Status 'MODEL_METADATA_ONLY_REVIEW_REQUIRED' 'metadata retained on card failure'
+Assert-Equal ($null -eq $failedCard.SourceSha256) $true 'no fabricated card hash'
+$wrongIdentity=Get-AdaptiveUpstreamSourceObservation 'Other/model' ([datetime]::UtcNow.AddMinutes(1)) {return ,$metadataFixture}
+Assert-Equal $wrongIdentity.Status 'SOURCE_METADATA_FAILED' 'wrong returned repository refused'
+$oversized=Get-AdaptiveUpstreamSourceObservation 'Example/new-model' ([datetime]::UtcNow.AddMinutes(1)) {return ,([byte[]]::new(128KB+1))}
+Assert-Equal $oversized.Status 'SOURCE_METADATA_FAILED' 'oversized fixture rejected'
+Assert-Throws {Get-AdaptiveHuggingFaceSourceBytes '../invalid' metadata '' ([datetime]::UtcNow.AddMinutes(1))} 'invalid repository rejected before HTTP'
+Assert-Throws {Get-AdaptiveHuggingFaceSourceBytes 'Example/new-model' card 'main' ([datetime]::UtcNow.AddMinutes(1))} 'mutable card revision rejected before HTTP'
+Write-Host "$script:Checks catalog and source assertions passed."
