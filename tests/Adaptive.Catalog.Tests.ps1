@@ -263,3 +263,94 @@ foreach($case in @(
     Assert-Equal ((Get-AdaptiveFirstPartyCardRule $generic).Specialties -join ',') $case.Expected 'explicit specialist or multi-label rule'
 }
 Write-Host 'Dynamic publisher discovery and exact first-party source rule controls passed.'
+
+
+# CAT-02 conversion chain regression (synthetic cards based on observed
+# publisher templates). Neither name nor conversion metadata alone admits.
+$originalRepo='ibm-granite/unseen'
+$convertedRepo="$originalRepo-GGUF"
+[byte[]]$convertedMeta=Get-AdaptiveJsonBytes @{id=$convertedRepo;sha=$fixtureRevision;author='ibm-granite';private=$false
+    cardData=@{base_model=@($originalRepo)};siblings=@(@{rfilename='model.gguf';size=1234;lfs=@{sha256=('b'*64);size=1234}})}
+[byte[]]$convertedCard=[Text.Encoding]::UTF8.GetBytes((@('Converted publication','This repository contains models that have been converted to the GGUF format with various quantizations from an IBM Granite base model.','Please reference the base model''s full model card here:',"https://huggingface.co/$originalRepo") -join [char]10))
+[byte[]]$originalMeta=Get-AdaptiveJsonBytes @{id=$originalRepo;sha=('c'*40);author='ibm-granite';private=$false;pipeline_tag='text-generation'}
+[byte[]]$originalCard=[Text.Encoding]::UTF8.GetBytes((@('| Developers | Granite Team, IBM |','| Best For | Reasoning, Code Generation, Tool Calling, Multilingual Dialog |','The models are developed by IBM.') -join [char]10))
+$chainFetcher={
+    param($repo,$kind,$revision,$until)
+    if($kind -ceq 'listing'){
+        if($repo -ceq 'ibm-granite'){return ,([Text.Encoding]::UTF8.GetBytes('[{"id":"ibm-granite/unseen-GGUF"}]'))}
+        return ,([Text.Encoding]::UTF8.GetBytes('[]'))
+    }
+    if($repo -ceq $convertedRepo){if($kind -ceq 'metadata'){return ,$convertedMeta};return ,$convertedCard}
+    if($repo -ceq $originalRepo){if($kind -ceq 'metadata'){return ,$originalMeta};return ,$originalCard}
+    throw 'unexpected source'
+}
+$chainCatalog=@{Candidates=@(
+    @{Name='new-model:4b';Family='new-model';Tag='4b';Digest=('d'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})},
+    @{Name='new-model:other';Family='new-model';Tag='other';Digest=('e'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1235})}
+);FamilySourceHints=@{}}
+$chain=Set-AdaptiveAutomaticReviewedSelection $chainCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $chainFetcher -EnablePublisherDiscovery
+Assert-Equal $chain.SourcePublisherDiscovery.OriginalCardsAttempted 1 'one original card requested for exact conversion'
+Assert-Equal $chain.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'exact conversion plus original explicit scope'
+Assert-Equal $chain.Candidates[0].SelectionEvidence.SourceRuleId 'IBM_CONVERSION_BASE_CARD_V1' 'distinct conversion rule'
+Assert-Equal $chain.Candidates[0].SelectionEvidence.BaseSourceSha256 (Get-AdaptiveSha256 $originalCard) 'original source hash retained'
+Assert-Equal $chain.Candidates[1].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'conversion cannot waive weight size'
+Assert-AdaptiveRuleSourceCatalogEvidence $chain
+$chainSource=$chain.SourceReviewObservations[0];$originalSaved=$chainSource.BaseSourceObservation
+$chainSource.BaseSourceObservation=$null
+Assert-Equal (Get-AdaptiveFirstPartyCardRule $chainSource).Status 'SOURCE_RULE_REVIEW_REQUIRED' 'missing original card fails closed'
+Assert-Throws {Assert-AdaptiveRuleSourceCatalogEvidence $chain} 'missing original evidence invalidates saved receipt'
+$chainSource.BaseSourceObservation=$originalSaved
+$originalSaved.SourceSha256='0'*64
+Assert-Throws {Assert-AdaptiveRuleSourceCatalogEvidence $chain} 'changed original card invalidates receipt'
+Write-Host 'First-party conversion chain controls passed.'
+
+# Direct Qwen embedding model: explicit narrow task must not inherit
+# the general/coding specialty of its foundational model.
+[byte[]]$embeddingMeta=Get-AdaptiveJsonBytes @{id='Qwen/New-Embedding-GGUF';sha=$fixtureRevision;author='Qwen';private=$false;cardData=@{base_model='Qwen/New-Base'}
+    siblings=@(@{rfilename='model.gguf';size=1234;lfs=@{sha256=('b'*64);size=1234}})}
+[byte[]]$embeddingCard=[Text.Encoding]::UTF8.GetBytes((@('A proprietary model of the Qwen family, specifically designed for text embedding and ranking tasks.','- Model Type: Text Embedding','https://github.com/QwenLM/New','https://qwenlm.github.io/blog/new') -join [char]10))
+$embedding=Get-AdaptiveUpstreamSourceObservation 'Qwen/New-Embedding-GGUF' ([datetime]::UtcNow.AddMinutes(1)) {
+    param($repo,$kind,$revision,$until)
+    if($kind -ceq 'metadata'){return ,$embeddingMeta};return ,$embeddingCard
+}
+Assert-Equal ((Get-AdaptiveFirstPartyCardRule $embedding).Specialties -join ',') 'EMBEDDING' 'Qwen embedding specialist not general or coding'
+Write-Host 'Qwen specialist scope controls passed.'
+
+
+# Historical source lookup is metadata only; previous revision must be
+# pinned, and exact matching bytes and same card rule remain necessary.
+[byte[]]$currentMeta=Get-AdaptiveJsonBytes @{id='Qwen/Unseen-GGUF';sha=$fixtureRevision;author='Qwen';pipeline_tag='text-generation'
+    cardData=@{base_model='Qwen/Unseen';base_model_relation='quantized'};private=$false
+    siblings=@(@{rfilename='model.gguf';size=1235;lfs=@{sha256=('c'*64);size=1235}})}
+$olderRevision='e'*40
+[byte[]]$olderMeta=Get-AdaptiveJsonBytes @{id='Qwen/Unseen-GGUF';sha=$olderRevision;author='Qwen';pipeline_tag='text-generation'
+    cardData=@{base_model='Qwen/Unseen';base_model_relation='quantized'};private=$false
+    siblings=@(@{rfilename='model.gguf';size=1234;lfs=@{sha256=('b'*64);size=1234}})}
+$historicalFetcher={
+    param($repo,$kind,$revision,$until)
+    if($kind -ceq 'listing'){
+        if($repo -ceq 'Qwen'){return ,([Text.Encoding]::UTF8.GetBytes('[{"id":"Qwen/Unseen-GGUF"}]'))}
+        return ,([Text.Encoding]::UTF8.GetBytes('[]'))
+    }
+    if($repo -cne 'Qwen/Unseen-GGUF'){throw 'unexpected repo'}
+    if($kind -ceq 'history'){
+        if($revision -cne $fixtureRevision){throw 'history not anchored'}
+        [byte[]]$historyFixture=Get-AdaptiveJsonBytes @(@{id=$fixtureRevision},@{id=$olderRevision})
+        return ,$historyFixture
+    }
+    if($kind -ceq 'metadata'){
+        if($revision -ceq $olderRevision){return ,$olderMeta}
+        if(!$revision){return ,$currentMeta}
+        throw 'unexpected metadata revision'
+    }
+    return ,$qwenCard
+}
+$historyCatalog=@{Candidates=@(
+    @{Name='qwen-unseen:4b';Family='qwen-unseen';Tag='4b';Digest=('d'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})}
+);FamilySourceHints=@{}}
+$historySelection=Set-AdaptiveAutomaticReviewedSelection $historyCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $historicalFetcher -EnablePublisherDiscovery -EnableHistoricalSources
+Assert-Equal $historySelection.SourcePublisherDiscovery.HistoricalSearch.RetainedExactMatchObservations 1 'exact historical source retained'
+Assert-Equal $historySelection.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'exact older publication eligible'
+Assert-Equal $historySelection.Candidates[0].SelectionEvidence.SourceCommit $olderRevision 'receipt pins older publication not current'
+Assert-AdaptiveRuleSourceCatalogEvidence $historySelection
+Write-Host 'Bounded historical Qwen source controls passed.'

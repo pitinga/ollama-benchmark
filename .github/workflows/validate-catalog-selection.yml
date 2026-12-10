@@ -48,7 +48,9 @@ jobs:
           Copy-Item -LiteralPath $source[0].FullName -Destination (Join-Path $root "$($env:CATALOG_SHA).json")
           $receipt=& ./Get-Ollama-AdaptiveSelection.ps1 -CatalogSha256 $env:CATALOG_SHA -OllamaVersion 0.40.21 -Minutes 8 -MaximumRepositories 64 -PassThru
           $receipt|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-receipt.json') -Encoding utf8
-          if($receipt.Csv.Rows -ne $receipt.ObservedTags -or !$receipt.PublisherDiscovery.AttemptedRepositories -or !$receipt.RuleBoundTags -or !$receipt.QwenRuleTechnicalCandidates){throw 'SELECTION: live rule-bound Qwen coverage or inventory gate not satisfied; retain evidence.'}
+          Write-Host "Exact matches before rules: $($receipt.PublisherDiscovery.ExactMatchedVariantsBeforeRules); original cards attempted: $($receipt.PublisherDiscovery.OriginalCardsAttempted); rule technical candidates: $($receipt.RuleTechnicalCandidates)"
+          $receipt.RuleTechnicalDevelopers|Format-Table|Out-Host
+          if($receipt.Csv.Rows -ne $receipt.ObservedTags -or !$receipt.PublisherDiscovery.AttemptedRepositories -or !$receipt.RuleBoundTags -or !$receipt.RuleTechnicalCandidates -or !$receipt.QwenRuleTechnicalCandidates){throw 'SELECTION: live rule-bound Qwen coverage or inventory gate not satisfied; retain evidence.'}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

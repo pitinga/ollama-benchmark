@@ -52,8 +52,13 @@ function Test-AdaptiveRuleSourceReceipt {
         $Evidence.SourcePublisher -cnotin @($map.Keys) -or
         $Evidence.ActualDeveloper -cne $map[$Evidence.SourcePublisher] -or
         ($Evidence.BaseDeveloper -and $Evidence.BaseDeveloper -cne $Evidence.ActualDeveloper) -or
-        $Evidence.SourceRuleId -cnotin @('QWEN_FIRST_PARTY_CARD_V1','EXPLICIT_DEVELOPER_INTENDED_USE_V1') -or
-        ($Evidence.SourceRuleId -ceq 'QWEN_FIRST_PARTY_CARD_V1' -and $Evidence.SourcePublisher -cne 'Qwen') -or
+        $Evidence.SourceRuleId -cnotin @('QWEN_FIRST_PARTY_CARD_V1','QWEN_EMBEDDING_CARD_V1','EXPLICIT_DEVELOPER_INTENDED_USE_V1','IBM_CONVERSION_BASE_CARD_V1','HF_CONVERSION_BASE_CARD_V1') -or
+        ($Evidence.SourceRuleId -cin @('QWEN_FIRST_PARTY_CARD_V1','QWEN_EMBEDDING_CARD_V1') -and $Evidence.SourcePublisher -cne 'Qwen') -or
+        ($Evidence.SourceRuleId -ceq 'IBM_CONVERSION_BASE_CARD_V1' -and $Evidence.SourcePublisher -cne 'ibm-granite') -or
+        ($Evidence.SourceRuleId -ceq 'HF_CONVERSION_BASE_CARD_V1' -and $Evidence.SourcePublisher -cne 'HuggingFaceTB') -or
+        ($Evidence.SourceRuleId -cin @('IBM_CONVERSION_BASE_CARD_V1','HF_CONVERSION_BASE_CARD_V1') -and
+            ($Evidence.BaseSourceRevision -cnotmatch '^https://huggingface\.co/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/blob/[a-f0-9]{40}/README\.md$' -or
+                $Evidence.BaseSourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Evidence.BaseSourceMetadataSha256 -cnotmatch '^[a-f0-9]{64}$')) -or
         $Evidence.SourceRepository -isnot [string] -or
         $Evidence.SourceRepository -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$' -or
         $Evidence.SourceRepository -match '\.\.' -or

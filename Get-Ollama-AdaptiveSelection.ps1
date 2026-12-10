@@ -20,7 +20,7 @@ $inputPath=Assert-AdaptiveStagePath (Join-Path $root "$CatalogSha256.json")
 $catalog=Read-AdaptiveRemoteCatalog $inputPath $CatalogSha256 $OllamaVersion
 if($catalog.InventoryContract -cne 'COMPLETE_METADATA_V2' -or !$catalog.MetadataSweepComplete){throw 'SELECTION: verified complete observed catalog required.'}
 $before=@($catalog.Candidates|ForEach-Object {"$($_.Name)|$($_.Digest)|$($_.InventoryStatus)|$($_.Status)"})
-$catalog=Set-AdaptiveAutomaticReviewedSelection $catalog ([datetime]::UtcNow.AddMinutes($Minutes)) -EnablePublisherDiscovery -MaximumDynamicRepositories $MaximumRepositories -SourceThrottleLimit $ThrottleLimit
+$catalog=Set-AdaptiveAutomaticReviewedSelection $catalog ([datetime]::UtcNow.AddMinutes($Minutes)) -EnablePublisherDiscovery -EnableHistoricalSources -MaximumDynamicRepositories $MaximumRepositories -SourceThrottleLimit $ThrottleLimit
 $catalog.SelectionInputCatalogSha256=$CatalogSha256
 $after=@($catalog.Candidates|ForEach-Object {"$($_.Name)|$($_.Digest)|$($_.InventoryStatus)|$($_.Status)"})
 if(($before -join '|') -cne ($after -join '|')){throw 'SELECTION: catalog inventory or technical status changed.'}
@@ -35,10 +35,13 @@ $null=Read-AdaptiveRemoteCatalog $path $sha $OllamaVersion
 $csv=Export-AdaptiveCatalogCsv $catalog (Join-Path $root "$sha.csv") $sha
 if((Get-FileHash -LiteralPath $inputPath -Algorithm SHA256).Hash -ine $CatalogSha256){throw 'SELECTION: input catalog changed.'}
 $rules=@($catalog.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'})
+$technicalRules=@($rules|Where-Object {$_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $_.SelectionStatus -ceq 'SELECTION_CANDIDATE'})
 $qwen=@($catalog.Candidates|Where-Object {$_.SelectionEvidence.ActualDeveloper -ceq 'Alibaba / Qwen' -and $_.SelectionStatus -ceq 'SELECTION_CANDIDATE' -and $_.Status -ceq 'REMOTE_REVIEW_REQUIRED'})
 $receipt=[ordered]@{InputCatalogSha256=$CatalogSha256;Sha256=$sha;Path=$path;Csv=$csv;ObservedTags=$catalog.Candidates.Count
     SelectionCounts=$catalog.SelectionCounts;PublisherDiscovery=$catalog.SourcePublisherDiscovery
-    RuleBoundTags=$rules.Count;QwenTechnicalCandidates=$qwen.Count;QwenRuleTechnicalCandidates=@($qwen|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}).Count
+    RuleBoundTags=$rules.Count;RuleTechnicalCandidates=$technicalRules.Count;RuleTechnicalCandidateDigests=@($technicalRules.Digest|Sort-Object -Unique).Count
+    RuleTechnicalDevelopers=@($technicalRules|Group-Object {$_.SelectionEvidence.ActualDeveloper}|Sort-Object Name|ForEach-Object {[ordered]@{Developer=$_.Name;Tags=$_.Count}})
+    QwenTechnicalCandidates=$qwen.Count;QwenRuleTechnicalCandidates=@($qwen|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}).Count
     QwenTechnicalCandidateDigests=@($qwen.Digest|Sort-Object -Unique).Count
     Scope='BOUNDED_SOURCE_CLASSIFICATION_NOT_FULL_ADMISSION'}
 Write-Host "Selection snapshot: $path; SHA256: $sha"

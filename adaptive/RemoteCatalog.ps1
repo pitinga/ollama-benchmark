@@ -975,7 +975,8 @@ function Export-AdaptiveCatalogCsv {
             SelectionStatus=$decision.Status;SelectionReason=$decision.Reason;ActualDeveloper=$decision.ActualDeveloper
             BaseDeveloper=$decision.BaseDeveloper;Distributor=$decision.Distributor;SelectionConfidence=$decision.Confidence
             Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision;SourceRuleId=$row.SelectionEvidence.SourceRuleId
-            SourceSha256=$row.SelectionEvidence.SourceSha256;SourceMetadataSha256=$row.SelectionEvidence.SourceMetadataSha256}
+            SourceSha256=$row.SelectionEvidence.SourceSha256;SourceMetadataSha256=$row.SelectionEvidence.SourceMetadataSha256
+            BaseSourceRevision=$row.SelectionEvidence.BaseSourceRevision;BaseSourceSha256=$row.SelectionEvidence.BaseSourceSha256;BaseSourceMetadataSha256=$row.SelectionEvidence.BaseSourceMetadataSha256}
     })
     if(!$rows.Count -or $rows.Count -ne $Catalog.DiscoveredTags){throw 'CATALOG: CSV count mismatch.'}
     # Defend against spreadsheet formula interpretation without modifying
