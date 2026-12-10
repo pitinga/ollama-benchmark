@@ -37,6 +37,35 @@ function Get-AdaptiveApprovedDevelopers {
     @('IBM','DeepSeek','Alibaba / Qwen','Microsoft','Google','Meta','Mistral AI','OpenAI','NVIDIA','Hugging Face',
         'Allen Institute for AI (Ai2)','Databricks','Moonshot AI','Agentica','BigCode')
 }
+# Publisher namespace hints are not a model/family allowlist or proof
+# of actual training authorship. See the independently verified card rules.
+function Get-AdaptivePublisherNamespaceMap {
+    [ordered]@{'Qwen'='Alibaba / Qwen';'ibm-granite'='IBM';'deepseek-ai'='DeepSeek';'microsoft'='Microsoft'
+        'google'='Google';'meta-llama'='Meta';'mistralai'='Mistral AI';'openai'='OpenAI';'nvidia'='NVIDIA'
+        'HuggingFaceTB'='Hugging Face';'allenai'='Allen Institute for AI (Ai2)';'databricks'='Databricks'
+        'moonshotai'='Moonshot AI';'agentica-org'='Agentica';'bigcode'='BigCode'}
+}
+function Test-AdaptiveRuleSourceReceipt {
+    param($Candidate,$Evidence)
+    $map=Get-AdaptivePublisherNamespaceMap
+    if($Evidence.SourceReviewed -isnot [bool] -or $Evidence.SourceReviewed -or
+        $Evidence.SourcePublisher -cnotin @($map.Keys) -or
+        $Evidence.ActualDeveloper -cne $map[$Evidence.SourcePublisher] -or
+        ($Evidence.BaseDeveloper -and $Evidence.BaseDeveloper -cne $Evidence.ActualDeveloper) -or
+        $Evidence.SourceRuleId -cnotin @('QWEN_FIRST_PARTY_CARD_V1','EXPLICIT_DEVELOPER_INTENDED_USE_V1') -or
+        ($Evidence.SourceRuleId -ceq 'QWEN_FIRST_PARTY_CARD_V1' -and $Evidence.SourcePublisher -cne 'Qwen') -or
+        $Evidence.SourceRepository -isnot [string] -or
+        $Evidence.SourceRepository -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$' -or
+        $Evidence.SourceRepository -match '\.\.' -or
+        $Evidence.SourceRepository.Split('/')[0] -cne $Evidence.SourcePublisher -or
+        $Evidence.SourceCommit -cnotmatch '^[a-f0-9]{40}$' -or
+        $Evidence.SourceRevision -cne "https://huggingface.co/$($Evidence.SourceRepository)/blob/$($Evidence.SourceCommit)/README.md" -or
+        $Evidence.SourceMetadataSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $Evidence.ModelBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        $Evidence.ModelBytes -isnot [ValueType] -or $Evidence.ModelBytes -is [bool] -or $Evidence.ModelBytes -le 0){return $false}
+    $weights=@($Candidate.ModelWeightDescriptors)
+    $weights.Count -eq 1 -and $weights[0].Digest -ceq $Evidence.ModelBlobDigest -and $weights[0].Bytes -eq $Evidence.ModelBytes
+}
 function Get-AdaptiveModelSelectionDecision {
     param($Candidate)
     $result=[ordered]@{Status='SELECTION_REVIEW_REQUIRED';Reason='SOURCE_REVIEW_MISSING';ActualDeveloper=$null;BaseDeveloper=$null
@@ -47,8 +76,11 @@ function Get-AdaptiveModelSelectionDecision {
     if($e -isnot [Collections.IDictionary] -or $Candidate.Digest -cnotmatch '^[a-f0-9]{64}$' -or
         $Candidate.SelectionEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $Candidate.SelectionEvidenceSha256 -or
-        $e.Method -cne 'EXPLICIT_REVIEWED_MODEL_SOURCE_V1' -or $e.Name -cne $Candidate.Name -or $e.ManifestDigest -cne $Candidate.Digest -or
-        $e.SourceReviewed -isnot [bool] -or !$e.SourceReviewed -or $e.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $e.Method -cnotin @('EXPLICIT_REVIEWED_MODEL_SOURCE_V1','RULE_VERIFIED_FIRST_PARTY_SOURCE_V1') -or $e.Name -cne $Candidate.Name -or $e.ManifestDigest -cne $Candidate.Digest -or
+        $e.SourceReviewed -isnot [bool] -or
+        ($e.Method -ceq 'EXPLICIT_REVIEWED_MODEL_SOURCE_V1' -and !$e.SourceReviewed) -or
+        ($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and !(Test-AdaptiveRuleSourceReceipt $Candidate $e)) -or
+        $e.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         $e.SourceRevision -isnot [string] -or $e.SourceRevision.Length -gt 512 -or
         $e.SourceRevision -cnotmatch '^https://(?:huggingface\.co|github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:tree|blob)/[a-f0-9]{40}(?:/[A-Za-z0-9_./-]+)?$' -or
         $e.SourceRevision -match '/\.\.?/' -or $e.Specialties -isnot [Collections.IList]){return $result}
@@ -59,16 +91,17 @@ function Get-AdaptiveModelSelectionDecision {
     if(@($e.Specialties|Where-Object {$_ -isnot [string] -or $_ -cnotin $labels}).Count){return $result}
     $result.ActualDeveloper=$e.ActualDeveloper;$result.BaseDeveloper=$e.BaseDeveloper;$result.Distributor=$e.Distributor
     $result.Specialties=@($e.Specialties|Sort-Object -CaseSensitive -Unique)
-    $result.SourceRevision=$e.SourceRevision;$result.Confidence='EXPLICIT_REVIEW_RECEIPT'
-    # Receipt is a reviewer assertion bound to the catalog, not an automatic
-    # independent validation of the upstream source or of the model weights.
+    $result.SourceRevision=$e.SourceRevision;$result.Confidence=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}else{'EXPLICIT_REVIEW_RECEIPT'}
+    # Explicit review is a reviewer assertion; rule receipts record a
+    # narrower first-party card + exact published file binding. Neither
+    # guarantees functional performance, legal permission, or model safety.
     if(!$e.ActualDeveloper){$result.Reason='ACTUAL_DEVELOPER_UNKNOWN';return $result}
     if($e.ActualDeveloper -cnotin (Get-AdaptiveApprovedDevelopers)){$result.Status='EXCLUDED_DEVELOPER';$result.Reason='DEVELOPER_OUTSIDE_APPROVED_LIST';return $result}
     if(!$result.Specialties.Count){$result.Reason='SPECIALTY_UNKNOWN';return $result}
     if('GENERAL' -cnotin $result.Specialties -and 'CODING' -cnotin $result.Specialties){
         $result.Status='EXCLUDED_SPECIALTY';$result.Reason='GENERAL_OR_CODING_NOT_REVIEWED';return $result
     }
-    $result.Status='SELECTION_CANDIDATE';$result.Reason='REVIEWED_DEVELOPER_AND_SCOPE'
+    $result.Status='SELECTION_CANDIDATE';$result.Reason=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}else{'REVIEWED_DEVELOPER_AND_SCOPE'}
     $result
 }
 # Owner-approved personal/local/free-use policy. Only reviewed exact license

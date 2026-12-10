@@ -465,9 +465,9 @@ function Get-AdaptiveAutomaticRemoteCatalog {
     # Reserve a bounded slice of the existing metadata budget for reviewed
     # source evidence. Unknowns stay visible but cannot enter GGUF review.
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
-    $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(25.0,[math]::Max(0.0,$remaining/4)))
+    $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(40.0,[math]::Max(0.0,$remaining/4)))
     $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory
-    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline
+    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
@@ -925,6 +925,9 @@ function Read-AdaptiveRemoteCatalog {
             }
         }
     }
+    if(@($data.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}).Count){
+        Assert-AdaptiveRuleSourceCatalogEvidence $data
+    }
     $data
 }
 function Merge-AdaptiveRemoteCatalog {
@@ -970,7 +973,9 @@ function Export-AdaptiveCatalogCsv {
             InventoryStatus=$row.InventoryStatus;ManifestObserved=$row.ManifestObserved;ConfigVerified=$row.ConfigVerified;LicensesVerified=$row.LicensesVerified
             RegistryManifestUrl=$row.RegistryManifestUrl;ConfigBytes=$row.ConfigBytes;ConfigVerifiedBytes=$row.ConfigVerifiedBytes;ConfigSizeMismatch=$row.ConfigSizeMismatch;ConfigSizeWarning=$row.ConfigSizeWarning;BlobFailureCode=$row.MetadataBlobFailure.Code;ObservedBlobBytes=$row.MetadataBlobFailure.ObservedBytes
             SelectionStatus=$decision.Status;SelectionReason=$decision.Reason;ActualDeveloper=$decision.ActualDeveloper
-            Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision}
+            BaseDeveloper=$decision.BaseDeveloper;Distributor=$decision.Distributor;SelectionConfidence=$decision.Confidence
+            Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision;SourceRuleId=$row.SelectionEvidence.SourceRuleId
+            SourceSha256=$row.SelectionEvidence.SourceSha256;SourceMetadataSha256=$row.SelectionEvidence.SourceMetadataSha256}
     })
     if(!$rows.Count -or $rows.Count -ne $Catalog.DiscoveredTags){throw 'CATALOG: CSV count mismatch.'}
     # Defend against spreadsheet formula interpretation without modifying

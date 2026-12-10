@@ -8,9 +8,12 @@ function Test-AdaptiveHuggingFaceRepositoryId {
         $Repository -cnotmatch '\.\.' -and ($Repository.Split('/')[0] -notmatch '^(collections|datasets|spaces|docs|models|organizations|api|blog|settings|login|join|explore|topics|marketplace|features)$')
 }
 function Get-AdaptiveHuggingFaceSourceBytes {
-    param([string]$Repository,[ValidateSet('metadata','card')][string]$Kind,[string]$Revision,[datetime]$Deadline)
-    if(!(Test-AdaptiveHuggingFaceRepositoryId $Repository)){throw 'SOURCE: invalid repository identity.'}
-    if($Kind -ceq 'metadata'){
+    param([string]$Repository,[ValidateSet('metadata','card','listing')][string]$Kind,[string]$Revision,[datetime]$Deadline)
+    if($Kind -ceq 'listing'){
+        if($Repository -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys) -or $Revision){throw 'SOURCE: invalid publisher listing identity.'}
+        $url="https://huggingface.co/api/models?author=$Repository&filter=gguf&limit=64&sort=downloads&direction=-1&expand%5B%5D=sha"
+    }elseif(!(Test-AdaptiveHuggingFaceRepositoryId $Repository)){throw 'SOURCE: invalid repository identity.'}
+    elseif($Kind -ceq 'metadata'){
         if($Revision){
             if($Revision -cnotmatch '^[a-f0-9]{40}$'){throw 'SOURCE: invalid metadata revision.'}
             $url="https://huggingface.co/api/models/$Repository/revision/${Revision}?blobs=true"
@@ -211,6 +214,173 @@ function Get-AdaptiveUpstreamSourceInventory {
         ActualDeveloperVerifiedCount=0;Scope='PUBLIC_SOURCE_OBSERVATION_AND_EXACT_MODEL_LAYER_MATCHES_NOT_AUTHORSHIP_PROOF'}
 }
 
+# Bounded dynamic publisher discovery: names and links prioritize source
+# acquisition, never authorize a model. First page is not exhaustive.
+function Get-AdaptivePublisherListing {
+    param([string]$Publisher,[datetime]$Deadline,[scriptblock]$Fetcher={
+        param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until
+    })
+    $row=[ordered]@{Publisher=$Publisher;Status='PUBLISHER_LISTING_FAILED';Repositories=@();ListingSha256=$null
+        Coverage='FIRST_PAGE_ONLY';InvalidRows=0;ObservedUtc=[datetime]::UtcNow.ToString('o')}
+    try{
+        if($Publisher -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys) -or $Deadline -le [datetime]::UtcNow){throw 'SOURCE: invalid or expired publisher listing.'}
+        [byte[]]$bytes=& $Fetcher $Publisher 'listing' '' $Deadline
+        if(!$bytes.Length -or $bytes.Length -gt 128KB){throw 'SOURCE: invalid listing bytes.'}
+        $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+        if($json.TrimStart() -notmatch '^\['){throw 'SOURCE: expected listing array.'}
+        $items=ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate -ErrorAction Stop
+        if($items -isnot [Collections.IList] -or $items.Count -gt 64){throw 'SOURCE: invalid bounded publisher listing.'}
+        $ids=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $orderedIds=[Collections.Generic.List[string]]::new()
+        foreach($item in $items){
+            if($item -isnot [Collections.IDictionary] -or !(Test-AdaptiveHuggingFaceRepositoryId $item.id) -or
+                $item.id.Split('/')[0] -cne $Publisher){$row.InvalidRows++;continue}
+            if($ids.Add([string]$item.id)){$orderedIds.Add([string]$item.id)}
+        }
+        $row.Repositories=$orderedIds.ToArray();$row.ListingSha256=Get-AdaptiveSha256 $bytes
+        $row.Status='PUBLISHER_FIRST_PAGE_OBSERVED'
+    }catch{$row.ErrorType=$_.Exception.GetType().FullName;$row.ErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))}
+    $row
+}
+function Get-AdaptivePublisherSourceBatch {
+    param($Catalog,[datetime]$Deadline,[ValidateRange(1,64)][int]$MaximumRepositories=16,
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,
+        [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until})
+    $publishers=@((Get-AdaptivePublisherNamespaceMap).Keys)
+    $root=$PSScriptRoot;$parallel=($ThrottleLimit -gt 1 -and !$PSBoundParameters.ContainsKey('Fetcher'))
+    $listings=if($parallel){
+        @($publishers|ForEach-Object -Parallel {
+            $ErrorActionPreference='Stop';$until=$using:Deadline;$moduleRoot=$using:root
+            . (Join-Path $moduleRoot 'Policy.ps1')
+            . (Join-Path $moduleRoot 'Checkpoint.ps1')
+            . (Join-Path $moduleRoot 'SourceInventory.ps1')
+            Get-AdaptivePublisherListing $_ $until
+        } -ThrottleLimit $ThrottleLimit)
+    }else{@(foreach($publisher in $publishers){Get-AdaptivePublisherListing $publisher $Deadline $Fetcher})}
+    $byPublisher=[ordered]@{};foreach($publisher in $publishers){$byPublisher[$publisher]=[Collections.Generic.List[string]]::new()}
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($family in @($Catalog.FamilySourceHints.Keys|Sort-Object -CaseSensitive)){
+        foreach($link in @(Get-OfficialLibrarySourceLinks @($Catalog.FamilySourceHints[$family].Links))){
+            if($link -cnotmatch '^https://huggingface\.co/(?<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)'){continue}
+            $repo=$Matches.repo
+            if(!(Test-AdaptiveHuggingFaceRepositoryId $repo)){continue}
+            $publisher=$repo.Split('/')[0]
+            if($publisher -cin $publishers -and $seen.Add($repo)){$byPublisher[$publisher].Add($repo)}
+        }
+    }
+    foreach($publisher in $publishers){
+        foreach($listing in @($listings|Where-Object Publisher -ceq $publisher)){
+            foreach($repo in $listing.Repositories){if($seen.Add($repo)){$byPublisher[$publisher].Add($repo)}}
+        }
+    }
+    # Qwen first, followed by round-robin across publishers. No model
+    # family is removed based on its name or publisher search coverage.
+    $plan=[Collections.Generic.List[string]]::new()
+    $offsets=@{};foreach($publisher in $publishers){$offsets[$publisher]=0}
+    $qwenFirst=[math]::Min([int][math]::Min(16,[math]::Floor($MaximumRepositories/2)),$byPublisher['Qwen'].Count)
+    for($i=0;$i -lt $qwenFirst;$i++){$plan.Add($byPublisher['Qwen'][$i]);$offsets['Qwen']++}
+    while($true){
+        $before=$plan.Count
+        foreach($publisher in $publishers){
+            $i=$offsets[$publisher]
+            if($i -lt $byPublisher[$publisher].Count){$plan.Add($byPublisher[$publisher][$i]);$offsets[$publisher]++}
+        }
+        if($before -eq $plan.Count){break}
+    }
+    $requested=@($plan|Select-Object -First $MaximumRepositories)
+    $observed=if($parallel){
+        @($requested|ForEach-Object -Parallel {
+            $ErrorActionPreference='Stop';$until=$using:Deadline;$moduleRoot=$using:root
+            if($until -le [datetime]::UtcNow){return}
+            . (Join-Path $moduleRoot 'Checkpoint.ps1')
+            . (Join-Path $moduleRoot 'SourceInventory.ps1')
+            Get-AdaptiveUpstreamSourceObservation $_ $until
+        } -ThrottleLimit $ThrottleLimit)
+    }else{@(foreach($repo in $requested){if($Deadline -le [datetime]::UtcNow){break};Get-AdaptiveUpstreamSourceObservation $repo $Deadline $Fetcher})}
+    $attempted=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($source in $observed){$null=$attempted.Add($source.Repository)}
+    [ordered]@{Method='APPROVED_PUBLISHER_FIRST_PAGE_V1';Coverage='BOUNDED_OBSERVED_SOURCES_ONLY';Publishers=@($listings|Sort-Object Publisher)
+        RepositoryPlan=$plan.ToArray();RepositoryCount=$plan.Count;AttemptedRepositories=$attempted.Count
+        DeferredRepositories=@($plan|Where-Object {!$attempted.Contains($_)})
+        Observations=@($observed|Sort-Object Repository)}
+}
+# Recompute parsed observation from its hashed bytes before applying a
+# rule. A changed source row must not substitute a different author,
+# base, scope, or LFS identity for the raw evidence.
+function Get-AdaptiveFirstPartyCardRule {
+    param($Source)
+    $result=[ordered]@{Status='SOURCE_RULE_REVIEW_REQUIRED';Reason='SOURCE_NOT_VERIFIED';RuleId=$null
+        ActualDeveloper=$null;BaseDeveloper=$null;Specialties=@()}
+    try{
+        if($Source.Status -cne 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED' -or
+            !(Test-AdaptiveHuggingFaceRepositoryId $Source.Repository) -or
+            $Source.Revision -cnotmatch '^[a-f0-9]{40}$' -or $Source.GgufFileListTruncated){return $result}
+        $metadata=[Convert]::FromBase64String($Source.MetadataBase64);$raw=[Convert]::FromBase64String($Source.ModelCardBase64)
+        if(!$metadata.Length -or $metadata.Length -gt 128KB -or !$raw.Length -or $raw.Length -gt 128KB -or
+            (Get-AdaptiveSha256 $metadata) -cne $Source.MetadataSha256 -or (Get-AdaptiveSha256 $raw) -cne $Source.SourceSha256){return $result}
+        $reparsed=Get-AdaptiveUpstreamSourceObservation $Source.Repository ([datetime]::UtcNow.AddSeconds(5)) {
+            param($repo,$kind,$revision,$until)
+            if($kind -ceq 'metadata'){return ,$metadata};return ,$raw
+        } -PinnedRevision $Source.Revision
+        if($reparsed.Status -cne 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED'){return $result}
+        foreach($field in @('RepositoryOwner','ReportedAuthor','BaseModels','BaseModelRelation','PipelineTag','GgufFiles','GgufFileListTruncated','SourceRevision')){
+            if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @{Value=$Source[$field]})) -cne
+                (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @{Value=$reparsed[$field]}))){return $result}
+        }
+        $publisher=$Source.Repository.Split('/')[0];$map=Get-AdaptivePublisherNamespaceMap
+        $result.Reason='PUBLISHER_OR_AUTHOR_NOT_VERIFIED'
+        if($publisher -cnotin @($map.Keys) -or $Source.RepositoryOwner -cne $publisher -or $Source.ReportedAuthor -cne $publisher){return $result}
+        $result.Reason='BASE_OR_DERIVATION_REVIEW_REQUIRED'
+        if($Source.BaseModelRelation -and $Source.BaseModelRelation -cnotin @('quantized','quantization')){return $result}
+        $bases=@($Source.BaseModels)
+        if($bases.Count -gt 1 -or @($bases|Where-Object {!(Test-AdaptiveHuggingFaceRepositoryId $_) -or $_.Split('/')[0] -cne $publisher}).Count){return $result}
+        $developer=$map[$publisher]
+        $card=[Text.UTF8Encoding]::new($false,$true).GetString($raw)
+        # Ignore code examples, commands, citations and later instructions.
+        $intro=($card -split '(?im)^#{1,3}\s+(?:quickstart|usage|how to use|getting started|citation|evaluation)\b',2)[0]
+        if($intro.Length -gt 24576){$intro=$intro.Substring(0,24576)}
+        $intro=($intro -replace '(?ms)^\x60{3}.*?^\x60{3}[^\r\n]*','') -replace '\*\*',''
+        $result.Reason='EXPLICIT_AUTHOR_OR_SCOPE_MISSING'
+        $labels=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        $rule=$null
+        # Reviewed official Qwen card templates, not names or versions.
+        if($publisher -ceq 'Qwen' -and $bases.Count -eq 1 -and
+            $Source.Repository -ceq "$($bases[0])-GGUF" -and
+            $intro -notmatch '\b(?:not|unsuitable|unsupported)\s+(?:for\s+)?(?:general[- ]purpose|coding|code generation)' -and
+            $intro -cmatch 'https://github\.com/QwenLM/' -and $intro -cmatch 'https://qwenlm\.github\.io/' -and
+            $intro -match '(?:built upon extensive training|we scale up the training tokens)' -and
+            $Source.PipelineTag -cin @('text-generation','image-text-to-text')){
+            $rule='QWEN_FIRST_PARTY_CARD_V1'
+            if($intro -match '\bgeneral-purpose dialogue\b|\bgeneral competencies\b'){$null=$labels.Add('GENERAL')}
+            if($intro -match '\bcode generation\b|\bcode-specific\b|\band coding\b'){$null=$labels.Add('CODING')}
+            if($intro -match '\breasoning\b'){$null=$labels.Add('REASONING')}
+            if($Source.PipelineTag -ceq 'image-text-to-text'){$null=$labels.Add('VISION')}
+        }else{
+            $author=[regex]::Match($intro,'(?im)^\s*(?:[-*]\s*)?Developed by\s*:\s*([^\r\n]+)\s*$')
+            $use=[regex]::Match($intro,'(?im)^\s*(?:[-*]\s*)?Intended use\s*:\s*([^\r\n]+)\s*$')
+            if(!$author.Success -or !$use.Success -or ($author.Groups[1].Value.Trim() -ine $developer -and
+                $author.Groups[1].Value.Trim() -ine $publisher)){return $result}
+            $scope=$use.Groups[1].Value.Trim()
+            if($scope -match '\b(?:not|except|avoid|unsupported)\b'){return $result}
+            $rule='EXPLICIT_DEVELOPER_INTENDED_USE_V1'
+            if($Source.PipelineTag -cin @('text-generation','image-text-to-text')){
+                if($scope -match '\bgeneral[- ]purpose\b|\bopen-domain conversation\b'){$null=$labels.Add('GENERAL')}
+                if($scope -match '\bcoding\b|\bcode generation\b|\bprogramming\b'){$null=$labels.Add('CODING')}
+                if($scope -match '\breasoning\b'){$null=$labels.Add('REASONING')}
+                if($Source.PipelineTag -ceq 'image-text-to-text' -and $scope -match '\bvision\b|\bimage understanding\b'){$null=$labels.Add('VISION')}
+            }elseif($Source.PipelineTag -cin @('feature-extraction','sentence-similarity') -and $scope -match '\bembeddings?\b'){$null=$labels.Add('EMBEDDING')}
+            elseif($Source.PipelineTag -cin @('automatic-speech-recognition','text-to-speech') -and $scope -match '\bspeech\b|\baudio\b'){$null=$labels.Add('AUDIO')}
+            elseif($Source.PipelineTag -ceq 'translation' -and $scope -match '\btranslation\b'){$null=$labels.Add('TRANSLATION')}
+        }
+        if(!$labels.Count -or ('GENERAL' -cnotin $labels -and 'CODING' -cnotin $labels -and
+            !@($labels|Where-Object {$_ -cin @('EMBEDDING','AUDIO','TRANSLATION')}).Count)){return $result}
+        $result.Status='FIRST_PARTY_CARD_RULE_VERIFIED';$result.Reason='EXPLICIT_CARD_RULE';$result.RuleId=$rule
+        $result.ActualDeveloper=$developer;$result.BaseDeveloper=if($bases.Count){$developer}else{$null}
+        $result.Specialties=@(foreach($label in $labels){$label})
+    }catch{$result.Reason='SOURCE_RULE_INVALID'}
+    $result
+}
+
 # Reviewed sources, not a family/name allowlist. Expand by reviewing exact
 # official revisions. A repository name or author field alone never grants
 # admission. Exact first-party LFS bytes can bind previously reviewed
@@ -231,7 +401,8 @@ function Get-AdaptiveReviewedSourceClaims {
 function Set-AdaptiveAutomaticReviewedSelection {
     param($Catalog,[datetime]$Deadline,
         [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
-        $Claims=(Get-AdaptiveReviewedSourceClaims))
+        $Claims=(Get-AdaptiveReviewedSourceClaims),[switch]$EnablePublisherDiscovery,
+        [ValidateRange(1,64)][int]$MaximumDynamicRepositories=16,[ValidateRange(1,64)][int]$SourceThrottleLimit=16)
     $reviewed=[Collections.Generic.List[object]]::new()
     $observations=[Collections.Generic.List[object]]::new()
     $conflicts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -286,6 +457,61 @@ function Set-AdaptiveAutomaticReviewedSelection {
             }else{$index.Add($target.Name,$receipt)}
         }
     }
+    if($EnablePublisherDiscovery){
+        $batch=if($PSBoundParameters.ContainsKey('Fetcher')){
+            Get-AdaptivePublisherSourceBatch $Catalog $Deadline -MaximumRepositories $MaximumDynamicRepositories -ThrottleLimit $SourceThrottleLimit -Fetcher $Fetcher
+        }else{Get-AdaptivePublisherSourceBatch $Catalog $Deadline -MaximumRepositories $MaximumDynamicRepositories -ThrottleLimit $SourceThrottleLimit}
+        $ruleSources=[Collections.Generic.List[object]]::new()
+        $ruleIndex=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $evidenceBytes=0L;$deferredEvidence=0
+        foreach($source in $batch.Observations){
+            $rule=Get-AdaptiveFirstPartyCardRule $source
+            $source.RuleDecision=$rule
+            [byte[]]$evidenceRaw=Get-AdaptiveJsonBytes $source
+            $cost=$evidenceRaw.Length
+            # Keep complete CAT-01 snapshots below their existing 64 MiB
+            # cap; never create a rule receipt if its evidence was omitted.
+            if($evidenceBytes+$cost -gt 3MB){
+                $deferredEvidence++
+                $observations.Add([ordered]@{Repository=$source.Repository;Status='SOURCE_EVIDENCE_BUDGET_DEFERRED';Confidence='UNVERIFIED'})
+                continue
+            }
+            $evidenceBytes+=$cost;$observations.Add($source)
+            if($rule.Status -ceq 'FIRST_PARTY_CARD_RULE_VERIFIED'){$ruleSources.Add($source);$ruleIndex.Add($source.Repository,$source)}
+        }
+        # Keep classification independent of technical eligibility.
+        $matches=@(Get-AdaptiveSourceWeightMatches $Catalog $ruleSources.ToArray())
+        $targetIndex=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach($target in $Catalog.Candidates){$targetIndex.Add([string]$target.Name,$target)}
+        foreach($match in $matches){
+            if($match.MatchesTruncated){$null=$conflicts.Add($match.Name);continue}
+            $target=$targetIndex[$match.Name]
+            foreach($binding in $match.Matches){
+                $source=$ruleIndex[$binding.Repository];$rule=$source.RuleDecision
+                $receipt=[ordered]@{Method='RULE_VERIFIED_FIRST_PARTY_SOURCE_V1';Name=$target.Name;ManifestDigest=$target.Digest
+                    ActualDeveloper=$rule.ActualDeveloper;BaseDeveloper=$rule.BaseDeveloper;Distributor='Ollama'
+                    Specialties=@($rule.Specialties);SourceRevision=$source.SourceRevision;SourceSha256=$source.SourceSha256
+                    SourceReviewed=$false;SourceRuleId=$rule.RuleId;SourcePublisher=$source.RepositoryOwner
+                    SourceRepository=$source.Repository;SourceCommit=$source.Revision;SourceMetadataSha256=$source.MetadataSha256
+                    ModelBlobDigest=$match.ModelBlobDigest;ModelBytes=$match.ModelBytes}
+                if(!(Test-AdaptiveRuleSourceReceipt $target $receipt)){continue}
+                if($index.ContainsKey($target.Name)){
+                    $prior=$index[$target.Name]
+                    $priorInScope=('GENERAL' -cin $prior.Specialties -or 'CODING' -cin $prior.Specialties)
+                    $newInScope=('GENERAL' -cin $receipt.Specialties -or 'CODING' -cin $receipt.Specialties)
+                    if($prior.ActualDeveloper -cne $receipt.ActualDeveloper -or
+                        ($prior.BaseDeveloper -and $receipt.BaseDeveloper -and $prior.BaseDeveloper -cne $receipt.BaseDeveloper) -or
+                        $priorInScope -ne $newInScope -or
+                        ($prior.Method -cne 'EXPLICIT_REVIEWED_MODEL_SOURCE_V1' -and
+                            ($prior.Specialties -join ',') -cne ($receipt.Specialties -join ','))){$null=$conflicts.Add($target.Name)}
+                }else{$index.Add($target.Name,$receipt)}
+            }
+        }
+        $Catalog.SourcePublisherDiscovery=[ordered]@{Method=$batch.Method;Coverage=$batch.Coverage;Publishers=$batch.Publishers
+            RepositoryCount=$batch.RepositoryCount;RepositoryPlan=$batch.RepositoryPlan;AttemptedRepositories=$batch.AttemptedRepositories
+            DeferredRepositories=$batch.DeferredRepositories;EvidenceBudgetDeferred=$deferredEvidence;RetainedEvidenceBytes=$evidenceBytes
+            RuleVerifiedRepositories=$ruleSources.Count;ExactMatchedVariants=$matches.Count}
+    }
     foreach($key in @($index.Keys|Sort-Object -CaseSensitive)){if(!$conflicts.Contains($key)){$reviewed.Add($index[$key])}}
     $document=[ordered]@{Schema=1;Reviews=$reviewed.ToArray()}
     $sha=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $document)
@@ -296,4 +522,41 @@ function Set-AdaptiveAutomaticReviewedSelection {
     $Catalog.SourceReviewConflicts=@($conflicts|Sort-Object -CaseSensitive)
     $Catalog.ReviewedSourceClaimCount=@($Claims).Count
     $Catalog
+}
+
+# A saved automatic receipt must remain backed by the exact source
+# observation, not just a self-consistent receipt hash. No network I/O.
+function Assert-AdaptiveRuleSourceCatalogEvidence {
+    param($Catalog)
+    $rows=@($Catalog.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'})
+    if(!$rows.Count){return}
+    $index=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach($source in @($Catalog.SourceReviewObservations)){
+        if(!$source.RuleDecision -or $source.RuleDecision.Status -cne 'FIRST_PARTY_CARD_RULE_VERIFIED'){continue}
+        $decision=Get-AdaptiveFirstPartyCardRule $source
+        if($decision.Status -cne 'FIRST_PARTY_CARD_RULE_VERIFIED'){throw 'SELECTION: stored source rule no longer verified.'}
+        $key="$($source.Repository)|$($source.Revision)|$($source.SourceSha256)|$($source.MetadataSha256)"
+        $index.Add($key,@{Source=$source;Decision=$decision})
+    }
+    foreach($row in $rows){
+        $e=$row.SelectionEvidence;$decision=Get-AdaptiveModelSelectionDecision $row
+        $key="$($e.SourceRepository)|$($e.SourceCommit)|$($e.SourceSha256)|$($e.SourceMetadataSha256)"
+        if(!$index.ContainsKey($key) -or !(Test-AdaptiveRuleSourceReceipt $row $e) -or
+            $decision.Status -cnotin @('SELECTION_CANDIDATE','EXCLUDED_SPECIALTY') -or $row.SelectionStatus -cne $decision.Status){
+            throw 'SELECTION: missing or changed automatic source evidence.'
+        }
+        $item=$index[$key];$verified=$item.Decision
+        if($e.ActualDeveloper -cne $verified.ActualDeveloper -or $e.BaseDeveloper -cne $verified.BaseDeveloper -or
+            $e.SourceRuleId -cne $verified.RuleId -or ($e.Specialties -join ',') -cne ($verified.Specialties -join ',') -or
+            !@($item.Source.GgufFiles|Where-Object {$_.Digest -ceq $e.ModelBlobDigest -and $_.Bytes -eq $e.ModelBytes}).Count){
+            throw 'SELECTION: automatic receipt does not match verified source.'
+        }
+        if($Catalog.InventoryContract -ceq 'COMPLETE_METADATA_V2'){
+            $weights=@($Catalog.ManifestDescriptorSets[$row.Digest].Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')
+            if($row.InventoryStatus -cne 'COLLECTED' -or $weights.Count -ne 1 -or
+                $weights[0].Digest -cne $e.ModelBlobDigest -or $weights[0].Bytes -ne $e.ModelBytes){
+                throw 'SELECTION: verified manifest weight descriptor mismatch.'
+            }
+        }
+    }
 }

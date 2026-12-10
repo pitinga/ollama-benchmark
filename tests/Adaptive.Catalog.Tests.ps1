@@ -186,3 +186,80 @@ $seedCatalog.Candidates[0].ConfigDigest='0'*64
 $changedSeed=Set-AdaptiveAutomaticReviewedSelection $seedCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims $seedClaims -Fetcher {throw 'must not fetch'}
 Assert-Equal $changedSeed.Candidates[0].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'changed config invalidates bootstrap'
 Write-Host 'Reviewed source binding controls passed.'
+
+
+# Dynamic discovery regression: a new family with no naming hint is
+# eligible only by an exact verified first-party file and card.
+[byte[]]$qwenMeta=Get-AdaptiveJsonBytes @{id='Qwen/Unseen-GGUF';sha=$fixtureRevision;author='Qwen';pipeline_tag='text-generation'
+    cardData=@{base_model='Qwen/Unseen';base_model_relation='quantized'};private=$false
+    siblings=@(@{rfilename='unseen-Q4_K_M.gguf';size=1234;lfs=@{sha256=('b'*64);size=1234}})}
+[byte[]]$qwenCard=[Text.Encoding]::UTF8.GetBytes((@('# Unseen','Built upon extensive training, this model supports general-purpose dialogue, code generation and reasoning.','https://github.com/QwenLM/Unseen','https://qwenlm.github.io/blog/unseen/') -join [char]10))
+$dynamicFetcher={
+    param($repo,$kind,$revision,$until)
+    if($kind -ceq 'listing'){
+        $list=if($repo -ceq 'Qwen'){'[{"id":"Qwen/Unseen-GGUF"},{"id":"Fake/Unseen-GGUF"},{"id":"Qwen/Unseen-GGUF"}]'}else{'[]'}
+        return ,([Text.Encoding]::UTF8.GetBytes($list))
+    }
+    if($repo -cne 'Qwen/Unseen-GGUF'){throw 'unexpected fixture repository'}
+    if($kind -ceq 'metadata'){return ,$qwenMeta}
+    if($revision -cne $fixtureRevision){throw 'unpinned card'}
+    return ,$qwenCard
+}
+$dynamicCatalog=@{Candidates=@(
+    @{Name='unknown-family:4b';Family='unknown-family';Tag='4b';Digest=('d'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})},
+    @{Name='unknown-family:latest';Family='unknown-family';Tag='latest';Digest=('d'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})},
+    @{Name='qwen-looking:4b';Family='qwen-looking';Tag='4b';Digest=('e'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('c'*64);Bytes=1234})},
+    @{Name='unknown-family:wrong-size';Family='unknown-family';Tag='wrong-size';Digest=('f'*64);Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1235})},
+    @{Name='unknown-family:other-quant';Family='unknown-family';Tag='other-quant';Digest=('9'*64);Status='EXCLUDED_WEIGHT_QUANTIZATION';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})}
+);FamilySourceHints=@{}}
+$selected=Set-AdaptiveAutomaticReviewedSelection $dynamicCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $dynamicFetcher -EnablePublisherDiscovery
+Assert-Equal $selected.SourcePublisherDiscovery.Publishers.Count 15 'all approved namespaces queried'
+Assert-Equal $selected.SourcePublisherDiscovery.RepositoryCount 1 'foreign and duplicate listing entries not admitted'
+Assert-Equal $selected.SourcePublisherDiscovery.RuleVerifiedRepositories 1 'explicit Qwen rule verified'
+Assert-Equal $selected.SourcePublisherDiscovery.ExactMatchedVariants 3 'exact hash and size bind every alias'
+Assert-Equal $selected.Candidates.Count 5 'all discovered variants retained'
+Assert-Equal $selected.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'unseen family exact first-party match'
+Assert-Equal $selected.Candidates[1].SelectionStatus 'SELECTION_CANDIDATE' 'alias independently bound'
+Assert-Equal $selected.Candidates[2].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'name alone cannot admit'
+Assert-Equal $selected.Candidates[3].SelectionStatus 'SELECTION_REVIEW_REQUIRED' 'weight size mismatch cannot admit'
+Assert-Equal $selected.Candidates[4].Status 'EXCLUDED_WEIGHT_QUANTIZATION' 'technical status unchanged'
+Assert-Equal $selected.Candidates[0].SelectionEvidence.SourceReviewed $false 'automated rule not human review'
+Assert-Equal ($selected.Candidates[0].SelectionEvidence.Specialties -join ',') 'CODING,GENERAL,REASONING' 'multi-label scope'
+Assert-Equal (Get-AdaptiveModelSelectionDecision $selected.Candidates[0]).Confidence 'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT' 'rule provenance distinct'
+$wrongReceipt=@{}+$selected.Candidates[0].SelectionEvidence;$wrongReceipt.ModelBytes=1235
+$wrongCandidate=@{}+$selected.Candidates[0];$wrongCandidate.SelectionEvidence=$wrongReceipt
+$wrongCandidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $wrongReceipt)
+Assert-Equal (Get-AdaptiveModelSelectionDecision $wrongCandidate).Status 'SELECTION_REVIEW_REQUIRED' 'tampered exact binding rejected'
+Assert-AdaptiveRuleSourceCatalogEvidence $selected
+$savedEvidence=$selected.SourceReviewObservations
+$selected.SourceReviewObservations=@()
+Assert-Throws {Assert-AdaptiveRuleSourceCatalogEvidence $selected} 'rule receipt cannot survive missing raw evidence'
+$selected.SourceReviewObservations=$savedEvidence
+$observation=$selected.SourceReviewObservations[0]
+$crossBase=@{}+$observation;$crossBase.BaseModels=@('Other/model')
+Assert-Equal (Get-AdaptiveFirstPartyCardRule $crossBase).Status 'SOURCE_RULE_REVIEW_REQUIRED' 'external base not automatically inherited'
+$derivative=@{}+$observation;$derivative.BaseModelRelation='finetune'
+Assert-Equal (Get-AdaptiveFirstPartyCardRule $derivative).Status 'SOURCE_RULE_REVIEW_REQUIRED' 'unreviewed fine-tune deferred'
+$fakeOwner=@{}+$observation;$fakeOwner.ReportedAuthor='Other'
+Assert-Equal (Get-AdaptiveFirstPartyCardRule $fakeOwner).Status 'SOURCE_RULE_REVIEW_REQUIRED' 'publisher alone insufficient'
+$noScope=@{}+$observation;[byte[]]$unknownCard=[Text.Encoding]::UTF8.GetBytes('# text-generation only')
+$noScope.ModelCardBase64=[Convert]::ToBase64String($unknownCard);$noScope.SourceSha256=Get-AdaptiveSha256 $unknownCard
+Assert-Equal (Get-AdaptiveFirstPartyCardRule $noScope).Status 'SOURCE_RULE_REVIEW_REQUIRED' 'generic pipeline is not scope proof'
+$badHash=@{}+$observation;$badHash.SourceSha256='0'*64
+Assert-Equal (Get-AdaptiveFirstPartyCardRule $badHash).Status 'SOURCE_RULE_REVIEW_REQUIRED' 'changed card rejected'
+# Independent synthetic explicit-authorship fixtures for specialist and
+# multimodal intended uses; reparse raw metadata/card at their revision.
+foreach($case in @(
+    @{Pipeline='feature-extraction';Use='embeddings';Expected='EMBEDDING'},
+    @{Pipeline='image-text-to-text';Use='general-purpose coding and image understanding';Expected='CODING,GENERAL,VISION'}
+)){
+    [byte[]]$genericMeta=Get-AdaptiveJsonBytes @{id='ibm-granite/New-GGUF';sha=$fixtureRevision;author='ibm-granite';pipeline_tag=$case.Pipeline;private=$false
+        siblings=@(@{rfilename='model.gguf';size=1234;lfs=@{sha256=('b'*64);size=1234}})}
+    [byte[]]$genericCard=[Text.Encoding]::UTF8.GetBytes((@('Developed by: IBM',('Intended use: '+$case.Use)) -join [char]10))
+    $generic=Get-AdaptiveUpstreamSourceObservation 'ibm-granite/New-GGUF' ([datetime]::UtcNow.AddMinutes(1)) {
+        param($repo,$kind,$revision,$until)
+        if($kind -ceq 'metadata'){return ,$genericMeta};return ,$genericCard
+    }
+    Assert-Equal ((Get-AdaptiveFirstPartyCardRule $generic).Specialties -join ',') $case.Expected 'explicit specialist or multi-label rule'
+}
+Write-Host 'Dynamic publisher discovery and exact first-party source rule controls passed.'

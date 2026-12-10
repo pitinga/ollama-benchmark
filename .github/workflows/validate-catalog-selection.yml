@@ -1,0 +1,60 @@
+name: Validate Catalog Selection
+on:
+  workflow_dispatch:
+    inputs:
+      catalog_run_id:
+        description: Prior CAT-01 run containing a verified catalog artifact
+        default: '48365242349'
+        required: true
+      catalog_sha256:
+        description: Exact immutable catalog SHA-256
+        default: '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8'
+        required: true
+  push:
+    branches: ['feature/**']
+    paths:
+      - '.github/workflows/validate-catalog-selection.yml'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: catalog-selection-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source-selection:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: catalog-coverage-evidence
+          path: ${{ runner.temp }}/accepted-catalog
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.catalog_run_id || '48365242349' }}
+      - name: Verify accepted catalog and classify observed tags
+        shell: pwsh
+        env:
+          CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
+          $source=@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'accepted-catalog') -Recurse -File -Filter "$($env:CATALOG_SHA).json")
+          if($source.Count -ne 1 -or (Get-FileHash -LiteralPath $source[0].FullName -Algorithm SHA256).Hash -ine $env:CATALOG_SHA){throw 'SELECTION: accepted catalog not found or changed.'}
+          $root=Join-Path $PWD 'ollama-benchmark-adaptive/catalogs'
+          $null=New-Item -ItemType Directory -Path $root -Force
+          Copy-Item -LiteralPath $source[0].FullName -Destination (Join-Path $root "$($env:CATALOG_SHA).json")
+          $receipt=& ./Get-Ollama-AdaptiveSelection.ps1 -CatalogSha256 $env:CATALOG_SHA -OllamaVersion 0.40.21 -Minutes 8 -MaximumRepositories 64 -PassThru
+          $receipt|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-receipt.json') -Encoding utf8
+          if($receipt.Csv.Rows -ne $receipt.ObservedTags -or !$receipt.PublisherDiscovery.AttemptedRepositories -or !$receipt.RuleBoundTags -or !$receipt.QwenRuleTechnicalCandidates){throw 'SELECTION: live rule-bound Qwen coverage or inventory gate not satisfied; retain evidence.'}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: catalog-selection-evidence
+          path: |
+            ollama-benchmark-adaptive/catalogs/*.json
+            ollama-benchmark-adaptive/catalogs/*.csv
+            ${{ runner.temp }}/selection-receipt.json
+          if-no-files-found: warn
