@@ -929,6 +929,9 @@ function Read-AdaptiveRemoteCatalog {
         Assert-AdaptiveRuleSourceCatalogEvidence $data
     }
     if(@($data.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}).Count){Assert-AdaptiveDocumentedRegistryEvidence $data}
+    foreach($row in @($data.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'})){
+        if((Get-AdaptiveModelSelectionDecision $row).Reason -cne 'OWNER_APPROVED_NAME_REGEX_V38'){throw 'SELECTION: invalid temporary name receipt.'}
+    }
     $data
 }
 function Merge-AdaptiveRemoteCatalog {

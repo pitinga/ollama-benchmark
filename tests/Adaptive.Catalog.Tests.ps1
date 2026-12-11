@@ -417,3 +417,28 @@ Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) 
 $docReceipt.ModelBlobDigest='b'*64;$docReceipt.RegistryConfigDigest='0'*64
 Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong config digest rejected'
 Write-Host 'Publisher-document evidence controls passed.'
+
+# Owner-approved temporary rules: all residual repositories, case-insensitive.
+$repoFixtures=@('google/codegemma-2b-GGUF','google/codegemma-7b-GGUF','google/codegemma-7b-it-GGUF','google/codegemma-1.1-2b-GGUF','google/codegemma-1.1-7b-it-GGUF',
+    'google/gemma-2b','google/gemma-2b-it','google/gemma-2b-GGUF','google/gemma-2b-it-GGUF','google/gemma-7b','google/gemma-7b-it','google/gemma-7b-GGUF','google/gemma-7b-it-GGUF',
+    'google/gemma-1.1-2b-it-GGUF','google/gemma-1.1-7b-it-GGUF','google/gemma-2-2b-GGUF','google/gemma-2-2b-it-GGUF',
+    'google/gemma-3-1b-it-qat-q4_0-gguf','google/gemma-3-4b-it-qat-q4_0-gguf','google/gemma-3-12b-it-qat-q4_0-gguf','google/gemma-3-27b-it-qat-q4_0-gguf',
+    'google/gemma-3-1b-pt-qat-q4_0-gguf','google/gemma-3-4b-pt-qat-q4_0-gguf','google/gemma-3-12b-pt-qat-q4_0-gguf','google/gemma-3-27b-pt-qat-q4_0-gguf',
+    'google/medgemma-2-26B-A4B-it','google/medgemma-2-E4B-it','ibm-granite/granite-docling-258M-GGUF','ibm-granite/granite-vision-3.3-2b-chart2csv-preview-GGUF',
+    'Qwen/Qwen2.5-72B-Instruct-GGUF','meta-llama/Llama-Guard-3-8B','mistralai/mathstral-7B-v0.1','nvidia/Llama-3.1-Nemotron-70B-Reward','databricks/dbrx-instruct','allenai/olmOCR-7B-0225-preview-GGUF')
+$decisions=@(foreach($repo in $repoFixtures){Get-AdaptiveV38RepositoryNameDecision ($repo.ToUpperInvariant())})
+Assert-Equal $decisions.Count 35 'all residual repos resolve regardless of case'
+Assert-Equal @($decisions|Where-Object Status -ceq 'EXCLUDED_SPECIALTY').Count 8 'specialists still excluded'
+Assert-Equal ($null -eq (Get-AdaptiveV38RepositoryNameDecision 'thirdparty/google-gemma-2b')) $true 'publisher spoof rejected'
+Assert-Equal ($null -eq (Get-AdaptiveV38RepositoryNameDecision 'google/embeddinggemma-2b')) $true 'unrelated family not included'
+$temporary=@{Name='gemma:2b-instruct-q4_K_M';Family='gemma';Tag='2b-instruct-q4_K_M';Digest=('a'*64);ConfigDigest=('b'*64);MetadataSource='official-manifest-and-config-v1';ConfigModelFamily='gemma';ModelFormat='gguf';Status='REMOTE_REVIEW_REQUIRED'}
+$temporary.SelectionEvidence=Get-AdaptiveV38ModelNameReceipt $temporary
+$temporary.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $temporary.SelectionEvidence)
+Assert-Equal (Get-AdaptiveModelSelectionDecision $temporary).Status 'SELECTION_CANDIDATE' 'temporary rule admits only to technical review'
+Assert-Equal (Get-AdaptiveModelSelectionDecision $temporary).Confidence 'TEMPORARY_NAME_ONLY_NOT_WEIGHT_PROOF' 'distinct confidence'
+$temporary.ConfigDigest='c'*64
+Assert-Equal (Get-AdaptiveModelSelectionDecision $temporary).Status 'SELECTION_REVIEW_REQUIRED' 'changed config rejected'
+$temporary.ConfigDigest='b'*64;$temporary.SelectionEvidence.ActualDeveloper='Meta'
+$temporary.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $temporary.SelectionEvidence)
+Assert-Equal (Get-AdaptiveModelSelectionDecision $temporary).Status 'SELECTION_REVIEW_REQUIRED' 'forged developer rejected even with recomputed hash'
+Write-Host 'V3.8 temporary name controls passed.'

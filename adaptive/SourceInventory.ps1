@@ -774,6 +774,38 @@ function Assert-AdaptiveDocumentedRegistryEvidence {
         }
     }
 }
+
+# Preserve stronger receipts and conflicts. No source network requests.
+function Add-AdaptiveV38NameSelection {
+    param($Catalog)
+    $conflicts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($name in @($Catalog.SourceReviewConflicts)){if($name){$null=$conflicts.Add([string]$name)}}
+    $changed=$false
+    foreach($row in $Catalog.Candidates){
+        if($row.SelectionEvidence -or $conflicts.Contains($row.Name)){continue}
+        $receipt=Get-AdaptiveV38ModelNameReceipt $row
+        if(!$receipt){continue}
+        $row.SelectionEvidence=$receipt
+        $row.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt)
+        $changed=$true
+    }
+    if($changed){
+        $document=[ordered]@{Schema=1;Reviews=@($Catalog.Candidates|Where-Object SelectionEvidence|Sort-Object Name -CaseSensitive|ForEach-Object SelectionEvidence)}
+        $Catalog.AutomaticSelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $document)
+        return (Update-AdaptiveCatalogInventory $Catalog)
+    }
+    $Catalog
+}
+function Complete-AdaptiveV38PendingNameSelection {
+    param($Catalog)
+    if(!$Catalog.SourcePublisherDiscovery){throw 'SELECTION: prior source sweep required.'}
+    $pending=@($Catalog.SourcePublisherDiscovery.DeferredRepositories|Where-Object {$_})
+    $resolved=@(foreach($repo in $pending){Get-AdaptiveV38RepositoryNameDecision $repo})
+    $Catalog.V38TemporaryNameResolution=[ordered]@{Method='OWNER_APPROVED_NAME_REGEX_V38';ReviewedRepositoryCount=$resolved.Count
+        UnresolvedRepositoryCount=$pending.Count-$resolved.Count;Repositories=$resolved}
+    Add-AdaptiveV38NameSelection $Catalog
+}
+
 function Set-AdaptiveAutomaticReviewedSelection {
     param($Catalog,[datetime]$Deadline,
         [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
@@ -993,7 +1025,7 @@ function Set-AdaptiveAutomaticReviewedSelection {
     $Catalog.SourceReviewObservations=$observations.ToArray()
     $Catalog.SourceReviewConflicts=@($conflicts|Sort-Object -CaseSensitive)
     $Catalog.ReviewedSourceClaimCount=@($Claims).Count
-    $Catalog
+    Add-AdaptiveV38NameSelection $Catalog
 }
 
 # A saved automatic receipt must remain backed by the exact source

@@ -99,7 +99,7 @@ function Get-AdaptiveRegistryGgufPrefix {
     param([string]$Family,$Descriptor,[datetime]$Deadline,[scriptblock]$Guard)
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
     if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cnotin @('application/vnd.ollama.image.model','application/vnd.ollama.image.draft') -or $Descriptor.Bytes -lt 24){throw 'GGUF: invalid descriptor.'}
-    $length=[int][math]::Min(32MB,[long]$Descriptor.Bytes)
+    $length=[int][math]::Min([long]32MB,[long]$Descriptor.Bytes)
     $seconds=[math]::Min(60,($Deadline-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0){throw 'GGUF: deadline.'}
     $handler=[Net.Http.HttpClientHandler]::new()
@@ -186,7 +186,7 @@ function Get-AdaptiveExternalDraftPreflight {
     if ($model.Count -ne 1 -or $draft.Count -ne 1 -or $model[0].Digest -ceq $draft[0].Digest -or
         @($Manifest.Descriptors|Where-Object {$_.MediaType -cnotin $types -or $_.Bytes -le 0}).Count -or
         $Candidate.DraftConfig.ModelFormat -cne 'gguf' -or $Candidate.DraftConfig.TensorPrefix -or $Candidate.DraftConfig.Config -or
-        $TargetPrefix.Length -ne [math]::Min(32MB,$model[0].Bytes) -or $DraftPrefix.Length -ne [math]::Min(32MB,$draft[0].Bytes)){return $out}
+        $TargetPrefix.Length -ne [math]::Min([long]32MB,[long]$model[0].Bytes) -or $DraftPrefix.Length -ne [math]::Min([long]32MB,[long]$draft[0].Bytes)){return $out}
     if (!('AdaptiveBenchmark.GgufPrefix' -as [type])){Add-Type -Path (Join-Path $PSScriptRoot 'GgufPrefix.cs')}
     $ti=[AdaptiveBenchmark.GgufPrefix]::Parse($TargetPrefix)
     $di=[AdaptiveBenchmark.GgufPrefix]::Parse($DraftPrefix)
@@ -290,7 +290,7 @@ function Read-AdaptiveVerifiedExternalDraftPrefix {
     $hash=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
     try{
         if ($stream.Length -ne $Descriptor.Bytes){throw 'EXTERNAL_DRAFT: blob length changed.'}
-        $prefix=[byte[]]::new([int][math]::Min(32MB,[long]$Descriptor.Bytes))
+        $prefix=[byte[]]::new([int][math]::Min([long]32MB,[long]$Descriptor.Bytes))
         $buf=[byte[]]::new(65536);$offset=0L
         while($offset -lt $stream.Length){
             if ($Deadline -le [datetime]::UtcNow){throw 'EXTERNAL_DRAFT: verification deadline.'}
@@ -350,7 +350,7 @@ function Get-AdaptiveExternalDraftReviewEvidence {
     if ($m.Count -ne 1 -or $aux.Count -ne 1 -or $m[0].Digest -ceq $aux[0].Digest -or
         $m[0].Digest -cne $e.TargetDigest -or $aux[0].Digest -cne $e.DraftDigest -or
         $m[0].Bytes -ne $e.TargetWeightBytes -or $aux[0].Bytes -ne $e.DraftWeightBytes -or
-        $e.TargetPrefixBytes -ne [math]::Min(32MB,$m[0].Bytes) -or $e.DraftPrefixBytes -ne [math]::Min(32MB,$aux[0].Bytes)){return}
+        $e.TargetPrefixBytes -ne [math]::Min([long]32MB,[long]$m[0].Bytes) -or $e.DraftPrefixBytes -ne [math]::Min([long]32MB,[long]$aux[0].Bytes)){return}
     $initial=Get-AdaptiveExternalDraftRungEstimate $e 2048
     if (!$initial -or $initial.BufferBytes -ne $Review.ContextBufferBytes -or $initial.RequiredRamBytes -ne $e.EstimatedRequiredRamBytes){return}
     $e
@@ -380,7 +380,7 @@ function New-AdaptiveAutomaticReviews {
     for($i=0;$i -lt $max;$i++){foreach($family in $families){if($i -lt $groups[$family].Count){$ordered.Add($groups[$family][$i])}}}
     $guard={if ($Deadline -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes+64MB){throw 'REVIEW: resource or time budget.'}}
     $reviewSeed=Get-AdaptiveKnownBootstrapReview
-    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
+    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={if($_.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'){1}else{0}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
     foreach($item in $reviewOrder){
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1} | {2:N1} MiB | {3}" -f (Get-Date),$item.Name,($item.SizeBytes/1MB),$item.Quantization)
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED';WeightQuantization=$item.Quantization
@@ -418,9 +418,9 @@ function New-AdaptiveAutomaticReviews {
                 $row.Status='CAPABILITY_PREFLIGHT_UNSUPPORTED';continue
             }
             if ($draft.Count -gt 1){$row.Status='EXTERNAL_DRAFT_SHARDS_UNSUPPORTED';continue}
-            $charge=[long][math]::Min(32MB,$model[0].Bytes)
+            $charge=[long][math]::Min([long]32MB,[long]$model[0].Bytes)
             if ($draft.Count -eq 1){
-                $charge+=[long][math]::Min(32MB,$draft[0].Bytes)
+                $charge+=[long][math]::Min([long]32MB,[long]$draft[0].Bytes)
                 if ($charge -gt $MaximumPrefixBytes-$charged){$row.Status='REVIEW_BUDGET_DEFERRED';continue}
                 $charged+=$charge
                 $targetPrefix=& $PrefixFetcher $item.Family $model[0] $Deadline $guard
@@ -475,7 +475,7 @@ function Assert-AdaptiveAutomaticReviewBlob {
     if ($Review.Method -cne 'BOUNDED_AUTO_REVIEW_V1'){return}
     $g=$Review.Geometry
     if ($Review.ManifestDigest -cne $ManifestDigest -or $Review.ModelBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or
-        $g.PrefixSha256 -cnotmatch '^[a-f0-9]{64}$' -or $g.PrefixBytes -ne [math]::Min(32MB,$DescriptorBytes) -or
+        $g.PrefixSha256 -cnotmatch '^[a-f0-9]{64}$' -or $g.PrefixBytes -ne [math]::Min([long]32MB,[long]$DescriptorBytes) -or
         $g.PrefixBytes -lt 24 -or $g.MetadataBytes -lt 24 -or $g.MetadataBytes -gt $g.PrefixBytes -or
         $g.ContextBufferBytes -ne $Review.ContextBufferBytes){throw 'REVIEW: invalid automatic prefix evidence.'}
     $path=Assert-AdaptiveStagePath $BlobPath

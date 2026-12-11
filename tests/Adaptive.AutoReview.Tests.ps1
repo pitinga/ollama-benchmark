@@ -86,6 +86,13 @@ try{
 $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -MaximumPrefixBytes 1 -ManifestFetcher {param($f,$t,$until)$manifest} -PrefixFetcher {throw 'unexpected range'} -FreeBytes {8GB}
 Assert-Equal $review.Reviews.Count 0 'metadata budget respected'
 Assert-Equal $review.Outcomes[0].Status 'REVIEW_BUDGET_DEFERRED' 'bounded deferral'
+$largeManifest=@{}+$manifest;$largeManifest.SizeBytes=[long]4GB
+$largeManifest.Descriptors=@(@{Digest=('b'*64);Bytes=[long]4GB;MediaType='application/vnd.ollama.image.model'})
+$largeCandidate=@{}+$candidate;$largeCandidate.SizeBytes=[long]4GB
+$largeCatalog=@{Candidates=@($largeCandidate);LicenseTexts=$catalog.LicenseTexts}
+$largeReview=New-AdaptiveAutomaticReviews $largeCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -MaximumPrefixBytes 1 -ManifestFetcher {$largeManifest} -PrefixFetcher {throw 'unexpected range'} -FreeBytes {8GB}
+Assert-Equal $largeReview.Outcomes[0].Status 'REVIEW_BUDGET_DEFERRED' 'Int64 model size does not overflow prefix charge'
+
 # Full metadata and tensor directory evidence; quantization type and
 # offsets differ while tokenizer, source and dimensions remain identical.
 function New-PairPrefix([uint32]$Type,[string]$Revision,[uint64]$Dimension,[string]$Tokenizer){

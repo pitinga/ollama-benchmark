@@ -10,7 +10,7 @@ Unresolved provenance remains review-required; source coverage is bounded.
 param([Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$CatalogSha256,
     [ValidatePattern('^[a-f0-9]{64}$')][string]$ResumeSelectionSha256,
     [Parameter(Mandatory)][string]$OllamaVersion,[ValidateRange(1,60)][int]$Minutes=5,
-    [ValidateRange(1,64)][int]$MaximumRepositories=64,[ValidateRange(1,64)][int]$ThrottleLimit=16,[switch]$PassThru)
+    [ValidateRange(1,64)][int]$MaximumRepositories=64,[ValidateRange(1,64)][int]$ThrottleLimit=16,[switch]$PassThru,[switch]$FinalizePendingByName)
 $ErrorActionPreference='Stop'
 foreach($module in @('Policy','Catalog','Metadata','Checkpoint','RemoteCatalog','Download','SourceInventory')){
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
@@ -31,7 +31,12 @@ if($ResumeSelectionSha256){
     $priorRows=@($previous.Candidates|ForEach-Object {"$($_.Name)|$($_.Digest)|$($_.InventoryStatus)|$($_.Status)"})
     if(($before -join '|') -cne ($priorRows -join '|')){throw 'SELECTION: resume inventory changed.'}
 }
-$catalog=Set-AdaptiveAutomaticReviewedSelection $catalog ([datetime]::UtcNow.AddMinutes($Minutes)) -EnablePublisherDiscovery -EnableHistoricalSources -EnablePagination -EnableDocumentedRegistry -PreviousSelection $previous -MaximumDynamicRepositories $MaximumRepositories -SourceThrottleLimit $ThrottleLimit
+if($FinalizePendingByName){
+    if(!$previous){throw 'SELECTION: temporary finalization requires a hash-verified prior catalog.'}
+    $catalog=Complete-AdaptiveV38PendingNameSelection $previous
+}else{
+    $catalog=Set-AdaptiveAutomaticReviewedSelection $catalog ([datetime]::UtcNow.AddMinutes($Minutes)) -EnablePublisherDiscovery -EnableHistoricalSources -EnablePagination -EnableDocumentedRegistry -PreviousSelection $previous -MaximumDynamicRepositories $MaximumRepositories -SourceThrottleLimit $ThrottleLimit
+}
 $catalog.SelectionParentCatalogSha256=$ResumeSelectionSha256
 if($previous){
     $currentIndex=@{};foreach($item in $catalog.Candidates){$currentIndex[$item.Name]=$item}
@@ -66,6 +71,9 @@ $receipt=[ordered]@{InputCatalogSha256=$CatalogSha256;ParentSelectionSha256=$Res
     QwenDocumentedTechnicalCandidates=@($qwen|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}).Count
     PublicationDocuments=@($catalog.RegistryPublicationEvidence.Documents|Where-Object {$_}).Count;PublicationBindings=@($catalog.RegistryPublicationEvidence.Bindings|Where-Object {$_}).Count
     QwenTechnicalCandidateDigests=@($qwen.Digest|Sort-Object -Unique).Count
+    TemporaryNameResolution=$catalog.V38TemporaryNameResolution
+    TemporaryNameTags=@($catalog.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'}).Count
+    TemporaryNameTechnicalCandidates=@($catalog.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38' -and $_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $_.SelectionStatus -ceq 'SELECTION_CANDIDATE'}).Count
     Scope='BOUNDED_SOURCE_CLASSIFICATION_NOT_FULL_ADMISSION'}
 Write-Host "Selection snapshot: $path; SHA256: $sha"
 Write-Host "Observed tags: $($receipt.ObservedTags); rule-bound tags: $($receipt.RuleBoundTags); Qwen technical candidates: $($receipt.QwenTechnicalCandidates)"

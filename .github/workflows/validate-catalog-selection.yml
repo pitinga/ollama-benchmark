@@ -12,11 +12,11 @@ on:
         required: true
       resume_run_id:
         description: Prior classified artifact run (empty for fresh sweep)
-        default: '48810451973'
+        default: '48815637372'
         required: false
       resume_selection_sha256:
         description: Prior classified snapshot SHA-256 (empty for fresh sweep)
-        default: 'e70c2d7637d6e6869dad72a9e2b9474aaf1e780b00c1a2290b1d3674c5f97e45'
+        default: '63186d1402318a6e5404bf960f1d43fa1c93b2ba7078725d41a5f8c6f77d05f5'
         required: false
       compare_qwen_payload:
         description: Run bounded research comparison (about 5 GB download)
@@ -52,12 +52,12 @@ jobs:
           name: catalog-selection-evidence
           path: ${{ runner.temp }}/previous-selection
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.resume_run_id || '48810451973' }}
+          run-id: ${{ inputs.resume_run_id || '48815637372' }}
       - name: Verify accepted catalog and classify observed tags
         shell: pwsh
         env:
           CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
-          RESUME_SHA: ${{ github.event_name == 'push' && 'e70c2d7637d6e6869dad72a9e2b9474aaf1e780b00c1a2290b1d3674c5f97e45' || inputs.resume_selection_sha256 }}
+          RESUME_SHA: ${{ github.event_name == 'push' && '63186d1402318a6e5404bf960f1d43fa1c93b2ba7078725d41a5f8c6f77d05f5' || inputs.resume_selection_sha256 }}
         run: |
           $ErrorActionPreference='Stop'
           if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
@@ -74,28 +74,13 @@ jobs:
             Copy-Item -LiteralPath $old[0].FullName -Destination (Join-Path $root "$($env:RESUME_SHA).json")
             $parent=$env:RESUME_SHA
           }
-          $batches=[Collections.Generic.List[object]]::new()
-          for($i=0;$i -lt 2;$i++){
-            $argsForSelection=@{CatalogSha256=$env:CATALOG_SHA;OllamaVersion='0.40.21';Minutes=3;MaximumRepositories=64;PassThru=$true}
-            if($parent){$argsForSelection.ResumeSelectionSha256=$parent}
-            $receipt=& ./Get-Ollama-AdaptiveSelection.ps1 @argsForSelection
-            if($receipt.Csv.Rows -ne $receipt.ObservedTags){throw 'SELECTION: inventory count changed.'}
-            $batches.Add($receipt)
-            $parent=$receipt.Sha256
-          }
-          $first=$batches[0];$last=$batches[1]
-          if($last.ParentSelectionSha256 -cne $first.Sha256 -or
-             @($last.PublisherDiscovery.RequestedRepositories|Where-Object {$_ -cin $first.PublisherDiscovery.CompletedRepositories}).Count -or
-             @($first.PublisherDiscovery.CompletedRepositories|Where-Object {$_ -cnotin $last.PublisherDiscovery.CompletedRepositories}).Count){
-            throw 'SELECTION: invalid cumulative resume.'
-          }
-          $firstPages=0;$lastPages=0
-          foreach($row in $first.PublisherDiscovery.Publishers){$firstPages+=@($row.PageReceipts|Where-Object {$_}).Count}
-          foreach($row in $last.PublisherDiscovery.Publishers){$lastPages+=@($row.PageReceipts|Where-Object {$_}).Count}
-          if(!$firstPages -or $lastPages -lt $firstPages){throw 'SELECTION: pagination not observed or receipts lost.'}
-          if(@($first.PublisherDiscovery.Publishers|Where-Object NextPage).Count -and $lastPages -le $firstPages){throw 'SELECTION: next page not observed.'}
-          $batches.ToArray()|ConvertTo-Json -AsArray -Depth 20|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-batches.json') -Encoding utf8
-          Write-Host "Cumulative repositories: $($first.PublisherDiscovery.CompletedRepositoryCount) -> $($last.PublisherDiscovery.CompletedRepositoryCount); pages: $firstPages -> $lastPages"
+          if(!$parent){throw 'SELECTION: V3.8 name-rule finalization requires the verified prior snapshot.'}
+          $receipt=& ./Get-Ollama-AdaptiveSelection.ps1 -CatalogSha256 $env:CATALOG_SHA -ResumeSelectionSha256 $parent -OllamaVersion '0.40.21' -FinalizePendingByName -PassThru
+          if($receipt.Csv.Rows -ne $receipt.ObservedTags -or $receipt.ParentSelectionSha256 -cne $parent){throw 'SELECTION: inventory or resume changed.'}
+          if($receipt.TemporaryNameResolution.ReviewedRepositoryCount -ne 35 -or $receipt.TemporaryNameResolution.UnresolvedRepositoryCount -ne 0){throw 'SELECTION: residual 35 not resolved by owner-approved rules.'}
+          if(!$receipt.TemporaryNameTechnicalCandidates){throw 'SELECTION: no technical candidates produced by temporary rules.'}
+          Write-Host "Temporary name resolutions: $($receipt.TemporaryNameResolution.ReviewedRepositoryCount); technical tags: $($receipt.TemporaryNameTechnicalCandidates)"
+          $receipt.TemporaryNameResolution.Repositories|ForEach-Object {[pscustomobject]$_}|Format-Table Repository,ActualDeveloper,Status -AutoSize|Out-Host
           $receipt|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-receipt.json') -Encoding utf8
           Write-Host "Exact matches before rules: $($receipt.PublisherDiscovery.ExactMatchedVariantsBeforeRules); original cards attempted: $($receipt.PublisherDiscovery.OriginalCardsAttempted); rule technical candidates: $($receipt.RuleTechnicalCandidates)"
           $receipt.RuleTechnicalDevelopers|Format-Table|Out-Host
@@ -154,10 +139,11 @@ jobs:
           $result.VerifiedSourceReviewOutcomes=@($reviews.Outcomes|Where-Object {$sourceByName.ContainsKey($_.Name)}|ForEach-Object {
             [ordered]@{Name=$_.Name;Digest=$_.Digest;Method=$sourceByName[$_.Name];Status=$_.Status;ReviewIssue=$_.ReviewIssue;ErrorType=$_.ErrorType;ErrorSha256=$_.ErrorSha256}
           })
+          $result.TemporaryNameQueueOutcomes=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus;ReviewStatus=$_.ReviewStatus}})
           $result.ManifestAttempts=$reviews.ManifestAttempts
           $result.PrefixBytesCharged=$reviews.PrefixBytesCharged
           $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
-          $result.VerifiedSourceReviewOutcomes|Format-Table Name,Method,Status,ReviewIssue -AutoSize|Out-Host
+          $result.VerifiedSourceReviewOutcomes|ForEach-Object {[pscustomobject]$_}|Format-Table Name,Method,Status,ReviewIssue -AutoSize|Out-Host
           Write-Host "Qwen PENDING manifests: $($qwenNew.Count); exact upstream technical tags: $($receipt.QwenRuleTechnicalCandidates); documented distribution technical tags: $($receipt.QwenDocumentedTechnicalCandidates)"
           $failures=@()
           if(!$new.Count){$failures+='no new exact-source rule-bound model actually admitted'}

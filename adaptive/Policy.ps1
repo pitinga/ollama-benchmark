@@ -99,6 +99,54 @@ function Test-AdaptiveDocumentedRegistryReceipt {
     $weights=@($Candidate.ModelWeightDescriptors)
     $weights.Count -eq 1 -and $weights[0].Digest -ceq $Evidence.ModelBlobDigest -and $weights[0].Bytes -eq $Evidence.ModelBytes
 }
+
+# V3.8 owner-approved temporary exception (2026-12-11). Namespace/name
+# attribution, not upstream weight provenance. Remove after V3.8.1 redesign.
+function Get-AdaptiveV38RepositoryNameDecision {
+    param([string]$Repository)
+    $developer=$null;$specialties=@()
+    switch -Regex ($Repository) {
+        '^google/medgemma-2-(26b-a4b|e4b)-it$' {$developer='Google';$specialties=@('OTHER');break}
+        '^google/codegemma-(?:1\.1-)?(?:2b|7b)(?:-it)?-gguf$' {$developer='Google';$specialties=@('CODING');break}
+        '^google/gemma-(?:(?:2b|7b)(?:-it)?(?:-gguf)?|1\.1-(?:2b|7b)-it-gguf|2-2b(?:-it)?-gguf|3-(?:1b|4b|12b|27b)-(?:it|pt)-qat-q4_0-gguf)$' {$developer='Google';$specialties=@('GENERAL');break}
+        '^ibm-granite/(?:granite-docling-258m|granite-vision-3\.3-2b-chart2csv-preview)-gguf$' {$developer='IBM';$specialties=@('VISION');break}
+        '^qwen/qwen2\.5-72b-instruct-gguf$' {$developer='Alibaba / Qwen';$specialties=@('GENERAL','CODING');break}
+        '^meta-llama/llama-guard-3-8b$' {$developer='Meta';$specialties=@('SAFETY');break}
+        '^mistralai/mathstral-7b-v0\.1$' {$developer='Mistral AI';$specialties=@('MATH');break}
+        '^nvidia/llama-3\.1-nemotron-70b-reward$' {$developer='NVIDIA';$specialties=@('OTHER');break}
+        '^databricks/dbrx-instruct$' {$developer='Databricks';$specialties=@('GENERAL','CODING');break}
+        '^allenai/olmocr-7b-0225-preview-gguf$' {$developer='Allen Institute for AI (Ai2)';$specialties=@('VISION');break}
+    }
+    if(!$developer){return}
+    [ordered]@{Repository=$Repository;ActualDeveloper=$developer;Specialties=$specialties
+        Status=if('GENERAL' -cin $specialties -or 'CODING' -cin $specialties){'SELECTION_CANDIDATE'}else{'EXCLUDED_SPECIALTY'}
+        Method='OWNER_APPROVED_NAME_REGEX_V38';Confidence='TEMPORARY_NAME_ONLY_NOT_WEIGHT_PROOF'}
+}
+function Get-AdaptiveV38ModelNameReceipt {
+    param($Candidate)
+    if($Candidate.Digest -cnotmatch '^[a-f0-9]{64}$' -or $Candidate.ConfigDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        $Candidate.MetadataSource -cne 'official-manifest-and-config-v1' -or
+        $Candidate.Name -cne "$($Candidate.Family):$($Candidate.Tag)" -or $Candidate.ModelFormat -cne 'gguf'){return}
+    $repo=$null;$architecture=$null
+    switch -Regex ([string]$Candidate.Name) {
+        '^gemma:(2b|7b)(?:-[a-z0-9_.-]+)?$' {$repo="google/gemma-$($Matches[1])-gguf";$architecture='gemma';break}
+        '^codegemma:(2b|7b)(?:-[a-z0-9_.-]+)?$' {$repo="google/codegemma-$($Matches[1])-gguf";$architecture='gemma';break}
+        '^gemma2:2b(?:-[a-z0-9_.-]+)?$' {$repo='google/gemma-2-2b-gguf';$architecture='gemma2';break}
+        '^gemma3:(1b|4b|12b|27b)(?:-[a-z0-9_.-]+)?$' {$repo="google/gemma-3-$($Matches[1])-it-qat-q4_0-gguf";$architecture='gemma3';break}
+        '^qwen2\.5:72b(?:-instruct)?(?:-q[0-9][a-z0-9_]*|-fp16|-bf16)?$' {$repo='Qwen/Qwen2.5-72B-Instruct-GGUF';$architecture='qwen2';break}
+        '^medgemma2:(26b|e4b)(?:-[a-z0-9_.-]+)?$' {$repo=if($Matches[1] -ieq '26b'){'google/medgemma-2-26B-A4B-it'}else{'google/medgemma-2-E4B-it'};$architecture='gemma4';break}
+        '^llama-guard3:8b(?:-[a-z0-9_.-]+)?$' {$repo='meta-llama/Llama-Guard-3-8B';$architecture='llama';break}
+        '^mathstral:7b(?:-[a-z0-9_.-]+)?$' {$repo='mistralai/mathstral-7B-v0.1';$architecture='llama';break}
+        '^dbrx:(?:132b(?:-instruct)?(?:-[a-z0-9_.-]+)?|instruct|latest)$' {$repo='databricks/dbrx-instruct';$architecture='dbrx';break}
+    }
+    if(!$repo -or $Candidate.ConfigModelFamily -cne $architecture){return}
+    $rule=Get-AdaptiveV38RepositoryNameDecision $repo
+    if(!$rule){return}
+    [ordered]@{Method=$rule.Method;Name=$Candidate.Name;ManifestDigest=$Candidate.Digest;RegistryConfigDigest=$Candidate.ConfigDigest
+        ActualDeveloper=$rule.ActualDeveloper;BaseDeveloper=$null;Distributor='Ollama';Specialties=@($rule.Specialties)
+        SourceRepository=$repo;SourceRevision="https://huggingface.co/$repo";SourceReviewed=$false}
+}
+
 function Get-AdaptiveModelSelectionDecision {
     param($Candidate)
     $result=[ordered]@{Status='SELECTION_REVIEW_REQUIRED';Reason='SOURCE_REVIEW_MISSING';ActualDeveloper=$null;BaseDeveloper=$null
@@ -106,6 +154,18 @@ function Get-AdaptiveModelSelectionDecision {
     $e=$Candidate.SelectionEvidence
     if(!$e){return $result}
     $result.Reason='SOURCE_REVIEW_INVALID'
+    if($e.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'){
+        $expected=Get-AdaptiveV38ModelNameReceipt $Candidate
+        if(!$expected -or $e -isnot [Collections.IDictionary] -or
+            $Candidate.SelectionEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $Candidate.SelectionEvidenceSha256 -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $expected)) -cne $Candidate.SelectionEvidenceSha256){return $result}
+        $result.ActualDeveloper=$expected.ActualDeveloper;$result.Distributor='Ollama';$result.Specialties=@($expected.Specialties)
+        $result.SourceRevision=$expected.SourceRevision;$result.Confidence='TEMPORARY_NAME_ONLY_NOT_WEIGHT_PROOF'
+        $result.Status=if('GENERAL' -cin $result.Specialties -or 'CODING' -cin $result.Specialties){'SELECTION_CANDIDATE'}else{'EXCLUDED_SPECIALTY'}
+        $result.Reason='OWNER_APPROVED_NAME_REGEX_V38'
+        return $result
+    }
     if($e -isnot [Collections.IDictionary] -or $Candidate.Digest -cnotmatch '^[a-f0-9]{64}$' -or
         $Candidate.SelectionEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $Candidate.SelectionEvidenceSha256 -or
