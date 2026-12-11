@@ -12,7 +12,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   integrated-cat:
-    if: github.run_attempt == 1 && github.event.before == '60a13e8612db8e3ed601f656ca6aa5dc0d4094b3' && startsWith(github.event.head_commit.message, 'test: authorize one-time V3.8 integrated CAT 120-minute campaign')
+    if: >-
+      github.run_attempt == 1 &&
+      github.event.before == 'e433e12c0f56250e3ea677bb620a53d50ebefeb6' &&
+      startsWith(github.event.head_commit.message, 'test: authorize one-time V3.8 integrated CAT 120-minute campaign')
     runs-on: windows-latest
     timeout-minutes: 150
     env:
