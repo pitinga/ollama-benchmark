@@ -7,9 +7,39 @@ function Test-AdaptiveHuggingFaceRepositoryId {
     $Repository -cmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$' -and
         $Repository -cnotmatch '\.\.' -and ($Repository.Split('/')[0] -notmatch '^(collections|datasets|spaces|docs|models|organizations|api|blog|settings|login|join|explore|topics|marketplace|features)$')
 }
+# Validate next links before any HTTP request. Pagination cannot broaden
+# the publisher/filter or reach arbitrary hosts.
+function Get-AdaptivePublisherPageUrl {
+    param([string]$Publisher,[string]$Cursor)
+    if($Publisher -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys)){throw 'SOURCE: invalid publisher.'}
+    if(!$Cursor){return "https://huggingface.co/api/models?author=$Publisher&filter=gguf&limit=64&sort=downloads&direction=-1&expand%5B%5D=sha"}
+    if($Cursor.Length -gt 4096){throw 'SOURCE: oversized pagination link.'}
+    [uri]$uri=$null
+    if(![uri]::TryCreate($Cursor,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -cne 'https' -or
+        $uri.Host -cne 'huggingface.co' -or !$uri.IsDefaultPort -or $uri.UserInfo -or $uri.Fragment -or
+        $uri.AbsolutePath -cne '/api/models'){throw 'SOURCE: invalid pagination link.'}
+    $query=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach($part in $uri.Query.TrimStart('?').Split('&')){
+        $pair=$part.Split('=',2)
+        if($pair.Count -ne 2){throw 'SOURCE: invalid pagination query.'}
+        $key=[Net.WebUtility]::UrlDecode($pair[0]);$value=[Net.WebUtility]::UrlDecode($pair[1])
+        if($key -cnotin @('author','filter','limit','sort','direction','expand[]','cursor') -or
+            !$query.TryAdd($key,$value)){throw 'SOURCE: invalid pagination parameters.'}
+    }
+    if(!$query.ContainsKey('author') -or $query['author'] -cne $Publisher -or
+        !$query.ContainsKey('filter') -or $query['filter'] -cne 'gguf' -or
+        !$query.ContainsKey('cursor') -or !$query['cursor'] -or
+        !$query.ContainsKey('limit') -or $query['limit'] -cne '64' -or
+        !$query.ContainsKey('sort') -or $query['sort'] -cne 'downloads' -or
+        !$query.ContainsKey('direction') -or $query['direction'] -cne '-1' -or
+        !$query.ContainsKey('expand[]') -or $query['expand[]'] -cne 'sha'){throw 'SOURCE: pagination scope changed.'}
+    $uri.AbsoluteUri
+}
 function Get-AdaptiveHuggingFaceSourceBytes {
-    param([string]$Repository,[ValidateSet('metadata','card','listing','history')][string]$Kind,[string]$Revision,[datetime]$Deadline)
-    if($Kind -ceq 'listing'){
+    param([string]$Repository,[ValidateSet('metadata','card','listing','listing-page','history')][string]$Kind,[string]$Revision,[datetime]$Deadline)
+    if($Kind -ceq 'listing-page'){
+        $url=Get-AdaptivePublisherPageUrl $Repository $Revision
+    }elseif($Kind -ceq 'listing'){
         if($Repository -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys) -or $Revision){throw 'SOURCE: invalid publisher listing identity.'}
         $url="https://huggingface.co/api/models?author=$Repository&filter=gguf&limit=64&sort=downloads&direction=-1&expand%5B%5D=sha"
     }elseif(!(Test-AdaptiveHuggingFaceRepositoryId $Repository)){throw 'SOURCE: invalid repository identity.'}
@@ -43,6 +73,17 @@ function Get-AdaptiveHuggingFaceSourceBytes {
             $memory.Write($buffer,0,$n)
         }
         if(!$memory.Length){throw 'SOURCE: empty response.'}
+        if($Kind -ceq 'listing-page'){
+            $next=$null
+            if($response.Headers.Contains('Link')){
+                $links=($response.Headers.GetValues('Link') -join ',')
+                $linkMatches=[regex]::Matches($links,'<([^<>]+)>\s*;\s*rel\s*=\s*"?next"?(?:\s*[,;]|\s*$)')
+                if($linkMatches.Count -gt 1){throw 'SOURCE: ambiguous next-page link.'}
+                if($linkMatches.Count -eq 1){$next=Get-AdaptivePublisherPageUrl $Repository $linkMatches[0].Groups[1].Value}
+                elseif($links -match '(?i)\bnext\b'){throw 'SOURCE: unrecognized next-page link.'}
+            }
+            return [ordered]@{Bytes=$memory.ToArray();NextPage=$next}
+        }
         return ,$memory.ToArray()
     }finally{
         if($memory){$memory.Dispose()};if($stream){$stream.Dispose()};if($response){$response.Dispose()}
@@ -222,12 +263,32 @@ function Get-AdaptiveUpstreamSourceInventory {
 function Get-AdaptivePublisherListing {
     param([string]$Publisher,[datetime]$Deadline,[scriptblock]$Fetcher={
         param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until
-    })
+    },[switch]$EnablePagination,$PreviousPage)
+    if($EnablePagination -and $PreviousPage -and $PreviousPage.PaginationComplete -eq $true){return $PreviousPage}
     $row=[ordered]@{Publisher=$Publisher;Status='PUBLISHER_LISTING_FAILED';Repositories=@();ListingSha256=$null
         Coverage='FIRST_PAGE_ONLY';InvalidRows=0;ObservedUtc=[datetime]::UtcNow.ToString('o')}
     try{
-        if($Publisher -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys) -or $Deadline -le [datetime]::UtcNow){throw 'SOURCE: invalid or expired publisher listing.'}
-        [byte[]]$bytes=& $Fetcher $Publisher 'listing' '' $Deadline
+        $cursor=$null;$next=$null
+        if($EnablePagination){
+            $row.Coverage='PAGINATED_OBSERVED_PAGES'
+            $row.PaginationComplete=$false;$row.PageReceipts=@();$row.NextPage=$null
+            if($PreviousPage){
+                $row.Repositories=@($PreviousPage.Repositories|Where-Object {$_})
+                $row.PageReceipts=@($PreviousPage.PageReceipts|Where-Object {$_})
+                $cursor=$PreviousPage.NextPage;$row.NextPage=$cursor
+            }
+            if($Publisher -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys) -or $Deadline -le [datetime]::UtcNow){throw 'SOURCE: invalid or expired publisher listing.'}
+            if($row.PageReceipts.Count -ge 256){throw 'SOURCE: publisher page budget exhausted.'}
+            if($cursor){$null=Get-AdaptivePublisherPageUrl $Publisher $cursor}
+            $page=& $Fetcher $Publisher 'listing-page' $cursor $Deadline
+            if($page -isnot [Collections.IDictionary] -or $page.Bytes -isnot [byte[]]){throw 'SOURCE: invalid page response.'}
+            [byte[]]$bytes=$page.Bytes
+            if($page.NextPage){$next=Get-AdaptivePublisherPageUrl $Publisher $page.NextPage}
+            if($next -and ($next -ceq $cursor -or $next -cin @($row.PageReceipts|ForEach-Object RequestPage))){throw 'SOURCE: pagination cycle.'}
+        }else{
+            if($Publisher -cnotin @((Get-AdaptivePublisherNamespaceMap).Keys) -or $Deadline -le [datetime]::UtcNow){throw 'SOURCE: invalid or expired publisher listing.'}
+            [byte[]]$bytes=& $Fetcher $Publisher 'listing' '' $Deadline
+        }
         if(!$bytes.Length -or $bytes.Length -gt 128KB){throw 'SOURCE: invalid listing bytes.'}
         $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
         if($json.TrimStart() -notmatch '^\['){throw 'SOURCE: expected listing array.'}
@@ -235,6 +296,7 @@ function Get-AdaptivePublisherListing {
         if($items -isnot [Collections.IList] -or $items.Count -gt 64){throw 'SOURCE: invalid bounded publisher listing.'}
         $ids=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $orderedIds=[Collections.Generic.List[string]]::new()
+        foreach($id in @($row.Repositories)){if((Test-AdaptiveHuggingFaceRepositoryId $id) -and $id.Split('/')[0] -ceq $Publisher -and $ids.Add($id)){$orderedIds.Add($id)}}
         foreach($item in $items){
             if($item -isnot [Collections.IDictionary] -or !(Test-AdaptiveHuggingFaceRepositoryId $item.id) -or
                 $item.id.Split('/')[0] -cne $Publisher){$row.InvalidRows++;continue}
@@ -242,24 +304,46 @@ function Get-AdaptivePublisherListing {
         }
         $row.Repositories=$orderedIds.ToArray();$row.ListingSha256=Get-AdaptiveSha256 $bytes
         $row.Status='PUBLISHER_FIRST_PAGE_OBSERVED'
+        if($EnablePagination){
+            $row.PageReceipts+=@([ordered]@{RequestPage=$cursor;Sha256=$row.ListingSha256;Rows=$items.Count;NextPage=$next})
+            $row.NextPage=$next;$row.PaginationComplete=(!$next);$row.Status='PUBLISHER_PAGE_OBSERVED'
+        }
     }catch{$row.ErrorType=$_.Exception.GetType().FullName;$row.ErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))}
     $row
 }
 function Get-AdaptivePublisherSourceBatch {
     param($Catalog,[datetime]$Deadline,[ValidateRange(1,64)][int]$MaximumRepositories=16,
         [ValidateRange(1,64)][int]$ThrottleLimit=16,
-        [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until})
+        [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
+        [switch]$EnablePagination,$PreviousSelection)
     $publishers=@((Get-AdaptivePublisherNamespaceMap).Keys)
     $root=$PSScriptRoot;$parallel=($ThrottleLimit -gt 1 -and !$PSBoundParameters.ContainsKey('Fetcher'))
+    $priorPages=@{};$completed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $previousAttempts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if($PreviousSelection){
+        foreach($entry in @($PreviousSelection.SourcePublisherDiscovery.Publishers)){if($entry.Publisher -cin $publishers){$priorPages[$entry.Publisher]=$entry}}
+        foreach($id in @($PreviousSelection.SourcePublisherDiscovery.AttemptedRepositoryNames)){if(Test-AdaptiveHuggingFaceRepositoryId $id){$null=$previousAttempts.Add($id)}}
+        foreach($id in @($PreviousSelection.SourcePublisherDiscovery.CompletedRepositories)){if(Test-AdaptiveHuggingFaceRepositoryId $id){$null=$completed.Add($id)}}
+        # Backwards-compatible seed from prior first-page snapshots.
+        if(!$PreviousSelection.SourcePublisherDiscovery.Contains('CompletedRepositories')){
+            foreach($source in @($PreviousSelection.SourceReviewObservations)){
+                if($source.ReviewedClaimSha256 -or !(Test-AdaptiveHuggingFaceRepositoryId $source.Repository)){continue}
+                $null=$previousAttempts.Add($source.Repository)
+                if($source.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED' -and !$source.GgufFileListTruncated){$null=$completed.Add($source.Repository)}
+            }
+        }
+    }
+    $pagination=[bool]$EnablePagination
     $listings=if($parallel){
         @($publishers|ForEach-Object -Parallel {
             $ErrorActionPreference='Stop';$until=$using:Deadline;$moduleRoot=$using:root
             . (Join-Path $moduleRoot 'Policy.ps1')
             . (Join-Path $moduleRoot 'Checkpoint.ps1')
             . (Join-Path $moduleRoot 'SourceInventory.ps1')
-            Get-AdaptivePublisherListing $_ $until
+            $previous=$using:priorPages;$paged=$using:pagination
+            Get-AdaptivePublisherListing $_ $until -EnablePagination:$paged -PreviousPage $previous[$_]
         } -ThrottleLimit $ThrottleLimit)
-    }else{@(foreach($publisher in $publishers){Get-AdaptivePublisherListing $publisher $Deadline $Fetcher})}
+    }else{@(foreach($publisher in $publishers){Get-AdaptivePublisherListing $publisher $Deadline $Fetcher -EnablePagination:$EnablePagination -PreviousPage $priorPages[$publisher]})}
     $byPublisher=[ordered]@{};foreach($publisher in $publishers){$byPublisher[$publisher]=[Collections.Generic.List[string]]::new()}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($family in @($Catalog.FamilySourceHints.Keys|Sort-Object -CaseSensitive)){
@@ -290,7 +374,8 @@ function Get-AdaptivePublisherSourceBatch {
         }
         if($before -eq $plan.Count){break}
     }
-    $requested=@($plan|Select-Object -First $MaximumRepositories)
+    $pending=@($plan|Where-Object {!$completed.Contains($_)})
+    $requested=@(@($pending|Where-Object {!$previousAttempts.Contains($_)})+@($pending|Where-Object {$previousAttempts.Contains($_)})|Select-Object -First $MaximumRepositories)
     $observed=if($parallel){
         @($requested|ForEach-Object -Parallel {
             $ErrorActionPreference='Stop';$until=$using:Deadline;$moduleRoot=$using:root
@@ -301,10 +386,12 @@ function Get-AdaptivePublisherSourceBatch {
         } -ThrottleLimit $ThrottleLimit)
     }else{@(foreach($repo in $requested){if($Deadline -le [datetime]::UtcNow){break};Get-AdaptiveUpstreamSourceObservation $repo $Deadline $Fetcher})}
     $attempted=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach($source in $observed){$null=$attempted.Add($source.Repository)}
-    [ordered]@{Method='APPROVED_PUBLISHER_FIRST_PAGE_V1';Coverage='BOUNDED_OBSERVED_SOURCES_ONLY';Publishers=@($listings|Sort-Object Publisher)
+    foreach($source in $observed){$null=$attempted.Add($source.Repository);$null=$previousAttempts.Add($source.Repository)}
+    [ordered]@{Method=if($EnablePagination){'APPROVED_PUBLISHER_PAGINATED_V2'}else{'APPROVED_PUBLISHER_FIRST_PAGE_V1'};Coverage='BOUNDED_OBSERVED_SOURCES_ONLY';Publishers=@($listings|Sort-Object Publisher)
         RepositoryPlan=$plan.ToArray();RepositoryCount=$plan.Count;AttemptedRepositories=$attempted.Count
-        DeferredRepositories=@($plan|Where-Object {!$attempted.Contains($_)})
+        RequestedRepositories=$requested;PreviousCompleted=@($completed|Sort-Object -CaseSensitive)
+        AttemptedRepositoryNames=@($previousAttempts|Sort-Object -CaseSensitive)
+        DeferredRepositories=@($plan|Where-Object {!$completed.Contains($_) -and !$attempted.Contains($_)})
         Observations=@($observed|Sort-Object Repository)}
 }
 # Recompute parsed observation from its hashed bytes before applying a
@@ -554,6 +641,7 @@ function Set-AdaptiveAutomaticReviewedSelection {
     param($Catalog,[datetime]$Deadline,
         [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
         $Claims=(Get-AdaptiveReviewedSourceClaims),[switch]$EnablePublisherDiscovery,[switch]$EnableHistoricalSources,
+        [switch]$EnablePagination,$PreviousSelection,
         [ValidateRange(1,64)][int]$MaximumDynamicRepositories=16,[ValidateRange(1,64)][int]$SourceThrottleLimit=16)
     $reviewed=[Collections.Generic.List[object]]::new()
     $observations=[Collections.Generic.List[object]]::new()
@@ -611,8 +699,8 @@ function Set-AdaptiveAutomaticReviewedSelection {
     }
     if($EnablePublisherDiscovery){
         $batch=if($PSBoundParameters.ContainsKey('Fetcher')){
-            Get-AdaptivePublisherSourceBatch $Catalog $Deadline -MaximumRepositories $MaximumDynamicRepositories -ThrottleLimit $SourceThrottleLimit -Fetcher $Fetcher
-        }else{Get-AdaptivePublisherSourceBatch $Catalog $Deadline -MaximumRepositories $MaximumDynamicRepositories -ThrottleLimit $SourceThrottleLimit}
+            Get-AdaptivePublisherSourceBatch $Catalog $Deadline -MaximumRepositories $MaximumDynamicRepositories -ThrottleLimit $SourceThrottleLimit -Fetcher $Fetcher -EnablePagination:$EnablePagination -PreviousSelection $PreviousSelection
+        }else{Get-AdaptivePublisherSourceBatch $Catalog $Deadline -MaximumRepositories $MaximumDynamicRepositories -ThrottleLimit $SourceThrottleLimit -EnablePagination:$EnablePagination -PreviousSelection $PreviousSelection}
         $ruleSources=[Collections.Generic.List[object]]::new()
         $ruleIndex=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $evidenceBytes=0L;$deferredEvidence=0
@@ -622,18 +710,40 @@ function Set-AdaptiveAutomaticReviewedSelection {
         $history=$null
         if($EnableHistoricalSources){
             $history=Get-AdaptiveHistoricalQwenSources $Catalog $dynamicSources $Deadline $Fetcher
+            foreach($old in @($history.Observations)){$old.HistoricalObservation=$true}
             $dynamicSources+=@($history.Observations)
         }
+        $priorKeys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        if($PreviousSelection){
+            $priorSources=@($PreviousSelection.SourceReviewObservations|Where-Object {
+                !$_.ReviewedClaimSha256 -and $_.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED'
+            })
+            foreach($source in $priorSources){$null=$priorKeys.Add("$($source.Repository)|$($source.Revision)")}
+            $dynamicSources=$priorSources+$dynamicSources
+        }
+        $sourceKeys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $dynamicSources=@($dynamicSources|Where-Object {$sourceKeys.Add("$($_.Repository)|$($_.Revision)")})
         $allMatches=@(Get-AdaptiveSourceWeightMatches $Catalog $dynamicSources)
         $matchedRepos=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach($match in $allMatches){foreach($binding in $match.Matches){$null=$matchedRepos.Add($binding.Repository)}}
         $baseCache=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $completed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($id in $batch.PreviousCompleted){$null=$completed.Add($id)}
+        $sourceReceipts=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        if($PreviousSelection){foreach($entry in @($PreviousSelection.SourcePublisherDiscovery.SourceReceipts)){if($entry.Repository){$copy=@{}+$entry;$copy.RawEvidenceRetained=$false;$sourceReceipts[$entry.Repository]=$copy}}}
+        $baseFetches=0
+        # Retain previous exact evidence first, then newly matched sources.
+        $dynamicSources=@($dynamicSources|Sort-Object @{Expression={
+            if($matchedRepos.Contains($_.Repository) -and $priorKeys.Contains("$($_.Repository)|$($_.Revision)")){0}
+            elseif($matchedRepos.Contains($_.Repository)){1}else{2}
+        }},Repository,Revision)
         foreach($source in $dynamicSources){
             if($matchedRepos.Contains($source.Repository)){
                 $baseRepo=Get-AdaptiveConversionBaseRepository $source
                 if($baseRepo){
+                    if(!$baseCache.ContainsKey($baseRepo) -and $source.BaseSourceObservation.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED'){$baseCache.Add($baseRepo,$source.BaseSourceObservation)}
                     if(!$baseCache.ContainsKey($baseRepo) -and $baseCache.Count -lt 8 -and $Deadline -gt [datetime]::UtcNow){
-                        $baseCache.Add($baseRepo,(Get-AdaptiveUpstreamSourceObservation $baseRepo $Deadline $Fetcher))
+                        $baseCache.Add($baseRepo,(Get-AdaptiveUpstreamSourceObservation $baseRepo $Deadline $Fetcher));$baseFetches++
                     }
                     if($baseCache.ContainsKey($baseRepo)){$source.BaseSourceObservation=$baseCache[$baseRepo]}
                 }
@@ -644,12 +754,27 @@ function Set-AdaptiveAutomaticReviewedSelection {
             $cost=$evidenceRaw.Length
             # Keep complete CAT-01 snapshots below their existing 64 MiB
             # cap; never create a rule receipt if its evidence was omitted.
+            if($EnablePagination -and !$source.HistoricalObservation){
+                $sourceReceipts[$source.Repository]=[ordered]@{Repository=$source.Repository;Revision=$source.Revision;Status=$source.Status
+                    MetadataSha256=$source.MetadataSha256;SourceSha256=$source.SourceSha256;ExactMatch=$matchedRepos.Contains($source.Repository)
+                    GgufFiles=@($source.GgufFiles|Where-Object {$_}).Count;GgufFileListSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @{Files=@($source.GgufFiles)});RawEvidenceRetained=$false}
+            }
             if($evidenceBytes+$cost -gt 3MB){
                 $deferredEvidence++
+                # For the fixed catalog, a complete, nontruncated file list
+                # with no exact match can be recorded compactly. Only matched
+                # sources require raw evidence for an admission receipt.
+                if($EnablePagination -and !$source.HistoricalObservation -and $source.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED' -and
+                    !$source.GgufFileListTruncated -and !$matchedRepos.Contains($source.Repository)){$null=$completed.Add($source.Repository)}
+                if($matchedRepos.Contains($source.Repository) -and $priorKeys.Contains("$($source.Repository)|$($source.Revision)")){
+                    throw 'SOURCE: cannot preserve prior exact-match evidence within budget.'
+                }
                 $observations.Add([ordered]@{Repository=$source.Repository;Status='SOURCE_EVIDENCE_BUDGET_DEFERRED';Confidence='UNVERIFIED'})
                 continue
             }
             $evidenceBytes+=$cost;$observations.Add($source)
+            if($EnablePagination -and !$source.HistoricalObservation){$sourceReceipts[$source.Repository].RawEvidenceRetained=$true}
+            if(!$source.HistoricalObservation -and $source.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED' -and !$source.GgufFileListTruncated){$null=$completed.Add($source.Repository)}
             if($rule.Status -ceq 'FIRST_PARTY_CARD_RULE_VERIFIED'){$ruleSources.Add($source);$ruleIndex.Add("$($source.Repository)|$($source.Revision)",$source)}
         }
         # Keep classification independent of technical eligibility.
@@ -687,9 +812,12 @@ function Set-AdaptiveAutomaticReviewedSelection {
         }
         $Catalog.SourcePublisherDiscovery=[ordered]@{Method=$batch.Method;Coverage=$batch.Coverage;Publishers=$batch.Publishers
             RepositoryCount=$batch.RepositoryCount;RepositoryPlan=$batch.RepositoryPlan;AttemptedRepositories=$batch.AttemptedRepositories
-            DeferredRepositories=$batch.DeferredRepositories;EvidenceBudgetDeferred=$deferredEvidence;RetainedEvidenceBytes=$evidenceBytes
+            RequestedRepositories=$batch.RequestedRepositories;CompletedRepositories=@($completed|Sort-Object -CaseSensitive)
+            CompletedRepositoryCount=$completed.Count;AttemptedRepositoryNames=$batch.AttemptedRepositoryNames
+            SourceReceipts=@($sourceReceipts.Values|Sort-Object Repository)
+            DeferredRepositories=@($batch.RepositoryPlan|Where-Object {!$completed.Contains($_)});EvidenceBudgetDeferred=$deferredEvidence;RetainedEvidenceBytes=$evidenceBytes
             RuleVerifiedRepositories=$ruleSources.Count;ExactMatchedVariants=$matches.Count
-            ExactMatchedVariantsBeforeRules=$allMatches.Count;OriginalCardsAttempted=$baseCache.Count
+            ExactMatchedVariantsBeforeRules=$allMatches.Count;OriginalCardsAttempted=$baseFetches
             HistoricalSearch=if($history){[ordered]@{Coverage=$history.Coverage;EligibleRepositoryHints=$history.EligibleRepositoryHints;Repositories=$history.Repositories;RetainedExactMatchObservations=$history.Observations.Count}}else{$null}}
     }
     foreach($key in @($index.Keys|Sort-Object -CaseSensitive)){if(!$conflicts.Contains($key)){$reviewed.Add($index[$key])}}

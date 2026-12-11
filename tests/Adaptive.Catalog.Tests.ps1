@@ -354,3 +354,39 @@ Assert-Equal $historySelection.Candidates[0].SelectionStatus 'SELECTION_CANDIDAT
 Assert-Equal $historySelection.Candidates[0].SelectionEvidence.SourceCommit $olderRevision 'receipt pins older publication not current'
 Assert-AdaptiveRuleSourceCatalogEvidence $historySelection
 Write-Host 'Bounded historical Qwen source controls passed.'
+
+
+# CAT-02 scoped pagination and cumulative retry.
+$pageOne=Get-AdaptivePublisherPageUrl 'Qwen' ''
+$pageTwo=$pageOne+'&cursor=fixture-next'
+Assert-Equal ([uri](Get-AdaptivePublisherPageUrl 'Qwen' $pageTwo)).Host 'huggingface.co' 'same scoped cursor accepted'
+Assert-Throws {Get-AdaptivePublisherPageUrl 'Qwen' ($pageTwo -replace 'huggingface.co','example.invalid')} 'external cursor rejected'
+Assert-Throws {Get-AdaptivePublisherPageUrl 'Qwen' ($pageTwo -replace 'author=Qwen','author=Other')} 'cross-publisher cursor rejected'
+Assert-Throws {Get-AdaptivePublisherPageUrl 'Qwen' ($pageTwo+'&author=Qwen')} 'duplicate query rejected'
+$script:pageCalls=0
+$pagedFetcher={
+    param($repo,$kind,$revision,$until)
+    if($kind -ceq 'listing-page'){
+        if($repo -cne 'Qwen'){return @{Bytes=[Text.Encoding]::UTF8.GetBytes('[]');NextPage=$null}}
+        $script:pageCalls++
+        if(!$revision){return @{Bytes=[Text.Encoding]::UTF8.GetBytes('[{"id":"Qwen/Unseen-GGUF"}]');NextPage=$pageTwo}}
+        if($revision -cne (Get-AdaptivePublisherPageUrl 'Qwen' $pageTwo)){throw 'unexpected next cursor'}
+        return @{Bytes=[Text.Encoding]::UTF8.GetBytes('[{"id":"Qwen/Unseen-GGUF"},{"id":"Qwen/Other-GGUF"}]');NextPage=$null}
+    }
+    if($repo -ceq 'Qwen/Other-GGUF'){throw 'fixture metadata unavailable'}
+    [byte[]]$fixture=& $dynamicFetcher $repo $kind $revision $until
+    return ,$fixture
+}
+$firstPaged=Set-AdaptiveAutomaticReviewedSelection $dynamicCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $pagedFetcher -EnablePublisherDiscovery -EnablePagination -MaximumDynamicRepositories 1
+$priorPaged=ConvertFrom-AdaptiveJson ([Text.Encoding]::UTF8.GetString([byte[]](Get-AdaptiveJsonBytes $firstPaged)))
+Assert-Equal $priorPaged.SourcePublisherDiscovery.CompletedRepositoryCount 1 'first card completed'
+Assert-Equal ($priorPaged.SourcePublisherDiscovery.Publishers|Where-Object Publisher -ceq 'Qwen').PaginationComplete $false 'first cursor retained'
+$nextPaged=Set-AdaptiveAutomaticReviewedSelection $dynamicCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $pagedFetcher -EnablePublisherDiscovery -EnablePagination -PreviousSelection $priorPaged -MaximumDynamicRepositories 1
+Assert-Equal $script:pageCalls 2 'next page requested exactly once'
+Assert-Equal ($nextPaged.SourcePublisherDiscovery.RequestedRepositories -join ',') 'Qwen/Other-GGUF' 'completed repository not requested again'
+Assert-Equal ($nextPaged.SourcePublisherDiscovery.DeferredRepositories -join ',') 'Qwen/Other-GGUF' 'failed repository remains pending'
+Assert-Equal ($nextPaged.SourcePublisherDiscovery.Publishers|Where-Object Publisher -ceq 'Qwen').PaginationComplete $true 'last page recognized'
+Assert-Equal ($nextPaged.SourcePublisherDiscovery.Publishers|Where-Object Publisher -ceq 'Qwen').PageReceipts.Count 2 'both page receipts retained'
+Assert-Equal $nextPaged.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'prior exact selection preserved'
+Assert-AdaptiveRuleSourceCatalogEvidence $nextPaged
+Write-Host 'Cumulative publisher pagination controls passed.'
