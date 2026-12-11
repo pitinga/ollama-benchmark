@@ -12,11 +12,11 @@ on:
         required: true
       resume_run_id:
         description: Prior classified artifact run (empty for fresh sweep)
-        default: '48805502007'
+        default: '48810451973'
         required: false
       resume_selection_sha256:
         description: Prior classified snapshot SHA-256 (empty for fresh sweep)
-        default: '4f20bf6fdaef6e6369e683d9e032241cf3fbcdf955cb2530e5198b68b40d6f81'
+        default: 'e70c2d7637d6e6869dad72a9e2b9474aaf1e780b00c1a2290b1d3674c5f97e45'
         required: false
       compare_qwen_payload:
         description: Run bounded research comparison (about 5 GB download)
@@ -52,12 +52,12 @@ jobs:
           name: catalog-selection-evidence
           path: ${{ runner.temp }}/previous-selection
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.resume_run_id || '48805502007' }}
+          run-id: ${{ inputs.resume_run_id || '48810451973' }}
       - name: Verify accepted catalog and classify observed tags
         shell: pwsh
         env:
           CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
-          RESUME_SHA: ${{ github.event_name == 'push' && '4f20bf6fdaef6e6369e683d9e032241cf3fbcdf955cb2530e5198b68b40d6f81' || inputs.resume_selection_sha256 }}
+          RESUME_SHA: ${{ github.event_name == 'push' && 'e70c2d7637d6e6869dad72a9e2b9474aaf1e780b00c1a2290b1d3674c5f97e45' || inputs.resume_selection_sha256 }}
         run: |
           $ErrorActionPreference='Stop'
           if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
@@ -112,11 +112,22 @@ jobs:
           $ram=[long]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory)
           if($ram -le 0){throw 'SELECTION: hosted hardware memory not observed.'}
           $identity=[ordered]@{Schema=1;Policy='CAT02_HOSTED_ADMISSION';TotalRamBytes=$ram;PinnedCatalogSha256=$receipt.Sha256}
-          $inputs=Get-AdaptiveAutomaticQueueInputs $root $identity ([datetime]::UtcNow.AddMinutes(5)) -PinnedCatalogPath $receipt.Path -PinnedCatalogSha256 $receipt.Sha256
+          # This is metadata admission only, not an inference campaign.
+          # AutoInputs allocates 20% of the input budget after a 90s reserve.
+          # Five minutes yielded just 42s, exhausted by bootstrap and Qwen2.5.
+          # Keep the existing 20-minute job cap and all byte/RAM/model gates.
+          $inputs=Get-AdaptiveAutomaticQueueInputs $root $identity ([datetime]::UtcNow.AddMinutes(20)) -PinnedCatalogPath $receipt.Path -PinnedCatalogSha256 $receipt.Sha256 -Review {
+            param($catalog,$sha,$until,$ram)
+            $seconds=[math]::Floor(($until-[datetime]::UtcNow).TotalSeconds)
+            Write-Host "CAT-02 actual review budget: $seconds seconds"
+            if($seconds -lt 180){throw 'SELECTION: insufficient dedicated admission review budget.'}
+            New-AdaptiveAutomaticReviews $catalog $sha $until $ram
+          }
           $catalog=Read-AdaptiveRemoteCatalog $inputs.Catalog.Path $inputs.Catalog.Sha256 '0.40.21'
           if($catalog.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'SELECTION: strict policy missing.'}
           if((Get-FileHash -LiteralPath $inputs.Review.Path -Algorithm SHA256).Hash -ine $inputs.Review.Sha256){throw 'SELECTION: review snapshot changed.'}
           $reviews=Read-AdaptiveStageJson $inputs.Review.Path
+          Copy-Item -LiteralPath $inputs.Review.Path -Destination (Join-Path $env:RUNNER_TEMP 'selection-review.json')
           $queue=New-AdaptivePrivateQueue $catalog $reviews
           $new=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and $_.InitialStatus -ceq 'PENDING'})
           $waiting=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and $_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE'})
@@ -125,9 +136,7 @@ jobs:
             WaitingQ4=@($waiting|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus}})
             RuleCandidateOutcomes=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus;ReviewStatus=$_.ReviewStatus}})
           }
-          $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
           Write-Host "New rule-bound admitted manifests: $($new.Count); waiting Q4: $($waiting.Count)"
-          if(!$new.Count){throw 'SELECTION: no new exact-source rule-bound model actually admitted.'}
           # The prior full comparison established different tensor data.
           # Exact upstream matches and publisher-documented official Ollama
           # distribution are independent evidence types; never label one
@@ -135,9 +144,25 @@ jobs:
           $qwenNew=@($queue|Where-Object {$_.InitialStatus -ceq 'PENDING' -and $_.SelectionDecision.ActualDeveloper -ceq 'Alibaba / Qwen' -and
             $_.Candidate.SelectionEvidence.Method -cin @('RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1')})
           $result.QwenAdmitted=@($qwenNew|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Method=$_.Candidate.SelectionEvidence.Method;Confidence=$_.SelectionDecision.Confidence}})
+          # Preserve both gates and all relevant failure evidence before throwing.
+          $sourceByName=@{}
+          foreach($candidate in $catalog.Candidates){
+            if($candidate.SelectionEvidence.Method -cin @('RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1')){
+              $sourceByName[$candidate.Name]=$candidate.SelectionEvidence.Method
+            }
+          }
+          $result.VerifiedSourceReviewOutcomes=@($reviews.Outcomes|Where-Object {$sourceByName.ContainsKey($_.Name)}|ForEach-Object {
+            [ordered]@{Name=$_.Name;Digest=$_.Digest;Method=$sourceByName[$_.Name];Status=$_.Status;ReviewIssue=$_.ReviewIssue;ErrorType=$_.ErrorType;ErrorSha256=$_.ErrorSha256}
+          })
+          $result.ManifestAttempts=$reviews.ManifestAttempts
+          $result.PrefixBytesCharged=$reviews.PrefixBytesCharged
           $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
+          $result.VerifiedSourceReviewOutcomes|Format-Table Name,Method,Status,ReviewIssue -AutoSize|Out-Host
           Write-Host "Qwen PENDING manifests: $($qwenNew.Count); exact upstream technical tags: $($receipt.QwenRuleTechnicalCandidates); documented distribution technical tags: $($receipt.QwenDocumentedTechnicalCandidates)"
-          if(!$receipt.QwenTechnicalCandidates -or !$qwenNew.Count){throw 'SELECTION: no verified-source Qwen actually admitted.'}
+          $failures=@()
+          if(!$new.Count){$failures+='no new exact-source rule-bound model actually admitted'}
+          if(!$receipt.QwenTechnicalCandidates -or !$qwenNew.Count){$failures+='no verified-source Qwen actually admitted'}
+          if($failures.Count){throw ('SELECTION: '+($failures -join '; ')+'.')}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -148,6 +173,7 @@ jobs:
             ${{ runner.temp }}/selection-receipt.json
             ${{ runner.temp }}/selection-batches.json
             ${{ runner.temp }}/selection-admission.json
+            ${{ runner.temp }}/selection-review.json
           if-no-files-found: warn
   qwen-payload-research:
     if: inputs.compare_qwen_payload == true
