@@ -12,11 +12,11 @@ on:
         required: true
       resume_run_id:
         description: Prior classified artifact run (empty for fresh sweep)
-        default: '48824401580'
+        default: '48831979394'
         required: false
       resume_selection_sha256:
         description: Prior classified snapshot SHA-256 (empty for fresh sweep)
-        default: '0b2d03cb659e10c7d6b27ca1e49fd14e710d20e6dcc0866dc9f4ac9157184a0d'
+        default: '09f4107db2727c71ca35780385731e4c1b16f14980f5ec9ab379edafb3cfadc8'
         required: false
       compare_qwen_payload:
         description: Run bounded research comparison (about 5 GB download)
@@ -52,12 +52,12 @@ jobs:
           name: catalog-selection-evidence
           path: ${{ runner.temp }}/previous-selection
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.resume_run_id || '48824401580' }}
+          run-id: ${{ inputs.resume_run_id || '48831979394' }}
       - name: Verify accepted catalog and classify observed tags
         shell: pwsh
         env:
           CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
-          RESUME_SHA: ${{ github.event_name == 'push' && '0b2d03cb659e10c7d6b27ca1e49fd14e710d20e6dcc0866dc9f4ac9157184a0d' || inputs.resume_selection_sha256 }}
+          RESUME_SHA: ${{ github.event_name == 'push' && '09f4107db2727c71ca35780385731e4c1b16f14980f5ec9ab379edafb3cfadc8' || inputs.resume_selection_sha256 }}
         run: |
           $ErrorActionPreference='Stop'
           if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
@@ -146,6 +146,40 @@ jobs:
           $result.LegacyGoogleDeferred=@($reviews.Outcomes|Where-Object Status -ceq 'DEFERRED_OWNER_PRIORITY_V38').Count
           Write-Host "Legacy Google deferred: $($result.LegacyGoogleDeferred)"
           $result.PreferredGoogleOutcomes|ForEach-Object {[pscustomobject]$_}|Format-Table Name,Status,ReviewIssue -AutoSize|Out-Host
+          # Reconcile every observed tag through the actual admission queue.
+          $outcomeByName=@{}
+          foreach($outcome in $reviews.Outcomes){
+            if($outcomeByName.ContainsKey($outcome.Name)){throw 'CAT-07: duplicate review name.'}
+            $outcomeByName[$outcome.Name]=$outcome
+          }
+          $queueNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $allRows=@(foreach($node in $queue){
+            if(!$queueNames.Add($node.Name)){throw 'CAT-07: duplicate queue name.'}
+            $o=$outcomeByName[$node.Name]
+            if($o -and $o.Digest -cne $node.Digest){throw 'CAT-07: review/queue digest mismatch.'}
+            $b=Get-AdaptivePrivateReviewedBranch $node
+            [ordered]@{Name=$node.Name;Family=$node.Family;Tag=$node.Tag;Digest=$node.Digest;Quantization=$node.Quantization;SizeBytes=$node.SizeBytes;ParametersB=$node.ParametersB
+              CatalogStatus=$node.Candidate.Status;MetadataIssue=$node.Candidate.MetadataIssue;InventoryStatus=$node.Candidate.InventoryStatus
+              SelectionStatus=$node.SelectionDecision.Status;SelectionReason=$node.SelectionDecision.Reason;Developer=$node.SelectionDecision.ActualDeveloper
+              Confidence=$node.SelectionDecision.Confidence;SourceRevision=$node.SelectionDecision.SourceRevision
+              ReviewStatus=$o.Status;ReviewIssue=$o.ReviewIssue;GeometryDiagnostic=$o.GeometryDiagnostic;RequiredRamBytes=$o.RequiredRamBytes
+              DeficitBytes=$o.DeficitBytes;LicenseAuthorization=$node.Review.LicensePolicy.Authorization;QueueStatus=$node.InitialStatus
+              BranchKey=$b.Key;BranchEvidenceSha256=$b.EvidenceSha256;InferencePerformed=$false}
+          })
+          if($allRows.Count -ne $catalog.Candidates.Count -or $allRows.Count -ne $receipt.ObservedTags -or @($catalog.Candidates|Where-Object {!$queueNames.Contains($_.Name)}).Count){throw 'CAT-07: queue inventory mismatch.'}
+          $reviewable=@($catalog.Candidates|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED')
+          if($reviewable.Count -ne $outcomeByName.Count -or @($reviewable|Where-Object {!$outcomeByName.ContainsKey($_.Name)}).Count){throw 'CAT-07: review coverage mismatch.'}
+          $inventory=Get-AdaptivePrivateBranchInventory $queue
+          $queueDocument=[ordered]@{Schema=1;Scope='ADMISSION_ONLY';Commit=$env:GITHUB_SHA;CatalogSha256=$inputs.Catalog.Sha256;ReviewSha256=$inputs.Review.Sha256
+            Observed=$allRows.Count;ReviewOutcomes=$outcomeByName.Count;BranchInventory=$inventory;QueueCounts=@($allRows|Group-Object QueueStatus|ForEach-Object {@{Status=$_.Name;Count=$_.Count}});Rows=$allRows}
+          $queuePath=Join-Path $env:RUNNER_TEMP 'selection-queue.json'
+          $queueDocument|ConvertTo-Json -Depth 16|Set-Content -LiteralPath $queuePath -Encoding utf8
+          $result.QueueSha256=(Get-FileHash -LiteralPath $queuePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $result.QueueRows=$allRows.Count
+          $result.BranchInventory=$inventory
+          $qwenBranches=@($allRows|Where-Object {$_.Family -ceq 'qwen2.5' -and $_.QueueStatus -ceq 'PENDING' -and $_.BranchKey}|Group-Object BranchKey)
+          if(!@($qwenBranches|Where-Object {@($_.Group.ParametersB|Sort-Object -Unique).Count -ge 2}).Count){throw 'CAT-09: no actual comparable Qwen2.5 size branch.'}
+          Write-Host "CAT-07 queue rows: $($allRows.Count); CAT-09 verified branch candidates: $($inventory.VerifiedCandidates); verified branches: $($inventory.VerifiedBranches)"
           $result.ManifestAttempts=$reviews.ManifestAttempts
           $result.PrefixBytesCharged=$reviews.PrefixBytesCharged
           $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
@@ -155,6 +189,20 @@ jobs:
           if(!$new.Count){$failures+='no new exact-source rule-bound model actually admitted'}
           if(!$receipt.QwenTechnicalCandidates -or !$qwenNew.Count){$failures+='no verified-source Qwen actually admitted'}
           if($failures.Count){throw ('SELECTION: '+($failures -join '; ')+'.')}
+      - name: Measure CAT-06 on the accepted frozen sample only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $sha='0e6238abcfefff5889f129cbf9449c8810d4b362408f2b4fedc05dde4f87ab34'
+          $discovery=@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'accepted-catalog') -Recurse -File -Filter "$sha.json")
+          if($discovery.Count -ne 1){throw 'CAT-06: pinned discovery missing.'}
+          foreach($workers in @(1,8,16,32)){
+            & pwsh -NoProfile -File ./Measure-Ollama-AdaptiveCatalog.ps1 -DiscoveryPath $discovery[0].FullName -DiscoverySha256 $sha -ThrottleLimit $workers -OutputPath (Join-Path $env:RUNNER_TEMP "cat06-measure-$workers.json")
+            if($LASTEXITCODE){throw "CAT-06: measurement failed at throttle $workers."}
+          }
+          $measurements=@(foreach($workers in @(1,8,16,32)){Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP "cat06-measure-$workers.json")|ConvertFrom-Json -AsHashtable})
+          if(@($measurements.RowIdentitySha256|Sort-Object -Unique).Count -ne 1 -or @($measurements|Where-Object {$_.Observed -ne 32 -or $_.Resolved -ne 32 -or $_.NetworkBytes -le 0 -or $_.NetworkRequestCount -lt 32 -or $null -eq $_.NetworkRetryCount}).Count){throw 'CAT-06: sample/telemetry acceptance failed.'}
+          $measurements|ForEach-Object {[pscustomobject]$_}|Format-Table Throttle,WallSeconds,CpuSeconds,ProcessPeakWorkingSetBytes,NetworkBytes,NetworkRequestCount,NetworkRetryCount -AutoSize
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -166,6 +214,8 @@ jobs:
             ${{ runner.temp }}/selection-batches.json
             ${{ runner.temp }}/selection-admission.json
             ${{ runner.temp }}/selection-review.json
+            ${{ runner.temp }}/selection-queue.json
+            ${{ runner.temp }}/cat06-measure-*.json
           if-no-files-found: warn
   qwen-payload-research:
     if: inputs.compare_qwen_payload == true

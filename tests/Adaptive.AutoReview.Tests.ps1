@@ -38,6 +38,25 @@ $bw.Flush();$prefix=$mem.ToArray();$bw.Dispose();$mem.Dispose()
 $candidate=@{Name='one:4b';Family='one';Tag='4b';Digest=$manifest.Digest;SizeBytes=2GB;Quantization='Q4_K_M';Status='REMOTE_REVIEW_REQUIRED';LicenseDigests=@($ld)}
 $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $candidate
 Assert-Equal $geometry.Architecture 'qwen2' 'GGUF geometry from actual metadata'
+
+# Gemma v1 / CodeGemma: explicit key/value dimensions are required.
+$gm=[IO.MemoryStream]::new();$gb=[IO.BinaryWriter]::new($gm)
+function Write-GemmaString([string]$value){$data=[Text.Encoding]::UTF8.GetBytes($value);$gb.Write([uint64]$data.Length);$gb.Write($data)}
+$gb.Write([uint32]0x46554747);$gb.Write([uint32]3);$gb.Write([uint64]1);$gb.Write([uint64]9)
+Write-GemmaString 'general.architecture';$gb.Write([uint32]8);Write-GemmaString 'gemma'
+foreach($kv in @(@('general.file_type',15),@('gemma.context_length',8192),@('gemma.block_count',28),
+    @('gemma.attention.head_count_kv',16),@('gemma.attention.head_count',16),@('gemma.embedding_length',3072),
+    @('gemma.attention.key_length',256),@('gemma.attention.value_length',256))){
+    Write-GemmaString $kv[0];$gb.Write([uint32]4);$gb.Write([uint32]$kv[1])
+}
+$gb.Flush();$gp=$gm.ToArray();$gb.Dispose();$gm.Dispose()
+$gd=[ordered]@{};$gg=Get-AdaptiveRemoteGgufGeometry $gp @{Quantization='Q4_K_M';SizeBytes=4GB} $gd
+Assert-Equal $gg.Architecture 'gemma' 'CodeGemma conventional transformer'
+Assert-Equal $gg.MemoryGeometry.KeyLength 256 'explicit head dimension not embedding ratio'
+Assert-Equal $gd.Reason 'VERIFIED' 'geometry diagnostic'
+$gd=[ordered]@{};$null=Get-AdaptiveRemoteGgufGeometry $gp @{Quantization='Q2_K';SizeBytes=4GB} $gd
+Assert-Equal $gd.Reason 'FILE_TYPE_MISMATCH' 'geometry file type reason'
+
 Assert-Equal ($geometry.ContextBufferBytes -gt 1GB) $true 'conservative estimate'
 $badPrefix=[byte[]]$prefix.Clone();$badPrefix[0]=0
 Assert-Throws {Get-AdaptiveRemoteGgufGeometry $badPrefix $candidate} 'bad magic'
@@ -83,6 +102,18 @@ Assert-Equal @($priorityReview.Outcomes|Where-Object Status -ceq 'DEFERRED_OWNER
 Assert-Equal ($priorityReview.Outcomes[0].Name -match '^(codegemma|gemma3):') $true 'preferred family reviewed first'
 Assert-Equal $priorityReview.ManifestAttempts 1 'legacy models consume no attempts; same digest deduplicated'
 Assert-Equal $priorityReview.Reviews.Count 0 'name cannot bypass GGUF review'
+
+
+$doc=@(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION')[0]
+$bc=@{Name='qwen2.5:7b';Family='qwen2.5';Tag='7b';Digest=('a'*64);ConfigDigest=('b'*64);ConfigModelFamily='qwen2';ModelFormat='gguf';ParametersB=7.6;Quantization='Q4_K_M';ModelWeightDescriptors=@(@{Digest=('c'*64);Bytes=4GB})}
+$bc.SelectionEvidence=[ordered]@{Method='PUBLISHER_DOCUMENTED_REGISTRY_V1';Name=$bc.Name;ManifestDigest=$bc.Digest;ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Distributor='Ollama';Specialties=@('GENERAL');SourceRevision="https://github.com/$($doc.Repository)/blob/$($doc.Revision)/$($doc.Path)";SourceSha256=('d'*64);SourceReviewed=$true;PublicationDocumentId=$doc.Id;PublicationGitBlob=$doc.GitBlob;DocumentedTag=$bc.Name;RegistryConfigDigest=$bc.ConfigDigest;ModelBlobDigest=('c'*64);ModelBytes=4GB}
+$bc.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $bc.SelectionEvidence)
+$br=@{ManifestDigest=$bc.Digest;GeometryVerified=$true;Geometry=@{Architecture='qwen2';MemoryGeometry=@{}}}
+$be=Get-AdaptiveDocumentedComparableBranch $bc $br
+Assert-Equal $be.Release '2.5' 'publisher-documented comparable branch'
+Assert-Equal $be.Tuning 'instruct' 'publisher explicitly documented tuning'
+$bc.SelectionEvidenceSha256='0'*64
+Assert-Equal ($null -eq (Get-AdaptiveDocumentedComparableBranch $bc $br)) $true 'unverified receipt cannot create branch'
 
 $null=$candidate.Remove('SelectionEvidence');$null=$candidate.Remove('SelectionEvidenceSha256')
 $unknownLicenseCatalog=@{Candidates=@($candidate);LicenseTexts=@{}}
@@ -360,3 +391,30 @@ $fixtureHardware=@{TotalRamBytes=16GB;AvailableRamBytes=12GB;ModelDiskFreeBytes=
 Assert-Equal (New-AdaptiveStagingPlan $noLicenseCandidate $noLicenseRaw $noLicenseReview $fixtureHardware $noLicenseReview.ContextBufferBytes).Status 'STAGING_ADMITTED' 'no-license policy round trip and staging'
 $noLicenseReview.LicensePolicy.ManifestDigest='0'*64
 Assert-Equal (New-AdaptiveStagingPlan $noLicenseCandidate $noLicenseRaw $noLicenseReview $fixtureHardware $noLicenseReview.ContextBufferBytes).Status 'REMOTE_REVIEW_REQUIRED' 'changed receipt refused'
+
+# CAT-03: multiple independent terms are retained; an exact reviewed
+# restriction is sufficient, but ambiguity cannot become legal approval.
+$multi=@{Digest=('a'*64);LicenseDigests=@($ld,$pointerDigest)}
+$multiCatalog=@{LicenseTexts=@{$ld=$license;$pointerDigest=$pointer}}
+$multiPolicy=Get-AdaptiveLicensePolicyDecision $multiCatalog $multi
+Assert-Equal $multiPolicy.Inventory.Layers.Count 2 'all license layers retained'
+Assert-Equal $multiPolicy.Disposition 'CANDIDATE' 'unknown alongside recognized remains candidate'
+Assert-Equal $multiPolicy.Authorization 'NOT_ESTABLISHED' 'mixed terms not legal approval'
+$multiBlocked=Get-AdaptiveLicensePolicyDecision $multiCatalog $multi -Rules @{$pointerDigest='PAYMENT_REQUIRED'}
+Assert-Equal $multiBlocked.Disposition 'EXCLUDED_LICENSE' 'one exact reviewed restrictive layer blocks'
+
+# CAT-05: exact variant size, not family/parameter count; no credit
+# for shared iGPU memory or unverified offload.
+$hw=@{TotalRamBytes=16GB;AvailableRamBytes=16GB;ModelDiskFreeBytes=100GB;ReportDiskFreeBytes=100GB;DedicatedFreeBytes=8GB;DedicatedVerified=$true;DedicatedShared=$true}
+$hc=@{Name='fixture:32b-q4_K_M';Digest=('a'*64);SizeBytes=18GB;Locality='LOCAL_VERIFIED';TextGeneration=$true;Installed=$false;DedicatedOffloadVerified=$true}
+$hd=Get-AdaptiveHardwareAdmission $hc $hw 1GB
+Assert-Equal $hd.Status 'HARDWARE_INELIGIBLE' 'shared iGPU cannot rescue oversized weight'
+Assert-Equal $hd.DedicatedCreditBytes 0 'no double count shared memory'
+$hc.Name='fixture:32b-q2_K';$hc.Digest='b'*64;$hc.SizeBytes=11GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $hc $hw 1GB).Status 'PENDING' 'Q2 independently fits without Q4'
+$hw.AvailableRamBytes=10GB
+Assert-Equal (Get-AdaptiveHardwareAdmission $hc $hw 1GB).Status 'RAM_ADMISSION_DEFERRED' 'temporarily low RAM distinct from incompatible hardware'
+$hw.AvailableRamBytes=16GB;$hw.DedicatedShared=$false;$hc.SizeBytes=18GB;$hc.DedicatedOffloadVerified=$false
+Assert-Equal (Get-AdaptiveHardwareAdmission $hc $hw 1GB).DedicatedCreditBytes 0 'no unverified offload credit'
+$hc.DedicatedOffloadVerified=$true
+Assert-Equal (Get-AdaptiveHardwareAdmission $hc $hw 1GB).DedicatedCreditBytes 8GB 'only verified dedicated memory credited'

@@ -35,7 +35,7 @@ function ConvertFrom-AdaptiveRegistryManifest {
     [ordered]@{Digest=$hash;SizeBytes=$size;HasLocalWeightLayer=($modelLayers -gt 0);ConfigDigest=(ConvertTo-AdaptiveDigest $m.config.digest);ConfigBytes=[long]$m.config.size;LicenseDigests=@($licenses|Sort-Object -Unique);Descriptors=$descriptors.ToArray();Source='registry-manifest-v2';TextGeneration=$null;Locality='UNVERIFIED'}
 }
 function Get-AdaptiveRegistryManifest {
-    param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)][string]$Tag,[datetime]$Deadline=([datetime]::UtcNow.AddSeconds(30)),[switch]$IncludeRaw)
+    param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)][string]$Tag,[datetime]$Deadline=([datetime]::UtcNow.AddSeconds(30)),[switch]$IncludeRaw,$Telemetry)
     if ($Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Tag -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*$') {throw 'Invalid official library identity.'}
     $seconds=[math]::Min(30,($Deadline-[datetime]::UtcNow).TotalSeconds)
     if ($seconds -le 0) {throw 'Metadata deadline reached.'}
@@ -48,6 +48,7 @@ function Get-AdaptiveRegistryManifest {
     try {
         $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.docker.distribution.manifest.v2+json')
         $url="https://registry.ollama.ai/v2/library/$Family/manifests/$Tag"
+        if($Telemetry){$Telemetry.Requests.Add(1)}
         $response=$client.GetAsync($url,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token).GetAwaiter().GetResult()
         $null=$response.EnsureSuccessStatusCode()
         if ($response.Content.Headers.ContentLength -gt 2MB) {throw 'Manifest exceeds metadata budget.'}
@@ -55,6 +56,7 @@ function Get-AdaptiveRegistryManifest {
         $memory=[IO.MemoryStream]::new()
         $buffer=[byte[]]::new(8192)
         while (($n=$stream.ReadAsync($buffer,0,$buffer.Length,$cts.Token).GetAwaiter().GetResult()) -gt 0) {
+            if($Telemetry){$Telemetry.BodyBytes.Add([long]$n)}
             if ($memory.Length+$n -gt 2MB) {throw 'Manifest exceeds metadata budget.'}
             $memory.Write($buffer,0,$n)
         }

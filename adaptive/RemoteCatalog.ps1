@@ -135,9 +135,9 @@ function Test-AdaptiveExactBlobRange {
 }
 function Get-AdaptiveRegistryMetadataBlob {
     param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)]$Descriptor,
-        [Parameter(Mandatory)][datetime]$Deadline)
+        [Parameter(Mandatory)][datetime]$Deadline,$Telemetry)
     try{
-        $bytes=Get-AdaptiveRegistryMetadataBlobCore $Family $Descriptor $Deadline
+        $bytes=Get-AdaptiveRegistryMetadataBlobCore $Family $Descriptor $Deadline -Telemetry $Telemetry
         return ,$bytes
     }catch{
         $first=$_.Exception
@@ -148,14 +148,15 @@ function Get-AdaptiveRegistryMetadataBlob {
         # must describe the entire object, and hash/length still must match.
         $first.Data['ExactRangeAttempted']=$true
         try{
-            $bytes=Get-AdaptiveRegistryMetadataBlobCore $Family $Descriptor $Deadline -ExactRange
+            if($Telemetry){$Telemetry.Retries.Add(1)}
+            $bytes=Get-AdaptiveRegistryMetadataBlobCore $Family $Descriptor $Deadline -ExactRange -Telemetry $Telemetry
             return ,$bytes
         }catch{throw $first}
     }
 }
 function Get-AdaptiveRegistryMetadataBlobCore {
     param([Parameter(Mandatory)][string]$Family,[Parameter(Mandatory)]$Descriptor,
-        [Parameter(Mandatory)][datetime]$Deadline,[switch]$ExactRange)
+        [Parameter(Mandatory)][datetime]$Deadline,[switch]$ExactRange,$Telemetry)
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
     if (!$digest -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or $Descriptor.MediaType -cnotin @('application/vnd.docker.container.image.v1+json','application/vnd.ollama.image.license') -or
         $Descriptor.Bytes -le 0 -or $Descriptor.Bytes -gt 256KB) {throw 'METADATA: unsupported or oversized blob descriptor.'}
@@ -173,6 +174,7 @@ function Get-AdaptiveRegistryMetadataBlobCore {
     try {
         for ($hop=0;$hop -lt 2;$hop++) {
             if (!(Test-AdaptiveRegistryBlobUri $uri $digest)) {throw 'METADATA: redirect outside exact blob allowlist.'}
+            if($Telemetry){$Telemetry.Requests.Add(1)}
             $response=$client.GetAsync($uri,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token).GetAwaiter().GetResult()
             if ([int]$response.StatusCode -in @(301,302,303,307,308)) {
                 $location=$response.Headers.Location
@@ -206,6 +208,7 @@ function Get-AdaptiveRegistryMetadataBlobCore {
             $readCount=[int][math]::Min([long]$buffer.Length,($readLimit-$memory.Length+1))
             $n=$stream.ReadAsync($buffer,0,$readCount,$cts.Token).GetAwaiter().GetResult()
             if($n -eq 0){break}
+            if($Telemetry){$Telemetry.BodyBytes.Add([long]$n)}
             if($memory.Length+$n -gt $readLimit){
                 $failure=New-AdaptiveBlobLengthException 'RESPONSE_LIMIT_EXCEEDED' 'METADATA: blob exceeds descriptor size.' $Descriptor.Bytes ($memory.Length+$n)
                 $failure.Data['ReadLimitBytes']=$readLimit
@@ -311,7 +314,7 @@ function Get-AdaptiveCachedMetadataBlob {
     return ,$bytes
 }
 function Get-AdaptiveMetadataWindow {
-    param($Requests,[datetime]$Deadline,[int]$ThrottleLimit,$Cache)
+    param($Requests,[datetime]$Deadline,[int]$ThrottleLimit,$Cache,$NetworkTelemetry)
     $resolved=@{};$network=[Collections.Generic.List[object]]::new()
     foreach($request in $Requests){
         if($Deadline -le [datetime]::UtcNow){break}
@@ -328,10 +331,10 @@ function Get-AdaptiveMetadataWindow {
     $moduleRoot=$PSScriptRoot
     $results=@($network.ToArray()|ForEach-Object -Parallel {
         $ErrorActionPreference='Stop'
-        $root=$using:moduleRoot;$until=$using:Deadline;$request=$_
+        $root=$using:moduleRoot;$until=$using:Deadline;$request=$_;$telemetry=$using:NetworkTelemetry
         try{
             foreach($module in @('Metadata','Checkpoint','RemoteCatalog')){. (Join-Path $root "$module.ps1")}
-            $bytes=Get-AdaptiveRegistryMetadataBlob $request.Family $request.Descriptor $until
+            $bytes=Get-AdaptiveRegistryMetadataBlob $request.Family $request.Descriptor $until -Telemetry $telemetry
             [ordered]@{Descriptor=$request.Descriptor;Bytes=$bytes}
         }catch{[ordered]@{Descriptor=$request.Descriptor;Bytes=$null}}
     } -ThrottleLimit $ThrottleLimit)
@@ -472,9 +475,9 @@ function Get-AdaptiveAutomaticRemoteCatalog {
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,100000)][int]$MaximumManifests=250,
-        [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until},
-        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
-        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts,[switch]$CompleteInventory)
+        [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -Telemetry $NetworkTelemetry},
+        [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until -Telemetry $NetworkTelemetry},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts,[switch]$CompleteInventory,$NetworkTelemetry)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -553,10 +556,10 @@ function Get-AdaptiveRemoteCatalog {
                 $ErrorActionPreference='Stop'
                 $root=$using:moduleRoot
                 $until=$using:Deadline
-                $item=$_
+                $item=$_;$telemetry=$using:NetworkTelemetry
                 try{
                     . (Join-Path $root 'Metadata.ps1')
-                    $manifest=Get-AdaptiveRegistryManifest $item.Family $item.Tag $until
+                    $manifest=Get-AdaptiveRegistryManifest $item.Family $item.Tag $until -Telemetry $telemetry
                     [ordered]@{Name=$item.Name;Manifest=$manifest;ErrorType=$null;ErrorHash=$null}
                 }catch{
                     [ordered]@{Name=$item.Name;Manifest=$null;ErrorType=$_.Exception.GetType().FullName;ErrorHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))).ToLowerInvariant()}
@@ -575,7 +578,7 @@ function Get-AdaptiveRemoteCatalog {
                 $blobRequests[$m.ConfigDigest]=[ordered]@{Family=$item.Family;Descriptor=$d}
             }
             $phaseClock.Restart()
-            $windowConfigs=Get-AdaptiveMetadataWindow $blobRequests.Values $Deadline $ThrottleLimit $persistentCache
+            $windowConfigs=Get-AdaptiveMetadataWindow $blobRequests.Values $Deadline $ThrottleLimit $persistentCache $NetworkTelemetry
             $configElapsed+=$phaseClock.Elapsed.TotalSeconds
             foreach($digest in $windowConfigs.Keys){
                 $bytes=$windowConfigs[$digest]
@@ -604,7 +607,7 @@ function Get-AdaptiveRemoteCatalog {
                 }
             }
             $phaseClock.Restart()
-            $windowLicenses=Get-AdaptiveMetadataWindow $licenseRequests.Values $Deadline $ThrottleLimit $persistentCache
+            $windowLicenses=Get-AdaptiveMetadataWindow $licenseRequests.Values $Deadline $ThrottleLimit $persistentCache $NetworkTelemetry
             $licenseElapsed+=$phaseClock.Elapsed.TotalSeconds
             $licensePrefetches+=$windowLicenses.Count
         }

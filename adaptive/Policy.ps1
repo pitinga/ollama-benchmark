@@ -201,6 +201,28 @@ function Get-AdaptiveModelSelectionDecision {
 # Owner-approved personal/local/free-use policy. Only reviewed exact license
 # digests may be added here. No actual restrictive digest has been verified
 # against the intended use yet. Do not populate this table from keywords.
+
+# Narrow publisher-reviewed Qwen2.5-Instruct size ladder. The pinned
+# publisher document explicitly identifies all listed sizes as Instruct.
+# This is comparable-branch evidence, NOT original-weight equivalence.
+function Get-AdaptiveDocumentedComparableBranch {
+    param($Candidate,$Review)
+    $e=$Candidate.SelectionEvidence
+    if($e.Method -cne 'PUBLISHER_DOCUMENTED_REGISTRY_V1' -or $e.PublicationDocumentId -cne 'QWEN25_OLLAMA_DOCUMENTATION' -or
+        $Candidate.Family -cne 'qwen2.5' -or $e.DocumentedTag -cnotmatch '^qwen2\.5:(0\.5|1\.5|3|7|14|32|72)b$' -or
+        $Review.ManifestDigest -cne $Candidate.Digest -or $Review.GeometryVerified -ne $true -or
+        $Review.Geometry.Architecture -cne 'qwen2' -or $Review.Geometry.MemoryGeometry.ExpertGeometry -or
+        $Review.Geometry.MemoryGeometry.HybridGeometry -or $Review.ExternalDraft -or $Candidate.DraftConfig -or
+        $Candidate.Quantization -cnotin @('Q2_K','Q3_K_M','Q4_K_M') -or
+        (Get-AdaptiveModelSelectionDecision $Candidate).Status -cne 'SELECTION_CANDIDATE'){return}
+    $size=[double]$Candidate.ParametersB
+    if(![double]::IsFinite($size) -or $size -le 0){return}
+    [ordered]@{Method='PUBLISHER_DOCUMENTED_COMPARABLE_BRANCH_V1';ManifestDigest=$Candidate.Digest
+        Family='qwen2.5';ParametersB=$Candidate.ParametersB;Quantization=$Candidate.Quantization
+        Release='2.5';Architecture='qwen2';ModelKind='dense';Tuning='instruct';BackendProfile='PRIVATE_ADAPTIVE_DUAL_CACHE_V1'
+        SourceRevision=$e.SourceRevision;SourceSha256=$e.SourceSha256;SourceReviewed=$true}
+}
+
 function Get-AdaptiveLicenseRestrictionRules {
     [ordered]@{}
 }

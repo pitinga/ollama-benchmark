@@ -263,7 +263,7 @@ function Get-AdaptiveContextBufferEstimate {
             $g.AttentionBlocks+$g.RecurrentBlocks -ne $blocks -or $g.RecurrentStateBytes -le 0 -or $g.RecurrentStateBytes -gt 10TB -or
             $g.ObservedAttentionBlocks -lt 1 -or $g.OtherBlocks -lt 0 -or $g.ObservedAttentionBlocks+$g.OtherBlocks -ne $g.AttentionBlocks){return}
         $attentionBlocks=$g.AttentionBlocks;$recurrentBytes=[long]$g.RecurrentStateBytes
-    } elseif ($arch -cnotin @('llama','qwen2','qwen3','qwen3moe','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
+    } elseif ($arch -cnotin @('llama','qwen2','qwen3','qwen3moe','gemma','gemma2','gemma3','mistral','phi3','phi4','granite')) {return}
     if ($arch -cin @('qwen3moe','qwen35moe')) {
         $e=$Candidate.ExpertGeometry
         if ($e.ExpertCount -lt 2 -or $e.ExpertsUsed -lt 1 -or $e.ExpertsUsed -gt $e.ExpertCount) {return}

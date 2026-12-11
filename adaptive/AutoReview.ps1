@@ -143,22 +143,32 @@ function Get-AdaptiveRegistryGgufPrefix {
     }
 }
 function Get-AdaptiveRemoteGgufGeometry {
-    param([byte[]]$Prefix,$Candidate)
+    param([byte[]]$Prefix,$Candidate,[Collections.IDictionary]$Diagnostic)
+    if($null -ne $Diagnostic){$Diagnostic.Reason='GGUF_PARSE_PENDING'}
     if (!('AdaptiveBenchmark.GgufPrefix' -as [type])){Add-Type -Path (Join-Path $PSScriptRoot 'GgufPrefix.cs')}
     $info=[AdaptiveBenchmark.GgufPrefix]::Parse($Prefix)
     $arch=$info['general.architecture']
-    if ($arch -isnot [string] -or $arch -cnotmatch '^[a-z0-9_]+$'){return}
+    if ($arch -isnot [string] -or $arch -cnotmatch '^[a-z0-9_]+$'){
+        if($null -ne $Diagnostic){$Diagnostic.Reason='ARCHITECTURE_MISSING_OR_INVALID'};return
+    }
+    if($null -ne $Diagnostic){$Diagnostic.Architecture=$arch}
     # llama.cpp GGUF file-type IDs (not tensor quantization IDs).
     $type=@{Q4_K_M=15;Q3_K_M=12;Q2_K=10;Q5_K_M=17}
-    if (!$type.ContainsKey($Candidate.Quantization) -or $info['general.file_type'] -ne $type[$Candidate.Quantization]){return}
+    if (!$type.ContainsKey($Candidate.Quantization) -or $info['general.file_type'] -ne $type[$Candidate.Quantization]){
+        if($null -ne $Diagnostic){$Diagnostic.Reason='FILE_TYPE_MISMATCH';$Diagnostic.FileType=$info['general.file_type']};return
+    }
     $ctx=Get-AdaptiveGeometryInteger $info["$arch.context_length"] 2048 2147483647
     $blocks=Get-AdaptiveGeometryInteger $info["$arch.block_count"] 1 1024
-    if (!$ctx -or !$blocks){return}
+    if (!$ctx -or !$blocks){
+        if($null -ne $Diagnostic){$Diagnostic.Reason='CONTEXT_OR_BLOCK_COUNT_INVALID';$Diagnostic.MissingOrInvalid=@(if(!$ctx){"$arch.context_length"};if(!$blocks){"$arch.block_count"})};return
+    }
     $row=[ordered]@{Architecture=$arch;SizeBytes=$Candidate.SizeBytes;Blocks=$blocks
         KvHeads=(Get-AdaptiveLayerDimension $info["$arch.attention.head_count_kv"] $blocks)
         KeyLength=(Get-AdaptiveLayerDimension $info["$arch.attention.key_length"] $blocks)
         ValueLength=(Get-AdaptiveLayerDimension $info["$arch.attention.value_length"] $blocks)}
-    $headDimension=Get-AdaptiveHeadDimensionFallback $info $arch $blocks
+    # Gemma v1 can use a head dimension distinct from embedding/head_count.
+    # Require its explicit GGUF key/value dimensions; never guess them.
+    $headDimension=if($arch -cne 'gemma'){Get-AdaptiveHeadDimensionFallback $info $arch $blocks}
     if ($headDimension){
         if (!$info.ContainsKey("$arch.attention.key_length")){$row.KeyLength=$headDimension}
         if (!$info.ContainsKey("$arch.attention.value_length")){$row.ValueLength=$headDimension}
@@ -166,7 +176,13 @@ function Get-AdaptiveRemoteGgufGeometry {
     $row.HybridGeometry=Get-AdaptiveHybridGeometry $info $arch
     $row.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
     $estimate=Get-AdaptiveContextBufferEstimate $row 2048
-    if (!$estimate){return}
+    if (!$estimate){
+        if($null -ne $Diagnostic){
+            $Diagnostic.Reason='CONTEXT_BUFFER_ESTIMATE_UNSUPPORTED'
+            $Diagnostic.MissingOrInvalid=@(foreach($field in @('KvHeads','KeyLength','ValueLength')){if(!$row[$field]){$field}})
+        };return
+    }
+    if($null -ne $Diagnostic){$Diagnostic.Reason='VERIFIED'}
     $comparison=$null
     try{$comparison=[AdaptiveBenchmark.GgufPrefix]::Compare($Prefix)}catch{
         # Metadata can fit while the complete tensor directory does not.
@@ -452,7 +468,8 @@ function New-AdaptiveAutomaticReviews {
             $prefix=& $PrefixFetcher $item.Family $model[0] $Deadline $guard
             if ($prefix -isnot [byte[]] -or $prefix.Length -ne $charge){throw 'REVIEW: prefix length mismatch.'}
             $reviewPhase='GGUF_GEOMETRY'
-            $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $item
+            $row.GeometryDiagnostic=[ordered]@{}
+            $geometry=Get-AdaptiveRemoteGgufGeometry $prefix $item $row.GeometryDiagnostic
             if (!$geometry){$row.Status='GEOMETRY_REVIEW_REQUIRED';$row.ReviewIssue='GGUF_GEOMETRY_UNVERIFIED';continue}
             $row.ContextBufferBytes=$geometry.ContextBufferBytes;$row.Architecture=$geometry.Architecture
             $row.RequiredRamBytes=$item.SizeBytes+$geometry.ContextBufferBytes+$row.ReserveBytes
@@ -464,6 +481,8 @@ function New-AdaptiveAutomaticReviews {
                 GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
                 Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair}
             if ($capabilityPending){$approved.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$approved.ConfigDigest=$item.ConfigDigest}
+            $branch=Get-AdaptiveDocumentedComparableBranch $item $approved
+            if($branch){$approved.BranchEvidence=$branch;$approved.BranchEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $branch)}
             $reviews.Add($approved)
             $row.Status=if($item.Quantization -ceq 'Q5_K_M'){'AUTO_REVIEWED_WAITING_Q4_EVIDENCE'}else{'AUTO_REVIEWED'}
         } catch {$row.Status='REMOTE_METADATA_REQUIRED';$row.ReviewIssue='REVIEW_'+$reviewPhase+'_FAILED';$row.ErrorType=$_.Exception.GetType().FullName;$row.ErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))} finally {

@@ -9,7 +9,7 @@ function Get-AdaptivePrivateReviewedBranch {
     $review=$Node.Review;$e=$review.BranchEvidence
     if (!$e -or $review.BranchEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $review.BranchEvidenceSha256 -or
-        $e.Method -cne 'EXPLICIT_REVIEWED_COMPARABLE_BRANCH_V1' -or
+        $e.Method -cnotin @('EXPLICIT_REVIEWED_COMPARABLE_BRANCH_V1','PUBLISHER_DOCUMENTED_COMPARABLE_BRANCH_V1') -or
         $e.ManifestDigest -cne $Node.Digest -or $review.ManifestDigest -cne $Node.Digest -or
         $e.Family -cne $Node.Family -or $e.Quantization -cne $Node.Quantization -or
         $e.ParametersB -ne $Node.ParametersB -or $e.Architecture -cne $review.Geometry.Architecture -or
@@ -18,6 +18,10 @@ function Get-AdaptivePrivateReviewedBranch {
         $e.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $e.SourceReviewed -ne $true -or
         $review.ExternalDraft -or $Node.Candidate.DraftConfig -or $Node.Quantization -cnotin @('Q2_K','Q3_K_M','Q4_K_M')){
         return
+    }
+    if($e.Method -ceq 'PUBLISHER_DOCUMENTED_COMPARABLE_BRANCH_V1'){
+        $expected=Get-AdaptiveDocumentedComparableBranch $Node.Candidate $review
+        if(!$expected -or (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $expected)) -cne $review.BranchEvidenceSha256){return}
     }
     # An explicit reviewed source, not merely a self-declared GGUF revision.
     # The source content is supplied/reviewed externally; no automatic

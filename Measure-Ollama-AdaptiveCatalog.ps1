@@ -17,8 +17,11 @@ $sample=@($discovery.Candidates|Where-Object {$_.Name -notmatch '(?i)(:cloud$|-c
 if(!$sample.Count){throw 'MEASURE: empty sample.'}
 $discovery.Candidates=$sample
 $proc=Get-Process -Id $PID;$before=$proc.TotalProcessorTime.TotalSeconds
+# Count actual HTTP response payload bytes read (not TLS/header overhead).
+# Shared bags are thread-safe; only this isolated measurement enables them.
+$telemetry=@{BodyBytes=[Collections.Concurrent.ConcurrentBag[long]]::new();Requests=[Collections.Concurrent.ConcurrentBag[int]]::new();Retries=[Collections.Concurrent.ConcurrentBag[int]]::new()}
 $clock=[Diagnostics.Stopwatch]::StartNew()
-$catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddSeconds($Seconds)) $sample.Count -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -CompleteInventory
+$catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddSeconds($Seconds)) $sample.Count -ThrottleLimit $ThrottleLimit -AllowCapabilityPreflight -CompleteInventory -NetworkTelemetry $telemetry
 $clock.Stop()
 $proc=Get-Process -Id $PID
 $rows=@(foreach($row in $catalog.Candidates){
@@ -28,7 +31,8 @@ $record=[ordered]@{Schema=1;Method='LIVE_FROZEN_SAMPLE_V1';DiscoverySha256=$Disc
     PowerShellVersion=$PSVersionTable.PSVersion.ToString();Observed=$sample.Count;ManifestAttempts=$catalog.ManifestAttempts;Resolved=@(Get-AdaptiveResolvedSweepNames $catalog).Count
     WallSeconds=$clock.Elapsed.TotalSeconds;CpuSeconds=$proc.TotalProcessorTime.TotalSeconds-$before
     ProcessPeakWorkingSetBytes=$proc.PeakWorkingSet64;ConfigCacheHits=$catalog.ConfigCacheHits
-    StageSeconds=$catalog.ParallelStages;NetworkRetryCount=$null;NetworkBytes=$null
+    StageSeconds=$catalog.ParallelStages;NetworkRetryCount=$telemetry.Retries.Count;NetworkBytes=[long](($telemetry.BodyBytes.ToArray()|Measure-Object -Sum).Sum)
+    NetworkRequestCount=$telemetry.Requests.Count;NetworkMeasurementScope='HTTP_METADATA_BODY_BYTES_AND_EXACT_RANGE_RETRIES_NO_TRANSPORT_OVERHEAD'
     RowIdentitySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $rows));Rows=$rows}
 $path=Assert-AdaptiveStagePath $OutputPath -MayNotExist
 if([IO.File]::Exists($path)){throw 'MEASURE: refusing to replace measurement.'}
