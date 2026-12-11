@@ -42,11 +42,20 @@ function Get-AdaptiveScreenDecision {
     [ordered]@{Status=$status;Prune=$prune;QualityEligible=$false;WinnerId=$winner.Id;MinimumRate=$winner.Decision.MinimumRate;MaximumRate=$winner.Decision.MaximumRate;AllRequiredConfirmed=(!$incomplete);Configurations=$rows}
 }
 function Get-AdaptiveNextCandidate {
-    param([object[]]$Candidates=@(),[object[]]$FamilyHistory=@())
+    param([object[]]$Candidates=@(),[object[]]$FamilyHistory=@(),[string]$PreferredInitialDeveloper)
     # Fairness: least recently served family, then smallest comparable size.
     # Unknown metadata is not treated as evidence for inherited pruning.
     $eligible=@($Candidates | Where-Object {$_.Status -ceq 'PENDING'})
     if (!$eligible.Count) {return}
+    # Owner priority applies once, at the start of a fresh queue, only
+    # to verified selection decisions. Then ordinary family fairness
+    # resumes. No family or candidate is removed from the queue.
+    if(!$FamilyHistory.Count -and $PreferredInitialDeveloper){
+        $preferred=@($eligible|Where-Object {$_.SelectionDecision.Status -ceq 'SELECTION_CANDIDATE' -and
+            $_.SelectionDecision.ActualDeveloper -ceq $PreferredInitialDeveloper -and
+            $_.SelectionDecision.Confidence -cne 'TEMPORARY_NAME_ONLY_NOT_WEIGHT_PROOF'})
+        if($preferred.Count){$eligible=$preferred}
+    }
     $byFamily=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach($member in $eligible){
         $family=[string]$member.Family

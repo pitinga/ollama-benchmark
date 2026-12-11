@@ -440,8 +440,18 @@ function Get-AdaptiveKnownBootstrapReview {
         Source='https://ollama.com/library/smollm2:135m-instruct-q2_K';CompletionReviewed=$true}
 }
 function Get-AdaptiveDiscoveryPriority {
-    param($Item,$BootstrapReview,[Collections.Generic.HashSet[string]]$PriorAttempts)
-    if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name -and (!$PriorAttempts -or !$PriorAttempts.Contains([string]$Item.Name))){return -1.0}
+    param($Item,$BootstrapReview,[Collections.Generic.HashSet[string]]$PriorAttempts,[switch]$PreferDocumentedDefaults)
+    $unattempted=(!$PriorAttempts -or !$PriorAttempts.Contains([string]$Item.Name))
+    if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name -and $unattempted){return -1.0}
+    # Scheduling hint only: prioritize observed size-only tags in the two
+    # already reviewed publisher-documentation families. Their default
+    # manifests can be bound to the publisher receipts, unlike base/Q2
+    # aliases. All other families/tags remain eligible for collection.
+    if($PreferDocumentedDefaults -and $unattempted -and $Item.Family -cin @('qwen2.5','qwen3') -and
+        $Item.Name -ceq "$($Item.Family):$($Item.Tag)" -and $Item.Tag -cmatch '^[0-9]+(?:\.[0-9]+)?b$'){
+        $hint=Get-AdaptiveParameterBillions $Item.Tag
+        if($hint -gt 0){return (-0.9+[math]::Min(0.8,[double]$hint/1000.0))}
+    }
     $rank=100002.0
     $sizeMatch=[regex]::Match([string]$Item.Tag,'(?i)(?:^|[-_])(?<number>[0-9]+(?:\.[0-9]+)?)(?<unit>[mb])(?:[-_]|$)')
     [double]$n=0.0
@@ -469,7 +479,7 @@ function Get-AdaptiveAutomaticRemoteCatalog {
     # source evidence. Unknowns stay visible but cannot enter GGUF review.
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
     $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(40.0,[math]::Max(0.0,$remaining/4)))
-    $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory
+    $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory -PreferDocumentedDefaults
     Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry
 }
 function Get-AdaptiveRemoteCatalog {
@@ -477,7 +487,7 @@ function Get-AdaptiveRemoteCatalog {
         [Parameter(Mandatory)][datetime]$Deadline,[ValidateRange(1,100000)][int]$MaximumManifests=250,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -Telemetry $NetworkTelemetry},
         [scriptblock]$BlobFetcher={param($family,$descriptor,$until) Get-AdaptiveRegistryMetadataBlob $family $descriptor $until -Telemetry $NetworkTelemetry},$LegacyCompletionReview,[string[]]$PriorAttemptedNames,[switch]$AllowCapabilityPreflight,[switch]$SkipPriorAttempted,
-        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts,[switch]$CompleteInventory,$NetworkTelemetry)
+        [ValidateRange(1,64)][int]$ThrottleLimit=16,[string]$MetadataCacheDirectory,[Collections.IDictionary]$PriorSweepAttempts,[switch]$CompleteInventory,$NetworkTelemetry,[switch]$PreferDocumentedDefaults)
     if ($Discovery.SchemaVersion -ne 1 -or $Discovery.Method -cne 'official-html-links-v1') {throw 'CATALOG: incompatible discovery.'}
     $rows=[Collections.Generic.List[object]]::new()
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -494,10 +504,10 @@ function Get-AdaptiveRemoteCatalog {
     $families=@($byFamily.Keys|Sort-Object)
     $roundCount=0
     foreach($family in $families) {
-        $byFamily[$family]=@($byFamily[$family].ToArray()|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $_ $LegacyCompletionReview $priorAttemptSet}},@{Expression={$_.Tag}})
+        $byFamily[$family]=@($byFamily[$family].ToArray()|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $_ $LegacyCompletionReview $priorAttemptSet -PreferDocumentedDefaults:$PreferDocumentedDefaults}},@{Expression={$_.Tag}})
         $roundCount=[math]::Max($roundCount,$byFamily[$family].Count)
     }
-    $families=@($families|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $byFamily[$_][0] $LegacyCompletionReview $priorAttemptSet}},@{Expression={$_}})
+    $families=@($families|Sort-Object @{Expression={Get-AdaptiveDiscoveryPriority $byFamily[$_][0] $LegacyCompletionReview $priorAttemptSet -PreferDocumentedDefaults:$PreferDocumentedDefaults}},@{Expression={$_}})
     Write-Host ("[{0:HH:mm:ss}] [METADATA] {1} tags; manifest budget: {2}" -f (Get-Date),$Discovery.Candidates.Count,$MaximumManifests)
     # Preserve every discovered row, including metadata not attempted.
     $started=[datetime]::UtcNow

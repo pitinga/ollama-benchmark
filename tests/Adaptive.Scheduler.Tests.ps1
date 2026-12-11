@@ -109,3 +109,15 @@ foreach($denial in @('HARDWARE_INELIGIBLE','DISK_ADMISSION_DEFERRED','METADATA_R
     Assert-Equal $retry.Status $denial 'non-RAM admission unchanged'
 }
 Write-Host "$script:Checks hardware and scheduler assertions passed."
+
+$preferredNodes=@(
+    [ordered]@{Name='smollm2:135m';Family='smollm2';ParametersB=0.135;Status='PENDING'},
+    [ordered]@{Name='qwen2.5:1.5b';Family='qwen2.5';ParametersB=1.5;Status='PENDING';SelectionDecision=@{Status='SELECTION_CANDIDATE';ActualDeveloper='Alibaba / Qwen';Confidence='PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION'}},
+    [ordered]@{Name='qwen2.5:0.5b';Family='qwen2.5';ParametersB=0.5;Status='PENDING';SelectionDecision=@{Status='SELECTION_CANDIDATE';ActualDeveloper='Alibaba / Qwen';Confidence='PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION'}}
+)
+Assert-Equal (Get-AdaptiveNextCandidate $preferredNodes -PreferredInitialDeveloper 'Alibaba / Qwen').Name 'qwen2.5:0.5b' 'owner first verified Qwen priority, ascending size'
+Assert-Equal (Get-AdaptiveNextCandidate $preferredNodes @('qwen2.5') -PreferredInitialDeveloper 'Alibaba / Qwen').Name 'smollm2:135m' 'fairness resumes after first attempt'
+Assert-Equal (Get-AdaptiveNextCandidate $preferredNodes).Name 'smollm2:135m' 'default scheduler unchanged'
+$preferredNodes[1].SelectionDecision.Confidence='TEMPORARY_NAME_ONLY_NOT_WEIGHT_PROOF'
+$preferredNodes[2].SelectionDecision.Status='SELECTION_REVIEW_REQUIRED'
+Assert-Equal (Get-AdaptiveNextCandidate $preferredNodes -PreferredInitialDeveloper 'Alibaba / Qwen').Name 'smollm2:135m' 'no priority on unverified or temporary source'

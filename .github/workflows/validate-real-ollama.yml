@@ -173,6 +173,7 @@ jobs:
           }
           $cpuMemory=[Collections.Generic.List[object]]::new()
           $validSamples=0
+          $validByManifest=@{}
           foreach($profile in $profiles){
             $summary=Join-Path $root "$($profile.Campaign)/performance-summary-$($profile.SummarySha256).json"
             if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
@@ -190,7 +191,9 @@ jobs:
                   MarginOverRunnerBytes=([long]$observation.EstimatedWorkloadRamBytes-[long]$observation.RunnerAllocationBytes)
                 })
               }
-              $validSamples+=@($record.Measurement.Samples|Where-Object {$_.Status -ceq 'OK' -and $_.OutputTokens -gt 0 -and $_.Rate -gt 0}).Count
+              $valid=@($record.Measurement.Samples|Where-Object {$_.Status -ceq 'OK' -and $_.OutputTokens -gt 0 -and $_.Rate -gt 0}).Count
+              $validSamples+=$valid
+              if($valid){$validByManifest[$record.Identity.Digest]=[int]$validByManifest[$record.Identity.Digest]+$valid}
             }
           }
           $cpuMemory.ToArray()|ConvertTo-Json -AsArray -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-cpu-memory.json')
@@ -198,6 +201,14 @@ jobs:
             throw 'E2E: missing CPU memory evidence or workload estimate below measured runner allocation.'
           }
           if (!$validSamples){throw 'E2E: zero valid measured samples.'}
+          $measuredModels=@(foreach($row in $queue.Candidates){
+            if($row.Digest -and $validByManifest[$row.Digest] -gt 0 -and @($row.Profiles).Count){
+              [ordered]@{Name=$row.Name;Digest=$row.Digest;Developer=$row.SelectionDecision.ActualDeveloper;Confidence=$row.SelectionDecision.Confidence;Status=$row.Status;Profiles=@($row.Profiles).Count;ValidSamples=$validByManifest[$row.Digest]}
+            }
+          })
+          $qwenMeasured=@($measuredModels|Where-Object {$_.Developer -ceq 'Alibaba / Qwen' -and $_.Confidence -cin @('PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION','FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT')})
+          [ordered]@{Commit=$env:GITHUB_SHA;Queue=$queue.Queue;Scope='HOSTED_WINDOWS_ONLY';Models=$measuredModels;BranchInventory=$queue.BranchInventory;QwenMeasured=$qwenMeasured;Pruned=@($queue.Candidates|Where-Object {$_.Status -ceq 'SKIPPED_ANCESTOR_BELOW_FLOOR'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;BranchPrune=$_.BranchPrune;BranchPruneSha256=$_.BranchPruneSha256}})}|ConvertTo-Json -Depth 12|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-model-evidence.json')
+          if(!$qwenMeasured.Count){throw 'CAT-09: no Qwen with verified publication/source and actual valid measured profile.'}
           $logs=@(Get-ChildItem -LiteralPath (Join-Path $root 'operational-logs') -Filter '*.jsonl' -File)
           if ($logs.Count -ne 1){throw 'E2E: expected one durable session log.'}
           $events=@(Get-Content -LiteralPath $logs[0].FullName|ForEach-Object {ConvertFrom-Json -InputObject $_ -AsHashtable})
@@ -253,6 +264,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-phase4.json
             ${{ runner.temp }}/portable-operational.jsonl
             ${{ runner.temp }}/portable-cpu-memory.json
+            ${{ runner.temp }}/portable-model-evidence.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn

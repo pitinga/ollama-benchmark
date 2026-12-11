@@ -397,7 +397,7 @@ function Invoke-AdaptivePrivateQueue {
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
         [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional,
-        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning,[scriptblock]$BeforeAttempt)
+        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning,[scriptblock]$BeforeAttempt,[string]$PreferredInitialDeveloper)
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
     if($ApplyBranchPruning){$null=& $ApplyBranchPruning $Nodes}
@@ -419,7 +419,7 @@ function Invoke-AdaptivePrivateQueue {
             $null=& $ResolveConditional $Nodes
             $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
         }
-        $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $FamilyHistory.ToArray()
+        $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $FamilyHistory.ToArray() -PreferredInitialDeveloper $PreferredInitialDeveloper
         if (!$node) {break}
         if($BeforeAttempt){$null=& $BeforeAttempt $node}
         $node.Attempted=$true;$node.EverAttempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)

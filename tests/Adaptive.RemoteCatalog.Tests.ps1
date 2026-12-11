@@ -434,3 +434,12 @@ try{
     Assert-Throws {Read-AdaptiveRemoteCatalog $secondPath (Get-AdaptiveSha256 $badBytes) '0.40.21'} 'tampered actual size receipt rejected even with new outer hash'
 }finally{if(Test-Path -LiteralPath $sizeRoot){Remove-Item -LiteralPath $sizeRoot -Recurse -Force}}
 Write-Host 'Digest-verified config size discrepancy controls passed.'
+
+# Priority is an opt-in automatic discovery hint, not admission or exclusion.
+$prior=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$qdefault=@{Name='qwen2.5:0.5b';Family='qwen2.5';Tag='0.5b'}
+$qbase=@{Name='qwen2.5:0.5b-base-q2_K';Family='qwen2.5';Tag='0.5b-base-q2_K'}
+Assert-Equal ((Get-AdaptiveDiscoveryPriority $qdefault $seed $prior -PreferDocumentedDefaults) -lt (Get-AdaptiveDiscoveryPriority $qbase $seed $prior -PreferDocumentedDefaults)) $true 'documented default ahead of base'
+Assert-Equal ((Get-AdaptiveDiscoveryPriority $qdefault $seed $prior) -gt (Get-AdaptiveDiscoveryPriority $qbase $seed $prior)) $true 'ordinary collection order unchanged'
+$null=$prior.Add($qdefault.Name)
+Assert-Equal ((Get-AdaptiveDiscoveryPriority $qdefault $seed $prior -PreferDocumentedDefaults) -gt (Get-AdaptiveDiscoveryPriority $qbase $seed $prior -PreferDocumentedDefaults)) $true 'previous attempts not reprioritized'

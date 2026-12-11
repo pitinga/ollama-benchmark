@@ -12,11 +12,11 @@ on:
         required: true
       resume_run_id:
         description: Prior classified artifact run (empty for fresh sweep)
-        default: '48831979394'
+        default: '48841831323'
         required: false
       resume_selection_sha256:
         description: Prior classified snapshot SHA-256 (empty for fresh sweep)
-        default: '09f4107db2727c71ca35780385731e4c1b16f14980f5ec9ab379edafb3cfadc8'
+        default: 'cc4d17ebe9cac38995d247d06c1dc635d748775a719dc3ecc852cdb2a5479f37'
         required: false
       compare_qwen_payload:
         description: Run bounded research comparison (about 5 GB download)
@@ -52,12 +52,12 @@ jobs:
           name: catalog-selection-evidence
           path: ${{ runner.temp }}/previous-selection
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.resume_run_id || '48831979394' }}
+          run-id: ${{ inputs.resume_run_id || '48841831323' }}
       - name: Verify accepted catalog and classify observed tags
         shell: pwsh
         env:
           CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
-          RESUME_SHA: ${{ github.event_name == 'push' && '09f4107db2727c71ca35780385731e4c1b16f14980f5ec9ab379edafb3cfadc8' || inputs.resume_selection_sha256 }}
+          RESUME_SHA: ${{ github.event_name == 'push' && 'cc4d17ebe9cac38995d247d06c1dc635d748775a719dc3ecc852cdb2a5479f37' || inputs.resume_selection_sha256 }}
         run: |
           $ErrorActionPreference='Stop'
           if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
@@ -170,15 +170,18 @@ jobs:
           $reviewable=@($catalog.Candidates|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED')
           if($reviewable.Count -ne $outcomeByName.Count -or @($reviewable|Where-Object {!$outcomeByName.ContainsKey($_.Name)}).Count){throw 'CAT-07: review coverage mismatch.'}
           $inventory=Get-AdaptivePrivateBranchInventory $queue
+          $aggregate=Get-AdaptiveAdmissionInventorySummary $allRows
+          if($aggregate.Observed -ne $receipt.ObservedTags -or $aggregate.FamilySummary.Count -ne @($catalog.FamilySummary).Count){throw 'CAT-07: aggregate coverage mismatch.'}
           $queueDocument=[ordered]@{Schema=1;Scope='ADMISSION_ONLY';Commit=$env:GITHUB_SHA;CatalogSha256=$inputs.Catalog.Sha256;ReviewSha256=$inputs.Review.Sha256
-            Observed=$allRows.Count;ReviewOutcomes=$outcomeByName.Count;BranchInventory=$inventory;QueueCounts=@($allRows|Group-Object QueueStatus|ForEach-Object {@{Status=$_.Name;Count=$_.Count}});Rows=$allRows}
+            Observed=$allRows.Count;ReviewOutcomes=$outcomeByName.Count;BranchInventory=$inventory;QueueCounts=$aggregate.QueueCounts;FamilySummary=$aggregate.FamilySummary;Rows=$allRows}
           $queuePath=Join-Path $env:RUNNER_TEMP 'selection-queue.json'
           $queueDocument|ConvertTo-Json -Depth 16|Set-Content -LiteralPath $queuePath -Encoding utf8
           $result.QueueSha256=(Get-FileHash -LiteralPath $queuePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $result.QueueRows=$allRows.Count
           $result.BranchInventory=$inventory
-          $qwenBranches=@($allRows|Where-Object {$_.Family -ceq 'qwen2.5' -and $_.QueueStatus -ceq 'PENDING' -and $_.BranchKey}|Group-Object BranchKey)
-          if(!@($qwenBranches|Where-Object {@($_.Group.ParametersB|Sort-Object -Unique).Count -ge 2}).Count){throw 'CAT-09: no actual comparable Qwen2.5 size branch.'}
+          $qwenBranches=@($allRows|Where-Object {$_.Family -ceq 'qwen2.5' -and $_.QueueStatus -ceq 'PENDING' -and $_.BranchKey}|Group-Object -Property {[string]$_['BranchKey']})
+          if(!@($qwenBranches|Where-Object {@($_.Group|ForEach-Object {$_['ParametersB']}|Sort-Object -Unique).Count -ge 2}).Count){throw 'CAT-09: no actual comparable Qwen2.5 size branch.'}
+          $aggregate.QueueCounts|ForEach-Object {[pscustomobject]$_}|Format-Table Status,Count -AutoSize|Out-Host
           Write-Host "CAT-07 queue rows: $($allRows.Count); CAT-09 verified branch candidates: $($inventory.VerifiedCandidates); verified branches: $($inventory.VerifiedBranches)"
           $result.ManifestAttempts=$reviews.ManifestAttempts
           $result.PrefixBytesCharged=$reviews.PrefixBytesCharged

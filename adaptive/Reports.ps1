@@ -1,6 +1,49 @@
 #requires -Version 7.2
 # Allowlisted report fields only. Never export prompts, answers, test contents,
 # raw errors, process identities, paths, host hashes or private model names.
+
+# Public catalog admission aggregate. Explicit dictionary access avoids
+# Group-Object's adapted-property behavior on ordered dictionaries.
+function Get-AdaptiveAdmissionStateCounts {
+    param([AllowEmptyCollection()][object[]]$Rows)
+    $counts=[ordered]@{}
+    foreach($row in $Rows){
+        $status=[string]$row['QueueStatus']
+        if($status -cnotmatch '^[A-Z][A-Z0-9_]{0,127}$'){throw 'CAT-07: missing or invalid queue state.'}
+        $counts[$status]=1+[int]$counts[$status]
+    }
+    foreach($status in @($counts.Keys|Sort-Object -CaseSensitive)){
+        [ordered]@{Status=$status;Count=$counts[$status]}
+    }
+}
+function Get-AdaptiveAdmissionInventorySummary {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
+    $families=@{}
+    $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($row in $Rows){
+        $family=[string]$row['Family'];$name=[string]$row['Name']
+        if($family -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or !$name.StartsWith("$($family):",[StringComparison]::Ordinal) -or !$names.Add($name)){throw 'CAT-07: invalid or duplicate inventory identity.'}
+        if(!$families.ContainsKey($family)){$families[$family]=[Collections.Generic.List[object]]::new()}
+        $families[$family].Add($row)
+    }
+    $overall=@(Get-AdaptiveAdmissionStateCounts $Rows)
+    $familyRows=@(foreach($family in @($families.Keys|Sort-Object -CaseSensitive)){
+        $members=$families[$family].ToArray()
+        [ordered]@{Family=$family;Observed=$members.Count;QueueCounts=@(Get-AdaptiveAdmissionStateCounts $members)}
+    })
+    # Independently reconcile both levels against the actual rows.
+    $totals=@{}
+    foreach($family in $familyRows){
+        $n=0
+        foreach($status in $family.QueueCounts){$n+=$status.Count;$totals[$status.Status]=[int]$totals[$status.Status]+$status.Count}
+        if($n -ne $family.Observed){throw 'CAT-07: family count mismatch.'}
+    }
+    $n=0
+    foreach($status in $overall){$n+=$status.Count;if($totals[$status.Status] -ne $status.Count){throw 'CAT-07: overall state count mismatch.'}}
+    if($n -ne $Rows.Count -or $totals.Count -ne $overall.Count){throw 'CAT-07: inventory count mismatch.'}
+    [ordered]@{Observed=$Rows.Count;QueueCounts=$overall;FamilySummary=$familyRows}
+}
+
 function Get-AdaptiveReportedNumber {
     param($Value,[switch]$Positive)
     if ($null -eq $Value -or $Value -is [string] -or $Value -is [bool]) {return $null}

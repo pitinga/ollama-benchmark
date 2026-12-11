@@ -49,3 +49,23 @@ try {
     Assert-Equal ((Get-Content (Join-Path $root 'public-summary.md') -Raw) -match 'private-model|SECRET GENERATED') $false 'public report excludes private fields'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Adaptive report tests passed.'
+
+# CAT-07: ordered dictionary rows must produce nonempty, exact state counts.
+$admissionRows=@(
+    [ordered]@{Name='qwen2.5:0.5b';Family='qwen2.5';QueueStatus='PENDING'},
+    [ordered]@{Name='qwen2.5:1.5b';Family='qwen2.5';QueueStatus='PENDING'},
+    [ordered]@{Name='gemma3:1b';Family='gemma3';QueueStatus='REMOTE_REVIEW_REQUIRED'},
+    [ordered]@{Name='gemma3:4b';Family='gemma3';QueueStatus='PENDING'}
+)
+$aggregate=Get-AdaptiveAdmissionInventorySummary $admissionRows
+Assert-Equal $aggregate.Observed 4 'CAT-07 full inventory'
+Assert-Equal $aggregate.QueueCounts.Count 2 'CAT-07 distinct nonempty states'
+Assert-Equal (@($aggregate.QueueCounts|Where-Object {$_.Status -ceq 'PENDING'})[0].Count) 3 'CAT-07 exact pending count'
+Assert-Equal $aggregate.FamilySummary.Count 2 'CAT-07 family count'
+Assert-Equal $aggregate.FamilySummary[1].Observed 2 'CAT-07 qwen family count'
+$admissionRows[0].QueueStatus=''
+$failed=$false;try{Get-AdaptiveAdmissionInventorySummary $admissionRows|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'CAT-07 reject empty status'
+$admissionRows[0].QueueStatus='PENDING'
+$failed=$false;try{Get-AdaptiveAdmissionInventorySummary (@($admissionRows)+@($admissionRows[0]))|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'CAT-07 reject duplicate rows'

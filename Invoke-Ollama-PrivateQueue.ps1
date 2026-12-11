@@ -271,7 +271,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             Save-AdaptivePrivateBranchAttempt $root $historyScope $node.Digest $queueId
         }
     }
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning -BeforeAttempt $beforeAttempt
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning -BeforeAttempt $beforeAttempt -PreferredInitialDeveloper 'Alibaba / Qwen'
     if ($Discover -and $inputs){$null=Set-AdaptiveAutomaticBatchAdvance $root $inputs $nodes}
     $attemptedCount=@($nodes|Where-Object Attempted).Count
     $profileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count}
