@@ -12,11 +12,11 @@ on:
         required: true
       resume_run_id:
         description: Prior classified artifact run (empty for fresh sweep)
-        default: '48815637372'
+        default: '48824401580'
         required: false
       resume_selection_sha256:
         description: Prior classified snapshot SHA-256 (empty for fresh sweep)
-        default: '63186d1402318a6e5404bf960f1d43fa1c93b2ba7078725d41a5f8c6f77d05f5'
+        default: '0b2d03cb659e10c7d6b27ca1e49fd14e710d20e6dcc0866dc9f4ac9157184a0d'
         required: false
       compare_qwen_payload:
         description: Run bounded research comparison (about 5 GB download)
@@ -52,12 +52,12 @@ jobs:
           name: catalog-selection-evidence
           path: ${{ runner.temp }}/previous-selection
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.resume_run_id || '48815637372' }}
+          run-id: ${{ inputs.resume_run_id || '48824401580' }}
       - name: Verify accepted catalog and classify observed tags
         shell: pwsh
         env:
           CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
-          RESUME_SHA: ${{ github.event_name == 'push' && '63186d1402318a6e5404bf960f1d43fa1c93b2ba7078725d41a5f8c6f77d05f5' || inputs.resume_selection_sha256 }}
+          RESUME_SHA: ${{ github.event_name == 'push' && '0b2d03cb659e10c7d6b27ca1e49fd14e710d20e6dcc0866dc9f4ac9157184a0d' || inputs.resume_selection_sha256 }}
         run: |
           $ErrorActionPreference='Stop'
           if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
@@ -140,6 +140,12 @@ jobs:
             [ordered]@{Name=$_.Name;Digest=$_.Digest;Method=$sourceByName[$_.Name];Status=$_.Status;ReviewIssue=$_.ReviewIssue;ErrorType=$_.ErrorType;ErrorSha256=$_.ErrorSha256}
           })
           $result.TemporaryNameQueueOutcomes=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus;ReviewStatus=$_.ReviewStatus}})
+          $result.PreferredGoogleOutcomes=@($reviews.Outcomes|Where-Object {$_.Name -match '^(gemma3|codegemma):'}|ForEach-Object {
+            [ordered]@{Name=$_.Name;Status=$_.Status;ReviewIssue=$_.ReviewIssue}
+          })
+          $result.LegacyGoogleDeferred=@($reviews.Outcomes|Where-Object Status -ceq 'DEFERRED_OWNER_PRIORITY_V38').Count
+          Write-Host "Legacy Google deferred: $($result.LegacyGoogleDeferred)"
+          $result.PreferredGoogleOutcomes|ForEach-Object {[pscustomobject]$_}|Format-Table Name,Status,ReviewIssue -AutoSize|Out-Host
           $result.ManifestAttempts=$reviews.ManifestAttempts
           $result.PrefixBytesCharged=$reviews.PrefixBytesCharged
           $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8

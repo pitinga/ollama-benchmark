@@ -63,6 +63,27 @@ Assert-Equal $selectionAllowed.Reviews.Count 1 'reviewed coding source continues
 $sourceReceipt.ManifestDigest='0'*64
 $selectionStale=New-AdaptiveAutomaticReviews $selectionCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -ManifestFetcher {throw 'unexpected manifest'} -PrefixFetcher {throw 'unexpected prefix'}
 Assert-Equal $selectionStale.ManifestAttempts 0 'stale receipt refused before metadata request'
+
+# Owner-approved residual priority: older temporary Gemma stays inventoried
+# but spends no manifest/prefix budget. Gemma 3 and CodeGemma continue
+# through the existing technical gates; a name cannot approve geometry.
+$priorityCandidates=@(foreach($family in @('gemma','gemma2','gemma3','codegemma')){
+    $tag=if($family -eq 'gemma3'){'4b'}else{'2b-instruct-q4_K_M'}
+    $arch=switch($family){'gemma2'{'gemma2'};'gemma3'{'gemma3'};default{'gemma'}}
+    $item=@{Name="${family}:$tag";Family=$family;Tag=$tag;Digest=('a'*64);ConfigDigest=('b'*64)
+        MetadataSource='official-manifest-and-config-v1';ConfigModelFamily=$arch;ModelFormat='gguf';Status='REMOTE_REVIEW_REQUIRED'
+        SizeBytes=2GB;Quantization='Q4_K_M';LicenseDigests=@($ld)}
+    $item.SelectionEvidence=Get-AdaptiveV38ModelNameReceipt $item
+    $item.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $item.SelectionEvidence)
+    $item
+})
+$priorityCatalog=@{SelectionPolicy='REVIEWED_SOURCE_V1';Candidates=$priorityCandidates;LicenseTexts=$catalog.LicenseTexts}
+$priorityReview=New-AdaptiveAutomaticReviews $priorityCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -MaximumPrefixBytes 1 -ManifestFetcher {$manifest} -PrefixFetcher {throw 'unexpected range'} -FreeBytes {8GB}
+Assert-Equal @($priorityReview.Outcomes|Where-Object Status -ceq 'DEFERRED_OWNER_PRIORITY_V38').Count 2 'temporary legacy Gemma deferred before network'
+Assert-Equal ($priorityReview.Outcomes[0].Name -match '^(codegemma|gemma3):') $true 'preferred family reviewed first'
+Assert-Equal $priorityReview.ManifestAttempts 1 'legacy models consume no attempts; same digest deduplicated'
+Assert-Equal $priorityReview.Reviews.Count 0 'name cannot bypass GGUF review'
+
 $null=$candidate.Remove('SelectionEvidence');$null=$candidate.Remove('SelectionEvidenceSha256')
 $unknownLicenseCatalog=@{Candidates=@($candidate);LicenseTexts=@{}}
 $unknownReview=New-AdaptiveAutomaticReviews $unknownLicenseCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(5)) 16GB -ManifestFetcher {$manifest} -PrefixFetcher {return ,$prefix} -FreeBytes {8GB}

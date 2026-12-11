@@ -367,7 +367,7 @@ function Get-AdaptivePrivateExternalDraftPair {
 }
 function New-AdaptiveAutomaticReviews {
     param($Catalog,[string]$CatalogSha256,[datetime]$Deadline,[long]$TotalRamBytes,
-        [ValidateRange(1,5000)][int]$MaximumCandidates=250,[long]$MaximumPrefixBytes=512MB,
+        [ValidateRange(1,5000)][int]$MaximumCandidates=250,[long]$MaximumPrefixBytes=1GB,
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw},
         [scriptblock]$PrefixFetcher={param($family,$desc,$until,$guard) Get-AdaptiveRegistryGgufPrefix $family $desc $until $guard},
         [scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
@@ -380,7 +380,7 @@ function New-AdaptiveAutomaticReviews {
     for($i=0;$i -lt $max;$i++){foreach($family in $families){if($i -lt $groups[$family].Count){$ordered.Add($groups[$family][$i])}}}
     $guard={if ($Deadline -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes+64MB){throw 'REVIEW: resource or time budget.'}}
     $reviewSeed=Get-AdaptiveKnownBootstrapReview
-    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={if($_.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'){1}else{0}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
+    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={if($_.SelectionEvidence.Method -cne 'OWNER_APPROVED_NAME_REGEX_V38'){0}elseif($_.Family -match '^(gemma3|codegemma)$'){1}else{2}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
     foreach($item in $reviewOrder){
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1} | {2:N1} MiB | {3}" -f (Get-Date),$item.Name,($item.SizeBytes/1MB),$item.Quantization)
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED';WeightQuantization=$item.Quantization
@@ -390,6 +390,11 @@ function New-AdaptiveAutomaticReviews {
             $selection=Get-AdaptiveModelSelectionDecision $item
             $row.SelectionStatus=$selection.Status;$row.SelectionReason=$selection.Reason
             if($selection.Status -cne 'SELECTION_CANDIDATE'){$row.Status=$selection.Status;continue}
+            # Owner's V3.8 residual-family priority: no new legacy Gemma
+            # reviews under temporary provenance; retain catalog and receipts.
+            if($item.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38' -and $item.Family -match '^(gemma|gemma2)$'){
+                $row.Status='DEFERRED_OWNER_PRIORITY_V38';continue
+            }
         }
         if ($item.Quantization -cnotin @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M') -or !$seen.Add([string]$item.Digest)){ $row.Status='DUPLICATE_OR_CONDITIONAL';continue }
         if ($item.SizeBytes+$row.ReserveBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';$row.RequiredRamBytes=$item.SizeBytes+$row.ReserveBytes;$row.DeficitBytes=$row.RequiredRamBytes-$TotalRamBytes;$row.EstimateMethod='WEIGHTS_PLUS_RESERVE_LOWER_BOUND';continue}
