@@ -30,6 +30,26 @@ Recorded 2026-12-05. Exploratory backlog only, not an approved implementation mi
 
 Source: [original roadmap entry, 2026-12-05](https://github.com/pitinga/ollama-benchmark/blob/1b8b62b27fefb1bb3980cff17cd19baef661bc4f/HANDOFF.md#64-future-ideas--alternative-inference-engines-and-ternary-models-deferred). Restored in this dedicated root roadmap on 2026-12-08.
 
-## V3.8.1 — definitive provenance for the 35 residual sources
+## V3.9 — separate benchmark execution from model catalog generation
 
-Deferred by owner on 2026-12-11 until after V3.8 benchmark completion. Replace the temporary `OWNER_APPROVED_NAME_REGEX_V38` path with compact, independently verifiable developer/scope evidence and a scalable content-addressed evidence store. Revisit all 35 residual sources (197 previously investigated remain separate), distinguish official distribution from exact tensor identity, preserve historical decision confidence, and remove temporary rules only after equivalent or better verified coverage and regression tests. Do not delay V3.8 benchmark execution or broaden the approved developer/general-coding policy. See [CAT-02 plan](docs/V3.8-CATALOG-SELECTION-PLAN.md).
+**Status:** Owner-approved roadmap direction (2026-12-11); implementation deferred until V3.8 is completed and reviewed.
+
+**Decision:** Supersede the previously proposed standalone V3.8.1 provenance redesign. V3.9 will concentrate on benchmark execution. Move the existing discovery, collection, classification, source/license audit and hardware-independent GGUF metadata preparation code into the existing independent [pitinga/ollama-model-catalog](https://github.com/pitinga/ollama-model-catalog) repository. Reuse the work already implemented in V3.8 rather than rebuilding it.
+
+| Project | Responsibility |
+| --- | --- |
+| ollama-model-catalog | Discover models, collect and audit metadata, identify families and variants, deduplicate manifests and aliases, maintain provenance and publish a compact versioned catalog. |
+| ollama-benchmark (V3.9) | Consume the published catalog, provide high-level family selection, screen the actual local hardware, navigate model branches, run performance and quality benchmarks, apply adaptive pruning and consolidate reproducible results. |
+
+### Catalog direction
+
+- Publish a compact hierarchical JSON organized by family, generation, variant, parameter size and quantization, with common metadata inherited where appropriate. Favor the family-first structure (for example, Qwen → Qwen 2.5 → general/coder → 0.5B/1.5B/3B/7B → quantizations). Study the exact schema, ordering and MoE representation before implementation; do not equate total parameter count with computational cost.
+- Allow the Benchmark user to select one or several families (for example Qwen, Gemma or both), optionally narrowing to generation/variant. The adaptive executor traverses the selected branches; new catalog entries should not require hard-coded menu changes.
+- Study periodic GitHub Actions generation and incremental refresh: collect only new or changed model manifests where possible, reuse digest-addressed evidence, identify aliases and unavailable models, and retain the last successfully validated publication. Determine update cadence, publication mechanism and size target during the V3.9 design.
+- Publish compact audited technical metadata sufficient for local eligibility screening without repeating bulk source investigations or downloading hundreds of MiB of metadata at each benchmark start. Preserve immutable model identities, catalog/schema version, SHA-256, source confidence and auditable evidence separately from the compact consumer payload.
+- Transfer the unresolved definitive provenance work for the 35 temporarily name-classified sources into the catalog project. Keep the 197 previously investigated sources distinct, distinguish documented distribution from exact upstream weight identity, and retire temporary V3.8 rules only when replacement evidence and regression coverage are adequate.
+- Maintain trust boundaries: verify the consumed catalog and actual manifest/model digest, apply local RAM/disk/runtime/geometry guards and current licensing policy, and preserve campaign reproducibility and historical results. A centrally audited candidate is not automatically a benchmark success or a guarantee of local hardware fit.
+
+### Migration boundary
+
+Finish V3.8 using its current approved approach. In V3.9, inventory and migrate catalog-side code, fixtures and evidence; establish the versioned producer/consumer contract and compatibility tests before removing duplicated discovery/audit responsibilities from the Benchmark. Benchmark performance and quality criteria, model-store safety and release gates remain unchanged. No V3.9 code migration, repository setup, schedule activation or release is authorized by this roadmap entry alone.
