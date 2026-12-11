@@ -31,13 +31,14 @@ if($ResumeSelectionSha256){
     $priorRows=@($previous.Candidates|ForEach-Object {"$($_.Name)|$($_.Digest)|$($_.InventoryStatus)|$($_.Status)"})
     if(($before -join '|') -cne ($priorRows -join '|')){throw 'SELECTION: resume inventory changed.'}
 }
-$catalog=Set-AdaptiveAutomaticReviewedSelection $catalog ([datetime]::UtcNow.AddMinutes($Minutes)) -EnablePublisherDiscovery -EnableHistoricalSources -EnablePagination -PreviousSelection $previous -MaximumDynamicRepositories $MaximumRepositories -SourceThrottleLimit $ThrottleLimit
+$catalog=Set-AdaptiveAutomaticReviewedSelection $catalog ([datetime]::UtcNow.AddMinutes($Minutes)) -EnablePublisherDiscovery -EnableHistoricalSources -EnablePagination -EnableDocumentedRegistry -PreviousSelection $previous -MaximumDynamicRepositories $MaximumRepositories -SourceThrottleLimit $ThrottleLimit
 $catalog.SelectionParentCatalogSha256=$ResumeSelectionSha256
 if($previous){
     $currentIndex=@{};foreach($item in $catalog.Candidates){$currentIndex[$item.Name]=$item}
-    foreach($item in @($previous.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'})){
+    foreach($item in @($previous.Candidates|Where-Object {$_.SelectionEvidence.Method -cin @('RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1')})){
         if($currentIndex[$item.Name].SelectionEvidence.Method -cne 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and
             $currentIndex[$item.Name].SelectionEvidence.Method -cne 'EXPLICIT_REVIEWED_MODEL_SOURCE_V1' -and
+            !($item.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1' -and $currentIndex[$item.Name].SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1') -and
             $item.Name -cnotin @($catalog.SourceReviewConflicts)){throw 'SELECTION: prior verified source evidence lost.'}
     }
 }
@@ -62,6 +63,8 @@ $receipt=[ordered]@{InputCatalogSha256=$CatalogSha256;ParentSelectionSha256=$Res
     RuleBoundTags=$rules.Count;RuleTechnicalCandidates=$technicalRules.Count;RuleTechnicalCandidateDigests=@($technicalRules.Digest|Sort-Object -Unique).Count
     RuleTechnicalDevelopers=@($technicalRules|Group-Object {$_.SelectionEvidence.ActualDeveloper}|Sort-Object Name|ForEach-Object {[ordered]@{Developer=$_.Name;Tags=$_.Count}})
     QwenTechnicalCandidates=$qwen.Count;QwenRuleTechnicalCandidates=@($qwen|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}).Count
+    QwenDocumentedTechnicalCandidates=@($qwen|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}).Count
+    PublicationDocuments=@($catalog.RegistryPublicationEvidence.Documents|Where-Object {$_}).Count;PublicationBindings=@($catalog.RegistryPublicationEvidence.Bindings|Where-Object {$_}).Count
     QwenTechnicalCandidateDigests=@($qwen.Digest|Sort-Object -Unique).Count
     Scope='BOUNDED_SOURCE_CLASSIFICATION_NOT_FULL_ADMISSION'}
 Write-Host "Selection snapshot: $path; SHA256: $sha"

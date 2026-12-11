@@ -71,6 +71,34 @@ function Test-AdaptiveRuleSourceReceipt {
     $weights=@($Candidate.ModelWeightDescriptors)
     $weights.Count -eq 1 -and $weights[0].Digest -ceq $Evidence.ModelBlobDigest -and $weights[0].Bytes -eq $Evidence.ModelBytes
 }
+# Reviewed publisher documents, not a tag allowlist. Extract exact commands
+# from the pinned bytes; never infer a developer from a family name. This
+# path proves documented official distribution, NOT HF file equivalence.
+function Get-AdaptiveRegistryPublicationDocuments {
+    @(
+        [ordered]@{Id='QWEN3_OLLAMA_DOCUMENTATION';Repository='QwenLM/Qwen3';Revision='7a2f61ffc7a20d47efcd2bf97f6f2bf52729042e'
+            Path='README.md';GitBlob='d0b77b3169e32c9977e1df71eab589895507bc5e';Architecture='qwen3';Specialties=@('CODING','GENERAL','REASONING')},
+        [ordered]@{Id='QWEN25_OLLAMA_DOCUMENTATION';Repository='QwenLM/Qwen3';Revision='7a2f61ffc7a20d47efcd2bf97f6f2bf52729042e'
+            Path='docs/source/run_locally/ollama.md';GitBlob='42b447747b55f425b09fac14697a13fe9aabfb42';Architecture='qwen2';Specialties=@('GENERAL')}
+    )
+}
+function Test-AdaptiveDocumentedRegistryReceipt {
+    param($Candidate,$Evidence)
+    $docs=@(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq $Evidence.PublicationDocumentId)
+    if($docs.Count -ne 1){return $false}
+    $doc=$docs[0]
+    if($Evidence.SourceReviewed -ne $true -or $Evidence.ActualDeveloper -cne 'Alibaba / Qwen' -or
+        $Evidence.BaseDeveloper -cne 'Alibaba / Qwen' -or $Evidence.Distributor -cne 'Ollama' -or
+        $Evidence.SourceRevision -cne "https://github.com/$($doc.Repository)/blob/$($doc.Revision)/$($doc.Path)" -or
+        $Evidence.PublicationGitBlob -cne $doc.GitBlob -or ($Evidence.Specialties -join ',') -cne ($doc.Specialties -join ',') -or
+        $Evidence.DocumentedTag -cnotmatch '^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*$' -or
+        $Evidence.DocumentedTag.Split(':')[0] -cne $Candidate.Family -or
+        $Evidence.RegistryConfigDigest -cne $Candidate.ConfigDigest -or $Candidate.ConfigDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        $Candidate.ConfigModelFamily -cne $doc.Architecture -or $Candidate.ModelFormat -cne 'gguf' -or
+        $Evidence.ModelBlobDigest -cnotmatch '^[a-f0-9]{64}$' -or $Evidence.ModelBytes -le 0){return $false}
+    $weights=@($Candidate.ModelWeightDescriptors)
+    $weights.Count -eq 1 -and $weights[0].Digest -ceq $Evidence.ModelBlobDigest -and $weights[0].Bytes -eq $Evidence.ModelBytes
+}
 function Get-AdaptiveModelSelectionDecision {
     param($Candidate)
     $result=[ordered]@{Status='SELECTION_REVIEW_REQUIRED';Reason='SOURCE_REVIEW_MISSING';ActualDeveloper=$null;BaseDeveloper=$null
@@ -81,10 +109,11 @@ function Get-AdaptiveModelSelectionDecision {
     if($e -isnot [Collections.IDictionary] -or $Candidate.Digest -cnotmatch '^[a-f0-9]{64}$' -or
         $Candidate.SelectionEvidenceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $Candidate.SelectionEvidenceSha256 -or
-        $e.Method -cnotin @('EXPLICIT_REVIEWED_MODEL_SOURCE_V1','RULE_VERIFIED_FIRST_PARTY_SOURCE_V1') -or $e.Name -cne $Candidate.Name -or $e.ManifestDigest -cne $Candidate.Digest -or
+        $e.Method -cnotin @('EXPLICIT_REVIEWED_MODEL_SOURCE_V1','RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1') -or $e.Name -cne $Candidate.Name -or $e.ManifestDigest -cne $Candidate.Digest -or
         $e.SourceReviewed -isnot [bool] -or
         ($e.Method -ceq 'EXPLICIT_REVIEWED_MODEL_SOURCE_V1' -and !$e.SourceReviewed) -or
         ($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and !(Test-AdaptiveRuleSourceReceipt $Candidate $e)) -or
+        ($e.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1' -and !(Test-AdaptiveDocumentedRegistryReceipt $Candidate $e)) -or
         $e.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         $e.SourceRevision -isnot [string] -or $e.SourceRevision.Length -gt 512 -or
         $e.SourceRevision -cnotmatch '^https://(?:huggingface\.co|github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:tree|blob)/[a-f0-9]{40}(?:/[A-Za-z0-9_./-]+)?$' -or
@@ -96,7 +125,7 @@ function Get-AdaptiveModelSelectionDecision {
     if(@($e.Specialties|Where-Object {$_ -isnot [string] -or $_ -cnotin $labels}).Count){return $result}
     $result.ActualDeveloper=$e.ActualDeveloper;$result.BaseDeveloper=$e.BaseDeveloper;$result.Distributor=$e.Distributor
     $result.Specialties=@($e.Specialties|Sort-Object -CaseSensitive -Unique)
-    $result.SourceRevision=$e.SourceRevision;$result.Confidence=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}else{'EXPLICIT_REVIEW_RECEIPT'}
+    $result.SourceRevision=$e.SourceRevision;$result.Confidence=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}elseif($e.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'){'PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION'}else{'EXPLICIT_REVIEW_RECEIPT'}
     # Explicit review is a reviewer assertion; rule receipts record a
     # narrower first-party card + exact published file binding. Neither
     # guarantees functional performance, legal permission, or model safety.
@@ -106,7 +135,7 @@ function Get-AdaptiveModelSelectionDecision {
     if('GENERAL' -cnotin $result.Specialties -and 'CODING' -cnotin $result.Specialties){
         $result.Status='EXCLUDED_SPECIALTY';$result.Reason='GENERAL_OR_CODING_NOT_REVIEWED';return $result
     }
-    $result.Status='SELECTION_CANDIDATE';$result.Reason=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}else{'REVIEWED_DEVELOPER_AND_SCOPE'}
+    $result.Status='SELECTION_CANDIDATE';$result.Reason=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}elseif($e.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'){'PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION'}else{'REVIEWED_DEVELOPER_AND_SCOPE'}
     $result
 }
 # Owner-approved personal/local/free-use policy. Only reviewed exact license

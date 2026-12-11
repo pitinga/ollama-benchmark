@@ -390,3 +390,30 @@ Assert-Equal ($nextPaged.SourcePublisherDiscovery.Publishers|Where-Object Publis
 Assert-Equal $nextPaged.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'prior exact selection preserved'
 Assert-AdaptiveRuleSourceCatalogEvidence $nextPaged
 Write-Host 'Cumulative publisher pagination controls passed.'
+
+# Document parsing does not accept a mere name mention, custom create
+# command or mutable URL. Test fixture hash is explicitly computed, not
+# substituted for the pinned production document. The live CI exercises
+# the actual immutable Git blobs and registry manifest readback.
+$docFixture=@{}+(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq 'QWEN3_OLLAMA_DOCUMENTATION')
+$fixtureText=@('# Qwen3','We are making the weights of Qwen3 available to the public','general-purpose chat','https://huggingface.co/Qwen','### Ollama','ollama run future:1b','ollama create future:2b','mention future:3b','### Other','ollama run future:4b') -join [char]10
+[byte[]]$docBytes=[Text.Encoding]::UTF8.GetBytes($fixtureText)
+$docFixture.GitBlob=Get-AdaptiveGitBlobIdentity $docBytes
+Assert-Equal ((Get-AdaptiveDocumentedRegistryTags $docFixture $docBytes) -join ',') 'future:1b' 'only exact documented command'
+Assert-Throws {Get-AdaptiveDocumentedRegistryTags $docFixture ([Text.Encoding]::UTF8.GetBytes($fixtureText+'x'))} 'changed document refused'
+Assert-Equal (Get-AdaptiveGitBlobIdentity ([byte[]]@())) 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391' 'git blob framing'
+$docCandidate=@{Name='future:1b';Family='future';Digest=('d'*64);ConfigDigest=('c'*64);ConfigModelFamily='qwen3';ModelFormat='gguf';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})}
+$knownDoc=Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq 'QWEN3_OLLAMA_DOCUMENTATION'
+$docReceipt=@{Method='PUBLISHER_DOCUMENTED_REGISTRY_V1';Name=$docCandidate.Name;ManifestDigest=$docCandidate.Digest;ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Distributor='Ollama'
+    Specialties=@($knownDoc.Specialties);SourceRevision="https://github.com/$($knownDoc.Repository)/blob/$($knownDoc.Revision)/$($knownDoc.Path)";SourceSha256=('a'*64);SourceReviewed=$true
+    PublicationDocumentId=$knownDoc.Id;PublicationGitBlob=$knownDoc.GitBlob;DocumentedTag='future:1b';RegistryConfigDigest=$docCandidate.ConfigDigest;ModelBlobDigest=('b'*64);ModelBytes=1234}
+Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $true 'structural receipt'
+$docCandidate.SelectionEvidence=$docReceipt;$docCandidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $docReceipt)
+$docCandidate.SelectionStatus='SELECTION_CANDIDATE'
+Assert-Equal (Get-AdaptiveModelSelectionDecision $docCandidate).Confidence 'PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION' 'separate confidence'
+Assert-Throws {Assert-AdaptiveDocumentedRegistryEvidence @{Candidates=@($docCandidate)}} 'structural receipt not sufficient without raw publication and manifest evidence'
+$docReceipt.ModelBlobDigest='0'*64
+Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong weight digest rejected'
+$docReceipt.ModelBlobDigest='b'*64;$docReceipt.RegistryConfigDigest='0'*64
+Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong config digest rejected'
+Write-Host 'Publisher-document evidence controls passed.'

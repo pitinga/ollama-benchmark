@@ -467,7 +467,7 @@ function Get-AdaptiveAutomaticRemoteCatalog {
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
     $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(40.0,[math]::Max(0.0,$remaining/4)))
     $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory
-    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery
+    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,
@@ -928,6 +928,7 @@ function Read-AdaptiveRemoteCatalog {
     if(@($data.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}).Count){
         Assert-AdaptiveRuleSourceCatalogEvidence $data
     }
+    if(@($data.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}).Count){Assert-AdaptiveDocumentedRegistryEvidence $data}
     $data
 }
 function Merge-AdaptiveRemoteCatalog {
@@ -976,7 +977,8 @@ function Export-AdaptiveCatalogCsv {
             BaseDeveloper=$decision.BaseDeveloper;Distributor=$decision.Distributor;SelectionConfidence=$decision.Confidence
             Specialties=($decision.Specialties -join ';');SourceRevision=$decision.SourceRevision;SourceRuleId=$row.SelectionEvidence.SourceRuleId
             SourceSha256=$row.SelectionEvidence.SourceSha256;SourceMetadataSha256=$row.SelectionEvidence.SourceMetadataSha256
-            BaseSourceRevision=$row.SelectionEvidence.BaseSourceRevision;BaseSourceSha256=$row.SelectionEvidence.BaseSourceSha256;BaseSourceMetadataSha256=$row.SelectionEvidence.BaseSourceMetadataSha256}
+            BaseSourceRevision=$row.SelectionEvidence.BaseSourceRevision;BaseSourceSha256=$row.SelectionEvidence.BaseSourceSha256;BaseSourceMetadataSha256=$row.SelectionEvidence.BaseSourceMetadataSha256
+            SelectionMethod=$row.SelectionEvidence.Method;DocumentedRegistryTag=$row.SelectionEvidence.DocumentedTag;PublicationDocumentId=$row.SelectionEvidence.PublicationDocumentId}
     })
     if(!$rows.Count -or $rows.Count -ne $Catalog.DiscoveredTags){throw 'CATALOG: CSV count mismatch.'}
     # Defend against spreadsheet formula interpretation without modifying

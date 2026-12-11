@@ -12,11 +12,11 @@ on:
         required: true
       resume_run_id:
         description: Prior classified artifact run (empty for fresh sweep)
-        default: '48671121326'
+        default: '48805502007'
         required: false
       resume_selection_sha256:
         description: Prior classified snapshot SHA-256 (empty for fresh sweep)
-        default: '10373a88fb71fdd0b0f93cbd44a4d61908752c3cc789935835660933f2149087'
+        default: '4f20bf6fdaef6e6369e683d9e032241cf3fbcdf955cb2530e5198b68b40d6f81'
         required: false
       compare_qwen_payload:
         description: Run bounded research comparison (about 5 GB download)
@@ -52,12 +52,12 @@ jobs:
           name: catalog-selection-evidence
           path: ${{ runner.temp }}/previous-selection
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.resume_run_id || '48671121326' }}
+          run-id: ${{ inputs.resume_run_id || '48805502007' }}
       - name: Verify accepted catalog and classify observed tags
         shell: pwsh
         env:
           CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
-          RESUME_SHA: ${{ github.event_name == 'push' && '10373a88fb71fdd0b0f93cbd44a4d61908752c3cc789935835660933f2149087' || inputs.resume_selection_sha256 }}
+          RESUME_SHA: ${{ github.event_name == 'push' && '4f20bf6fdaef6e6369e683d9e032241cf3fbcdf955cb2530e5198b68b40d6f81' || inputs.resume_selection_sha256 }}
         run: |
           $ErrorActionPreference='Stop'
           if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
@@ -127,8 +127,17 @@ jobs:
           }
           $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
           Write-Host "New rule-bound admitted manifests: $($new.Count); waiting Q4: $($waiting.Count)"
-          if(!$new.Count){throw 'SELECTION: no new rule-bound model actually admitted.'}
-          if(!$receipt.QwenRuleTechnicalCandidates){throw 'SELECTION: general/coding Qwen provenance gate remains unsatisfied.'}
+          if(!$new.Count){throw 'SELECTION: no new exact-source rule-bound model actually admitted.'}
+          # The prior full comparison established different tensor data.
+          # Exact upstream matches and publisher-documented official Ollama
+          # distribution are independent evidence types; never label one
+          # as the other. Require a real Qwen admission, not a name match.
+          $qwenNew=@($queue|Where-Object {$_.InitialStatus -ceq 'PENDING' -and $_.SelectionDecision.ActualDeveloper -ceq 'Alibaba / Qwen' -and
+            $_.Candidate.SelectionEvidence.Method -cin @('RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1')})
+          $result.QwenAdmitted=@($qwenNew|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Method=$_.Candidate.SelectionEvidence.Method;Confidence=$_.SelectionDecision.Confidence}})
+          $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
+          Write-Host "Qwen PENDING manifests: $($qwenNew.Count); exact upstream technical tags: $($receipt.QwenRuleTechnicalCandidates); documented distribution technical tags: $($receipt.QwenDocumentedTechnicalCandidates)"
+          if(!$receipt.QwenTechnicalCandidates -or !$qwenNew.Count){throw 'SELECTION: no verified-source Qwen actually admitted.'}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -141,7 +150,7 @@ jobs:
             ${{ runner.temp }}/selection-admission.json
           if-no-files-found: warn
   qwen-payload-research:
-    if: github.event_name == 'push' || inputs.compare_qwen_payload == true
+    if: inputs.compare_qwen_payload == true
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:

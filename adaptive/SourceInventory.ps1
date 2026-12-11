@@ -637,11 +637,148 @@ function Get-AdaptiveHistoricalQwenSources {
     [ordered]@{Coverage='FIRST_PAGE_MAX_4_REPOSITORIES_4_PRIOR_REVISIONS';EligibleRepositoryHints=$plan.Count
         Repositories=$receipts.ToArray();Observations=$kept.ToArray()}
 }
+# Git object identity supplements, never replaces, SHA-256 of the raw
+# document. This is the published Git blob identifier, not a model digest.
+function Get-AdaptiveGitBlobIdentity {
+    param([byte[]]$Bytes)
+    $prefix=[Text.Encoding]::ASCII.GetBytes("blob $($Bytes.Length)"+[char]0)
+    [byte[]]$framed=$prefix+$Bytes
+    [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData($framed)).ToLowerInvariant()
+}
+function Get-AdaptiveDocumentedRegistryTags {
+    param($Document,[byte[]]$Bytes)
+    if(!$Bytes.Length -or $Bytes.Length -gt 128KB -or (Get-AdaptiveGitBlobIdentity $Bytes) -cne $Document.GitBlob){throw 'SOURCE: pinned publication document changed.'}
+    $body=[Text.UTF8Encoding]::new($false,$true).GetString($Bytes)
+    if($Document.Id -ceq 'QWEN3_OLLAMA_DOCUMENTATION'){
+        if(!$body.Contains('We are making the weights of Qwen3 available to the public') -or
+            !$body.Contains('general-purpose chat') -or !$body.Contains('https://huggingface.co/Qwen')){throw 'SOURCE: missing reviewed author/scope markers.'}
+        $section=[regex]::Match($body,'(?ms)^### Ollama\r?\n(?<section>.*?)(?=^### |\z)')
+        if(!$section.Success){throw 'SOURCE: missing Ollama section.'}
+        $matches=[regex]::Matches($section.Groups['section'].Value,'(?m)^ollama run (?<tag>[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*)[ \t]*\r?$')
+    }elseif($Document.Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION'){
+        if(!$body.Contains('Qwen2.5 is officially on Ollama') -or !$body.Contains('Qwen2.5-Instruct models of different sizes') -or
+            !$body.Contains('You are Qwen, created by Alibaba Cloud. You are a helpful assistant.')){throw 'SOURCE: missing reviewed author/scope markers.'}
+        $section=[regex]::Match($body,'(?ms)^## Quickstart\r?\n(?<section>.*?)(?=^## |\z)')
+        if(!$section.Success){throw 'SOURCE: missing Quickstart section.'}
+        $matches=[regex]::Matches($section.Groups['section'].Value,'(?m)^-\s+\x60ollama run (?<tag>[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*)\x60[ \t]*\r?$')
+    }else{throw 'SOURCE: unknown reviewed publication document.'}
+    @($matches|ForEach-Object {$_.Groups['tag'].Value}|Sort-Object -CaseSensitive -Unique)
+}
+function Get-AdaptiveRegistryPublicationDocumentBytes {
+    param($Document,[datetime]$Deadline)
+    $allowed=@(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq $Document.Id)
+    if($allowed.Count -ne 1 -or $Document.Repository -cne $allowed[0].Repository -or
+        $Document.Revision -cne $allowed[0].Revision -or $Document.Path -cne $allowed[0].Path -or
+        $Document.GitBlob -cne $allowed[0].GitBlob){throw 'SOURCE: document outside reviewed source set.'}
+    $seconds=[math]::Min(15.0,($Deadline-[datetime]::UtcNow).TotalSeconds)
+    if($seconds -le 0){throw 'SOURCE: deadline reached.'}
+    $handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false;$handler.UseProxy=$false;$handler.UseCookies=$false
+    $client=[Net.Http.HttpClient]::new($handler);$cts=[Threading.CancellationTokenSource]::new([timespan]::FromSeconds($seconds))
+    $response=$null;$stream=$null;$memory=$null
+    try{
+        $url="https://raw.githubusercontent.com/$($Document.Repository)/$($Document.Revision)/$($Document.Path)"
+        $response=$client.GetAsync($url,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token).GetAwaiter().GetResult()
+        $null=$response.EnsureSuccessStatusCode()
+        if($response.Content.Headers.ContentLength -gt 128KB){throw 'SOURCE: document exceeds budget.'}
+        $stream=$response.Content.ReadAsStreamAsync($cts.Token).GetAwaiter().GetResult()
+        $memory=[IO.MemoryStream]::new();$buffer=[byte[]]::new(8192)
+        while(($n=$stream.ReadAsync($buffer,0,$buffer.Length,$cts.Token).GetAwaiter().GetResult()) -gt 0){
+            if($memory.Length+$n -gt 128KB){throw 'SOURCE: document exceeds budget.'}
+            $memory.Write($buffer,0,$n)
+        }
+        return ,$memory.ToArray()
+    }finally{
+        if($memory){$memory.Dispose()};if($stream){$stream.Dispose()};if($response){$response.Dispose()};$cts.Dispose();$client.Dispose()
+    }
+}
+# Only exact commands published by the developer and a freshly retrieved
+# official registry manifest can bind a documented distribution. Alias
+# inheritance is by identical full manifest, same family and config only.
+# It does not attest to the upstream quantization build or tensor equality.
+function Get-AdaptiveDocumentedRegistryEvidence {
+    param($Catalog,[datetime]$Deadline,
+        [scriptblock]$DocumentFetcher={param($doc,$until) Get-AdaptiveRegistryPublicationDocumentBytes $doc $until},
+        [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw})
+    $docs=[Collections.Generic.List[object]]::new();$bindings=[Collections.Generic.List[object]]::new();$receipts=[Collections.Generic.List[object]]::new()
+    $issues=[Collections.Generic.List[object]]::new()
+    foreach($doc in Get-AdaptiveRegistryPublicationDocuments){
+        if($Deadline -le [datetime]::UtcNow){break}
+        try{
+            [byte[]]$raw=& $DocumentFetcher $doc $Deadline
+            $tags=@(Get-AdaptiveDocumentedRegistryTags $doc $raw)
+            $sourceSha=Get-AdaptiveSha256 $raw
+            $docs.Add([ordered]@{Id=$doc.Id;Sha256=$sourceSha;GitBlob=$doc.GitBlob;BytesBase64=[Convert]::ToBase64String($raw)})
+            foreach($name in $tags){
+                if($Deadline -le [datetime]::UtcNow){break}
+                $targets=@($Catalog.Candidates|Where-Object {$_.Name -ceq $name -and $_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and !$_.DraftConfig})
+                if($targets.Count -ne 1){continue}
+                $target=$targets[0]
+                try{
+                    $live=& $ManifestFetcher $target.Family $target.Tag $Deadline
+                    if($live.RawBytes -isnot [byte[]] -or $live.RawBytes.Length -gt 64KB){throw 'SOURCE: missing bounded raw registry manifest.'}
+                    $manifest=ConvertFrom-AdaptiveRegistryManifest $live.RawBytes ''
+                    if($manifest.Digest -cne $target.Digest -or $manifest.ConfigDigest -cne $target.ConfigDigest){throw 'SOURCE: documented tag changed since catalog observation.'}
+                    $weights=@($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')
+                    if($weights.Count -ne 1){throw 'SOURCE: expected one model layer.'}
+                    $binding=[ordered]@{DocumentId=$doc.Id;DocumentedTag=$name;ManifestDigest=$manifest.Digest;RawManifestBase64=[Convert]::ToBase64String($live.RawBytes)}
+                    $bindings.Add($binding)
+                    foreach($row in @($Catalog.Candidates|Where-Object {$_.Family -ceq $target.Family -and $_.Digest -ceq $target.Digest -and $_.ConfigDigest -ceq $target.ConfigDigest})){
+                        $e=[ordered]@{Method='PUBLISHER_DOCUMENTED_REGISTRY_V1';Name=$row.Name;ManifestDigest=$row.Digest
+                            ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Distributor='Ollama';Specialties=@($doc.Specialties)
+                            SourceRevision="https://github.com/$($doc.Repository)/blob/$($doc.Revision)/$($doc.Path)"
+                            SourceSha256=$sourceSha;SourceReviewed=$true;PublicationDocumentId=$doc.Id;PublicationGitBlob=$doc.GitBlob
+                            DocumentedTag=$name;RegistryConfigDigest=$manifest.ConfigDigest;ModelBlobDigest=$weights[0].Digest;ModelBytes=$weights[0].Bytes}
+                        if(Test-AdaptiveDocumentedRegistryReceipt $row $e){$receipts.Add($e)}
+                    }
+                }catch{$issues.Add([ordered]@{DocumentId=$doc.Id;Tag=$name;Status='REGISTRY_BINDING_UNVERIFIED';ErrorType=$_.Exception.GetType().FullName})}
+            }
+        }catch{$issues.Add([ordered]@{DocumentId=$doc.Id;Status='DOCUMENT_UNVERIFIED';ErrorType=$_.Exception.GetType().FullName})}
+    }
+    [ordered]@{Scope='PUBLISHER_DOCUMENTED_DISTRIBUTION_NOT_UPSTREAM_TENSOR_EQUIVALENCE';Documents=$docs.ToArray();Bindings=$bindings.ToArray();Issues=$issues.ToArray();Receipts=$receipts.ToArray()}
+}
+function Assert-AdaptiveDocumentedRegistryEvidence {
+    param($Catalog)
+    $rows=@($Catalog.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'})
+    if(!$rows.Count){return}
+    $proof=$Catalog.RegistryPublicationEvidence
+    if(!$proof -or $proof.Scope -cne 'PUBLISHER_DOCUMENTED_DISTRIBUTION_NOT_UPSTREAM_TENSOR_EQUIVALENCE'){throw 'SELECTION: missing publication evidence.'}
+    $docIndex=@{};$bindingIndex=@{}
+    foreach($source in $proof.Documents){
+        $doc=@(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq $source.Id)
+        if($doc.Count -ne 1 -or $docIndex.ContainsKey($source.Id) -or $source.BytesBase64.Length -gt 175000){throw 'SELECTION: invalid publication evidence.'}
+        [byte[]]$raw=[Convert]::FromBase64String($source.BytesBase64)
+        if((Get-AdaptiveSha256 $raw) -cne $source.Sha256 -or $source.GitBlob -cne $doc[0].GitBlob){throw 'SELECTION: publication evidence hash mismatch.'}
+        $docIndex.Add($source.Id,@{Sha256=$source.Sha256;Tags=@(Get-AdaptiveDocumentedRegistryTags $doc[0] $raw)})
+    }
+    $tagIndex=@{};foreach($candidate in $Catalog.Candidates){$tagIndex[$candidate.Name]=$candidate}
+    foreach($binding in $proof.Bindings){
+        $key="$($binding.DocumentId)|$($binding.DocumentedTag)"
+        if(!$docIndex.ContainsKey($binding.DocumentId) -or $binding.DocumentedTag -cnotin $docIndex[$binding.DocumentId].Tags -or
+            $bindingIndex.ContainsKey($key) -or $binding.RawManifestBase64.Length -gt 88000){throw 'SELECTION: invalid documented registry binding.'}
+        $manifest=ConvertFrom-AdaptiveRegistryManifest ([Convert]::FromBase64String($binding.RawManifestBase64)) ''
+        $documented=$tagIndex[$binding.DocumentedTag]
+        if($manifest.Digest -cne $binding.ManifestDigest -or !$documented -or
+            $documented.Name -cne $binding.DocumentedTag -or $documented.Digest -cne $manifest.Digest -or
+            $documented.ConfigDigest -cne $manifest.ConfigDigest){throw 'SELECTION: registry evidence or documented tag changed.'}
+        $bindingIndex.Add($key,$manifest)
+    }
+    foreach($row in $rows){
+        $e=$row.SelectionEvidence;$key="$($e.PublicationDocumentId)|$($e.DocumentedTag)"
+        if(!(Test-AdaptiveDocumentedRegistryReceipt $row $e) -or !$bindingIndex.ContainsKey($key) -or
+            $docIndex[$e.PublicationDocumentId].Sha256 -cne $e.SourceSha256 -or $row.SelectionStatus -cne 'SELECTION_CANDIDATE'){throw 'SELECTION: invalid documented receipt.'}
+        $manifest=$bindingIndex[$key]
+        $weights=@($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')
+        if($manifest.Digest -cne $row.Digest -or $manifest.ConfigDigest -cne $row.ConfigDigest -or
+            $weights.Count -ne 1 -or $weights[0].Digest -cne $e.ModelBlobDigest -or $weights[0].Bytes -ne $e.ModelBytes){
+            throw 'SELECTION: publication manifest identity mismatch.'
+        }
+    }
+}
 function Set-AdaptiveAutomaticReviewedSelection {
     param($Catalog,[datetime]$Deadline,
         [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
         $Claims=(Get-AdaptiveReviewedSourceClaims),[switch]$EnablePublisherDiscovery,[switch]$EnableHistoricalSources,
-        [switch]$EnablePagination,$PreviousSelection,
+        [switch]$EnablePagination,$PreviousSelection,[switch]$EnableDocumentedRegistry,
         [ValidateRange(1,64)][int]$MaximumDynamicRepositories=16,[ValidateRange(1,64)][int]$SourceThrottleLimit=16)
     $reviewed=[Collections.Generic.List[object]]::new()
     $observations=[Collections.Generic.List[object]]::new()
@@ -695,6 +832,20 @@ function Set-AdaptiveAutomaticReviewedSelection {
                 if($index[$target.Name].ActualDeveloper -cne $receipt.ActualDeveloper -or
                     ($index[$target.Name].Specialties -join ',') -cne ($receipt.Specialties -join ',')){$null=$conflicts.Add($target.Name)}
             }else{$index.Add($target.Name,$receipt)}
+        }
+    }
+    $publication=$null
+    if($EnableDocumentedRegistry){
+        # Resume only from the immutable same-inventory prior selection
+        # already validated by the caller; recheck raw evidence locally.
+        if($PreviousSelection.RegistryPublicationEvidence -and @($PreviousSelection.RegistryPublicationEvidence.Documents).Count -eq @(Get-AdaptiveRegistryPublicationDocuments).Count){
+            Assert-AdaptiveDocumentedRegistryEvidence $PreviousSelection
+            $publication=@{}+$PreviousSelection.RegistryPublicationEvidence
+            $publication.Receipts=@($PreviousSelection.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}|ForEach-Object SelectionEvidence)
+        }else{
+            $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
+            $docDeadline=[datetime]::UtcNow.AddSeconds([math]::Max(0,[math]::Min(25,$remaining/2)))
+            $publication=Get-AdaptiveDocumentedRegistryEvidence $Catalog $docDeadline
         }
     }
     if($EnablePublisherDiscovery){
@@ -819,6 +970,19 @@ function Set-AdaptiveAutomaticReviewedSelection {
             RuleVerifiedRepositories=$ruleSources.Count;ExactMatchedVariants=$matches.Count
             ExactMatchedVariantsBeforeRules=$allMatches.Count;OriginalCardsAttempted=$baseFetches
             HistoricalSearch=if($history){[ordered]@{Coverage=$history.Coverage;EligibleRepositoryHints=$history.EligibleRepositoryHints;Repositories=$history.Repositories;RetainedExactMatchObservations=$history.Observations.Count}}else{$null}}
+    }
+    if($publication){
+        foreach($receipt in $publication.Receipts){
+            # Preserve stronger exact evidence; conflict with a verified
+            # different developer/specialty remains blocked.
+            if($index.ContainsKey($receipt.Name)){
+                $prior=$index[$receipt.Name]
+                if($prior.ActualDeveloper -cne $receipt.ActualDeveloper -or
+                    ('GENERAL' -cnotin $prior.Specialties -and 'CODING' -cnotin $prior.Specialties)){$null=$conflicts.Add($receipt.Name)}
+            }else{$index.Add($receipt.Name,$receipt)}
+        }
+        $null=$publication.Remove('Receipts')
+        $Catalog.RegistryPublicationEvidence=$publication
     }
     foreach($key in @($index.Keys|Sort-Object -CaseSensitive)){if(!$conflicts.Contains($key)){$reviewed.Add($index[$key])}}
     $document=[ordered]@{Schema=1;Reviews=$reviewed.ToArray()}
