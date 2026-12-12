@@ -47,6 +47,7 @@ function Get-AdaptiveFrontierProfileDecision {
         $hardwareDenied=($rows.Count -gt 0 -and @($rows|Where-Object {$_.Measurement.Status -ceq 'HARDWARE_INELIGIBLE' -and $_.Measurement.Admission.TotalDeficitBytes -gt 0}).Count -eq $rows.Count)
         $status=if($winner.Count -eq 1){'PASS'}elseif($confirmedLow){'BELOW_FLOOR'}elseif($hardwareDenied){'RESOURCE_INELIGIBLE'}elseif($valid.Count -eq $rows.Count -and $valid.Count -gt 0 -and !$deferred){'NOT_QUALIFIED'}else{'UNCONFIRMED'}
         [ordered]@{Context=$ctx;Status=$status;MaximumRate=$maximum
+            RetrievalStatus=if($winner.Count -eq 1){$winner[0].Decision.RetrievalStatus}else{'NOT_QUALIFIED'}
             MinimumRate=if($winner.Count -eq 1){$winner[0].Decision.MinimumRate}else{$null}
             Probe=if($winner.Count -eq 1){$winner[0].Probe}else{$null}
             MedianTtftSec=if($winner.Count -eq 1){$winner[0].Measurement.MedianTtftSec}else{$null}
@@ -66,19 +67,19 @@ function Get-AdaptiveFrontierFinalists {
     # Never infer programming quality from size, precision, context or TTFT.
     $policy=Get-AdaptiveFrontierPolicy
     $best=@{}
-    foreach($profile in @($Profiles|Where-Object {$_.Phase -ceq 'B' -and $_.Terminal -ne $false})){
-        foreach($rung in @($profile.Decision.Rungs|Where-Object {$_.Status -ceq 'PASS'})){
-            $variant=$profile.Variant
-            $key="$($variant.BranchKey)|$($variant.SizeKey)|$($profile.Cache)|$($rung.Context)"
+    foreach($frontierProfile in @($Profiles|Where-Object {$_.Phase -ceq 'B' -and $_.Terminal -ne $false})){
+        foreach($rung in @($frontierProfile.Decision.Rungs|Where-Object {$_.Status -ceq 'PASS'})){
+            $variant=$frontierProfile.Variant
+            $key="$($variant.BranchKey)|$($variant.SizeKey)|$($frontierProfile.Cache)|$($rung.Context)"
             $weightIndex=[array]::IndexOf([object[]]$policy.Weights,[object]$variant.Quantization)
             if($weightIndex -lt 0){throw 'FRONTIER: invalid finalist weight.'}
             $old=$best[$key]
             if(!$old -or $weightIndex -gt $old.WeightIndex){
                 $best[$key]=[ordered]@{BranchKey=$variant.BranchKey;SizeKey=$variant.SizeKey;ParametersB=$variant.ParametersB
-                    Name=$variant.Name;Digest=$variant.Digest;Quantization=$variant.Quantization;Cache=$profile.Cache
+                    Name=$variant.Name;Digest=$variant.Digest;Quantization=$variant.Quantization;Cache=$frontierProfile.Cache
                     Context=$rung.Context;WeightIndex=$weightIndex;MinimumRate=$rung.MinimumRate;Probe=$rung.Probe
                     MedianTtftSec=$rung.MedianTtftSec;MedianPromptRate=$rung.MedianPromptRate;MinFreeRamBytes=$rung.MinFreeRamBytes
-                    Receipt=$profile.Receipt;QualityStatus='FUNCTIONAL_PENDING'}
+                    RetrievalStatus=$rung.RetrievalStatus;Receipt=$frontierProfile.Receipt;QualityStatus='FUNCTIONAL_PENDING'}
             }
         }
     }
@@ -142,12 +143,12 @@ function Invoke-AdaptiveFrontierSearch {
             continue
         }
         if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){$state.StopReason='TIME_BUDGET';$null=& $Save $state;return $state}
-        $profile=& $getProfile $variant $p.InitialCache 'A' $true
-        $status=if($profile -and $profile.Terminal){$profile.Decision.StatusMinimum}else{'UNCONFIRMED'}
-        $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Digest=$variant.Digest;Status=$status;Receipt=$profile.Receipt})
-        if($profile){$state.Profiles+=@($profile)}
+        $frontierProfile=& $getProfile $variant $p.InitialCache 'A' $true
+        $status=if($frontierProfile -and $frontierProfile.Terminal){$frontierProfile.Decision.StatusMinimum}else{'UNCONFIRMED'}
+        $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Digest=$variant.Digest;Status=$status;Receipt=$frontierProfile.Receipt})
+        if($frontierProfile){$state.Profiles+=@($frontierProfile)}
         if($status -ceq 'PASS'){$survivors.Add($size)}
-        elseif($status -ceq 'BELOW_FLOOR'){$cut=@{Digest=$variant.Digest;Receipt=$profile.Receipt}}
+        elseif($status -ceq 'BELOW_FLOOR'){$cut=@{Digest=$variant.Digest;Receipt=$frontierProfile.Receipt}}
         elseif($status -cne 'NOT_QUALIFIED'){$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
         $null=& $Save $state
     }
@@ -168,17 +169,17 @@ function Invoke-AdaptiveFrontierSearch {
                 if(!$variant){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MISSING_VARIANT");continue}
                 # A's Q4_0/Q2_K 8K probe checkpoints must be reused by the
                 # full profile callback where exact identities match.
-                $profile=& $getProfile $variant $cache 'B' $false
-                if(!$profile){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:UNCONFIRMED");continue}
-                $state.Profiles+=@($profile)
+                $frontierProfile=& $getProfile $variant $cache 'B' $false
+                if(!$frontierProfile){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:UNCONFIRMED");continue}
+                $state.Profiles+=@($frontierProfile)
                 $state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles)
                 $null=& $Save $state
-                if(!$profile.Terminal){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:INCOMPLETE_RECEIPT");continue}
-                if($profile.Decision.StatusMinimum -ceq 'BELOW_FLOOR'){break}
-                if($profile.Decision.StatusMinimum -ceq 'NOT_QUALIFIED'){continue}
-                if($profile.Decision.StatusMinimum -cne 'PASS'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MINIMUM_CONTEXT_UNCONFIRMED");continue}
-                if($profile.Decision.StatusTarget -eq 'UNCONFIRMED'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:TARGET_CONTEXT_UNCONFIRMED")}
-                if($cache -ceq $p.TargetCache -and $weight -ceq $p.TargetWeight -and $profile.Decision.StatusTarget -ceq 'PASS'){
+                if(!$frontierProfile.Terminal){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:INCOMPLETE_RECEIPT");continue}
+                if($frontierProfile.Decision.StatusMinimum -ceq 'BELOW_FLOOR'){break}
+                if($frontierProfile.Decision.StatusMinimum -ceq 'NOT_QUALIFIED'){continue}
+                if($frontierProfile.Decision.StatusMinimum -cne 'PASS'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MINIMUM_CONTEXT_UNCONFIRMED");continue}
+                if($frontierProfile.Decision.StatusTarget -eq 'UNCONFIRMED'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:TARGET_CONTEXT_UNCONFIRMED")}
+                if($cache -ceq $p.TargetCache -and $weight -ceq $p.TargetWeight -and $frontierProfile.Decision.StatusTarget -ceq 'PASS'){
                     $state.MaximumAchieved=$true;break
                 }
             }

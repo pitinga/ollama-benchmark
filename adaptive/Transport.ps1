@@ -8,18 +8,18 @@ function Test-AdaptiveGenerationWallBudgetExceeded {
 # Ollama sends explicit error objects (optionally with status) in NDJSON.
 # Keep these distinct from malformed protocol. Never log raw server text.
 function Assert-AdaptiveGenerationEvent {
-    param($Event,[switch]$FinalLine)
-    if ($Event -isnot [Collections.IDictionary]){throw 'HTTP_ERROR: generation event not an object.'}
-    if ($Event.Contains('error')){
-        if ($Event.error -isnot [string] -or [string]::IsNullOrWhiteSpace($Event.error) -or
-            $Event.error.Length -gt 16384 -or @($Event.Keys|Where-Object {$_ -cnotin @('error','status')}).Count -or
-            ($Event.Contains('status') -and ($Event.status -isnot [ValueType] -or $Event.status -is [bool] -or
-                $Event.status -lt 400 -or $Event.status -gt 599 -or [math]::Floor([double]$Event.status) -ne $Event.status))){
+    param([Alias('Event')]$GenerationEvent,[switch]$FinalLine)
+    if ($GenerationEvent -isnot [Collections.IDictionary]){throw 'HTTP_ERROR: generation event not an object.'}
+    if ($GenerationEvent.Contains('error')){
+        if ($GenerationEvent.error -isnot [string] -or [string]::IsNullOrWhiteSpace($GenerationEvent.error) -or
+            $GenerationEvent.error.Length -gt 16384 -or @($GenerationEvent.Keys|Where-Object {$_ -cnotin @('error','status')}).Count -or
+            ($GenerationEvent.Contains('status') -and ($GenerationEvent.status -isnot [ValueType] -or $GenerationEvent.status -is [bool] -or
+                $GenerationEvent.status -lt 400 -or $GenerationEvent.status -gt 599 -or [math]::Floor([double]$GenerationEvent.status) -ne $GenerationEvent.status))){
             throw 'HTTP_ERROR: malformed generation error event.'
         }
-        $errorHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Event.error))).ToLowerInvariant()
-        $errorStatus=if($Event.Contains('status')){[int]$Event.status}else{0}
-        $errorKind=switch -Regex ($Event.error){
+        $errorHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($GenerationEvent.error))).ToLowerInvariant()
+        $errorStatus=if($GenerationEvent.Contains('status')){[int]$GenerationEvent.status}else{0}
+        $errorKind=switch -Regex ($GenerationEvent.error){
             '^(?:context canceled|context deadline exceeded)$' {'CANCELLED';break}
             '(?i)out of memory|not enough memory|insufficient memory' {'RESOURCE';break}
             '(?i)kv[ _-]?cache|cache slot|cache type' {'CACHE';break}
@@ -30,8 +30,8 @@ function Assert-AdaptiveGenerationEvent {
         }
         throw "GENERATION_EVENT_ERROR: $errorKind status=$errorStatus sha256=$errorHash"
     }
-    if ($Event.done -isnot [bool]){throw 'HTTP_ERROR: generation event missing Boolean done.'}
-    if ($FinalLine -and !$Event.done){throw 'HTTP_ERROR: incomplete stream.'}
+    if ($GenerationEvent.done -isnot [bool]){throw 'HTTP_ERROR: generation event missing Boolean done.'}
+    if ($FinalLine -and !$GenerationEvent.done){throw 'HTTP_ERROR: incomplete stream.'}
 }
 # Bounded local-only transport, with no proxy or redirects.
 function Wait-AdaptiveHttpTask {

@@ -14,6 +14,7 @@ class BenchmarkPolicyTests(unittest.TestCase):
         default = benchmark_policy.load_policy()
         self.assertEqual(default["Contexts"], (8192, 65536))
         self.assertEqual(default["MinimumTokensPerSecond"], 10)
+        self.assertIs(default["RetrievalDecisionEnabled"], False)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "benchmark-policy.json"
             data = json.loads(benchmark_policy.DEFAULT_PATH.read_text(encoding="utf-8"))

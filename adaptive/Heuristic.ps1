@@ -210,7 +210,7 @@ function Get-AdaptiveReviewEvidence($Case,[string]$Answer) {
         $j=$candidate|ConvertFrom-Json -ErrorAction Stop
         $formatOk=($j.issues -is [array] -and $j.tests -is [array] -and $j.patch -is [string] -and ![string]::IsNullOrWhiteSpace($j.patch) -and @($j.issues|Where-Object {$_ -isnot [string]}).Count -eq 0 -and @($j.tests|Where-Object {$_ -isnot [string]}).Count -eq 0)
         if ($formatOk) { $patch=$j.patch }
-    } catch { }
+    } catch { Write-Verbose ('HEURISTIC_JSON_INVALID: '+$_.Exception.GetType().Name) }
     if ($Case.Id -eq 'powershell' -and $patch) {
         $tokens=$null;$errors=$null
         $null=[System.Management.Automation.Language.Parser]::ParseInput($patch,[ref]$tokens,[ref]$errors)

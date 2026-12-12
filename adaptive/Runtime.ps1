@@ -138,7 +138,7 @@ function Invoke-AdaptiveRuntimeProbe {
         [scriptblock]$RamAdmissionDelay={Start-Sleep -Milliseconds 1000},
         [scriptblock]$ProfileStart,
         [scriptblock]$ProfileVerify,
-        $ReviewCase
+        $ReviewCase,[switch]$EvaluateRetrieval
     )
     $isFrontierProbe=[bool]$Probe.PolicySha256
     if($isFrontierProbe -and $Probe.PolicySha256 -cne (Get-AdaptiveFrontierPolicy).PolicySha256){throw 'POLICY: runtime probe identity mismatch.'}
@@ -320,7 +320,8 @@ function Invoke-AdaptiveRuntimeProbe {
         }
         $stable=$true
         $retrieval=!$Probe.Retrieval
-        if ($Probe.Retrieval -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
+        $retrievalStatus=if(!$Probe.Retrieval){'NOT_REQUESTED'}elseif($isFrontierProbe -and !$policy.RetrievalDecisionEnabled -and !$EvaluateRetrieval){'DEFERRED_TO_QUALITY'}else{'NOT_ATTEMPTED'}
+        if ($Probe.Retrieval -and $retrievalStatus -cne 'DEFERRED_TO_QUALITY' -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
             & $reserve
             if($isFrontierProbe){
                 $challenge=New-AdaptiveFrontierRetrievalChallenge $Probe.InputTarget
@@ -347,6 +348,7 @@ function Invoke-AdaptiveRuntimeProbe {
                     $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
                     $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
             }
+            $retrievalStatus=if($retrieval){'PASSED'}else{'FAILED'}
             & $reserve
         }
         if ($ProfileVerify) {
@@ -421,7 +423,7 @@ function Invoke-AdaptiveRuntimeProbe {
         RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$effectiveGpuBytes;RunnerReportedGpuAllocationBytes=$allocation.size_vram
         GpuAccounting=if($effectiveGpuBytes -ne $allocation.size_vram){'CPU_AMX_RECONCILED'}else{'API_REPORTED'}}
     Write-Host ("[RAM] {0} | pre-load {1:N2} GiB | active min {2:N2} GiB | after unload {3:N2} GiB" -f $Probe.Id,($stats.BeforeLoad/1GB),($stats.ActiveMinimum/1GB),($stats.AfterUnload/1GB))
-    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval;RetrievalDiagnostic=$retrievalDiagnostic
+    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval;RetrievalStatus=$retrievalStatus;RetrievalDiagnostic=$retrievalDiagnostic
         Admission=$admission;MemoryObservation=$memoryObservation;MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
         LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$effectiveGpuBytes;RuntimeReportedGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
 }

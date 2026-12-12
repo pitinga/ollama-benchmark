@@ -33,7 +33,7 @@ try {
             try {
                 $version=(Invoke-AdaptiveLocalRequest '/api/version' $null 5 $deadline).Data.version
                 if ($version) {$ready=$true;break}
-            } catch { }
+            } catch { Write-Verbose ('SERVER_READINESS_PENDING: '+$_.Exception.GetType().Name) }
         }
         Start-Sleep -Milliseconds 300
     }

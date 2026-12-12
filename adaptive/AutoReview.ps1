@@ -187,6 +187,7 @@ function Get-AdaptiveRemoteGgufGeometry {
     try{$comparison=[AdaptiveBenchmark.GgufPrefix]::Compare($Prefix)}catch{
         # Metadata can fit while the complete tensor directory does not.
         # No comparison or Q5 permission from a partial directory.
+        Write-Verbose ('GGUF_TENSOR_DIRECTORY_UNVERIFIED: '+$_.Exception.GetType().Name)
     }
     [ordered]@{Architecture=$arch;ContextBufferBytes=$estimate.Bytes;PrefixSha256=(Get-AdaptiveSha256 $Prefix)
         PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method;Comparison=$comparison;MemoryGeometry=$row;MaximumContext=$ctx}

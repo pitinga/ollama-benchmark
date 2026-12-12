@@ -188,11 +188,11 @@ function Get-AdaptiveSourceWeightMatches {
         if($weights.Count -ne 1 -or $weights[0].Digest -cnotmatch '^[a-f0-9]{64}$' -or $weights[0].Bytes -le 0){continue}
         $key="$($weights[0].Digest):$($weights[0].Bytes)"
         if(!$index.ContainsKey($key)){continue}
-        $matches=$index[$key]
+        $sourceMatches=$index[$key]
         [ordered]@{Name=$candidate.Name;ManifestDigest=$candidate.Digest;ModelBlobDigest=$weights[0].Digest;ModelBytes=$weights[0].Bytes
             Status='EXACT_MODEL_LAYER_MATCH_AUTHOR_REVIEW_REQUIRED';ActualDeveloper=$null;Specialties=@()
-            MatchCount=$matches.Count;Matches=@($matches.ToArray()|Sort-Object {$_.Repository},{$_.Revision},{$_.Path}|Select-Object -First 16)
-            MatchesTruncated=($matches.Count -gt 16)}
+            MatchCount=$sourceMatches.Count;Matches=@($sourceMatches.ToArray()|Sort-Object {$_.Repository},{$_.Revision},{$_.Path}|Select-Object -First 16)
+            MatchesTruncated=($sourceMatches.Count -gt 16)}
     }
 }
 function Get-AdaptiveUpstreamSourceInventory {
@@ -658,10 +658,10 @@ function Get-AdaptiveHistoricalQwenSources {
                 if($Deadline -le [datetime]::UtcNow.AddSeconds(2) -or $attempts.Count -ge 4){break}
                 if($commit.id -cnotmatch '^[a-f0-9]{40}$' -or !$seen.Add([string]$commit.id)){continue}
                 $old=Get-AdaptiveUpstreamSourceObservation $source.Repository $Deadline $Fetcher -PinnedRevision $commit.id
-                $matches=@(Get-AdaptiveSourceWeightMatches $Catalog @($old))
+                $sourceMatches=@(Get-AdaptiveSourceWeightMatches $Catalog @($old))
                 $attempts.Add([ordered]@{Revision=$commit.id;Status=$old.Status;MetadataSha256=$old.MetadataSha256
-                    SourceSha256=$old.SourceSha256;ExactMatchedTags=$matches.Count})
-                if($matches.Count){$kept.Add($old)}
+                    SourceSha256=$old.SourceSha256;ExactMatchedTags=$sourceMatches.Count})
+                if($sourceMatches.Count){$kept.Add($old)}
             }
         }catch{$entry.ErrorType=$_.Exception.GetType().FullName;$entry.ErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))}
         $entry.Revisions=$attempts.ToArray();$receipts.Add($entry)
@@ -686,15 +686,15 @@ function Get-AdaptiveDocumentedRegistryTags {
             !$body.Contains('general-purpose chat') -or !$body.Contains('https://huggingface.co/Qwen')){throw 'SOURCE: missing reviewed author/scope markers.'}
         $section=[regex]::Match($body,'(?ms)^### Ollama\r?\n(?<section>.*?)(?=^### |\z)')
         if(!$section.Success){throw 'SOURCE: missing Ollama section.'}
-        $matches=[regex]::Matches($section.Groups['section'].Value,'(?m)^ollama run (?<tag>[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*)[ \t]*\r?$')
+        $sourceMatches=[regex]::Matches($section.Groups['section'].Value,'(?m)^ollama run (?<tag>[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*)[ \t]*\r?$')
     }elseif($Document.Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION'){
         if(!$body.Contains('Qwen2.5 is officially on Ollama') -or !$body.Contains('Qwen2.5-Instruct models of different sizes') -or
             !$body.Contains('You are Qwen, created by Alibaba Cloud. You are a helpful assistant.')){throw 'SOURCE: missing reviewed author/scope markers.'}
         $section=[regex]::Match($body,'(?ms)^## Quickstart\r?\n(?<section>.*?)(?=^## |\z)')
         if(!$section.Success){throw 'SOURCE: missing Quickstart section.'}
-        $matches=[regex]::Matches($section.Groups['section'].Value,'(?m)^-\s+\x60ollama run (?<tag>[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*)\x60[ \t]*\r?$')
+        $sourceMatches=[regex]::Matches($section.Groups['section'].Value,'(?m)^-\s+\x60ollama run (?<tag>[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9._-]*)\x60[ \t]*\r?$')
     }else{throw 'SOURCE: unknown reviewed publication document.'}
-    @($matches|ForEach-Object {$_.Groups['tag'].Value}|Sort-Object -CaseSensitive -Unique)
+    @($sourceMatches|ForEach-Object {$_.Groups['tag'].Value}|Sort-Object -CaseSensitive -Unique)
 }
 function Get-AdaptiveRegistryPublicationDocumentBytes {
     param($Document,[datetime]$Deadline)
@@ -733,18 +733,24 @@ function Get-AdaptiveDocumentedRegistryEvidence {
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw})
     $docs=[Collections.Generic.List[object]]::new();$bindings=[Collections.Generic.List[object]]::new();$receipts=[Collections.Generic.List[object]]::new()
     $issues=[Collections.Generic.List[object]]::new()
-    foreach($doc in Get-AdaptiveRegistryPublicationDocuments){
+    foreach($doc in @(Get-AdaptiveRegistryPublicationDocuments|Sort-Object @{Expression={if($_.Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION'){0}else{1}}})){
         if($Deadline -le [datetime]::UtcNow){break}
         try{
             [byte[]]$raw=& $DocumentFetcher $doc $Deadline
             $tags=@(Get-AdaptiveDocumentedRegistryTags $doc $raw)
             $sourceSha=Get-AdaptiveSha256 $raw
             $docs.Add([ordered]@{Id=$doc.Id;Sha256=$sourceSha;GitBlob=$doc.GitBlob;BytesBase64=[Convert]::ToBase64String($raw)})
-            foreach($name in $tags){
+            $initialWeight=(Get-AdaptiveFrontierPolicy).InitialWeight
+            $targets=@(foreach($candidate in $Catalog.Candidates){
+                if($candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or $candidate.DraftConfig){continue}
+                if($candidate.Name -cin $tags){[ordered]@{Candidate=$candidate;PublisherTag=$null};continue}
+                $publisherTag=Get-AdaptiveDocumentedVariantParent $doc $candidate
+                if($publisherTag -and $publisherTag -cin $tags){[ordered]@{Candidate=$candidate;PublisherTag=$publisherTag}}
+            })
+            foreach($entry in @($targets|Sort-Object @{Expression={if($_.PublisherTag -and $_.Candidate.Quantization -ceq $initialWeight){0}elseif(!$_.PublisherTag){1}else{2}}},@{Expression={$_.Candidate.SizeBytes}},@{Expression={$_.Candidate.Name}})){
                 if($Deadline -le [datetime]::UtcNow){break}
-                $targets=@($Catalog.Candidates|Where-Object {$_.Name -ceq $name -and $_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and !$_.DraftConfig})
-                if($targets.Count -ne 1){continue}
-                $target=$targets[0]
+                $target=$entry.Candidate;$name=$target.Name
+                if(@($Catalog.Candidates|Where-Object Name -ceq $name).Count -ne 1){continue}
                 try{
                     $live=& $ManifestFetcher $target.Family $target.Tag $Deadline
                     if($live.RawBytes -isnot [byte[]] -or $live.RawBytes.Length -gt 64KB){throw 'SOURCE: missing bounded raw registry manifest.'}
@@ -753,13 +759,16 @@ function Get-AdaptiveDocumentedRegistryEvidence {
                     $weights=@($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')
                     if($weights.Count -ne 1){throw 'SOURCE: expected one model layer.'}
                     $binding=[ordered]@{DocumentId=$doc.Id;DocumentedTag=$name;ManifestDigest=$manifest.Digest;RawManifestBase64=[Convert]::ToBase64String($live.RawBytes)}
+                    if($entry.PublisherTag){$binding.PublisherTag=$entry.PublisherTag}
                     $bindings.Add($binding)
-                    foreach($row in @($Catalog.Candidates|Where-Object {$_.Family -ceq $target.Family -and $_.Digest -ceq $target.Digest -and $_.ConfigDigest -ceq $target.ConfigDigest})){
+                    $receiptRows=if($entry.PublisherTag){@($target)}else{@($Catalog.Candidates|Where-Object {$_.Family -ceq $target.Family -and $_.Digest -ceq $target.Digest -and $_.ConfigDigest -ceq $target.ConfigDigest})}
+                    foreach($row in $receiptRows){
                         $e=[ordered]@{Method='PUBLISHER_DOCUMENTED_REGISTRY_V1';Name=$row.Name;ManifestDigest=$row.Digest
                             ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Distributor='Ollama';Specialties=@($doc.Specialties)
                             SourceRevision="https://github.com/$($doc.Repository)/blob/$($doc.Revision)/$($doc.Path)"
                             SourceSha256=$sourceSha;SourceReviewed=$true;PublicationDocumentId=$doc.Id;PublicationGitBlob=$doc.GitBlob
                             DocumentedTag=$name;RegistryConfigDigest=$manifest.ConfigDigest;ModelBlobDigest=$weights[0].Digest;ModelBytes=$weights[0].Bytes}
+                        if($entry.PublisherTag){$e.PublisherTag=$entry.PublisherTag;$e.PublicationScope='OFFICIAL_LIBRARY_QUANTIZED_DISTRIBUTION_V1'}
                         if(Test-AdaptiveDocumentedRegistryReceipt $row $e){$receipts.Add($e)}
                     }
                 }catch{$issues.Add([ordered]@{DocumentId=$doc.Id;Tag=$name;Status='REGISTRY_BINDING_UNVERIFIED';ErrorType=$_.Exception.GetType().FullName})}
@@ -785,20 +794,26 @@ function Assert-AdaptiveDocumentedRegistryEvidence {
     $tagIndex=@{};foreach($candidate in $Catalog.Candidates){$tagIndex[$candidate.Name]=$candidate}
     foreach($binding in $proof.Bindings){
         $key="$($binding.DocumentId)|$($binding.DocumentedTag)"
-        if(!$docIndex.ContainsKey($binding.DocumentId) -or $binding.DocumentedTag -cnotin $docIndex[$binding.DocumentId].Tags -or
+        if(!$docIndex.ContainsKey($binding.DocumentId) -or
             $bindingIndex.ContainsKey($key) -or $binding.RawManifestBase64.Length -gt 88000){throw 'SELECTION: invalid documented registry binding.'}
+        if($binding.PublisherTag){
+            $doc=@(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq $binding.DocumentId)
+            if($doc.Count -ne 1 -or $binding.PublisherTag -cnotin $docIndex[$binding.DocumentId].Tags -or
+                (Get-AdaptiveDocumentedVariantParent $doc[0] $tagIndex[$binding.DocumentedTag]) -cne $binding.PublisherTag){throw 'SELECTION: invalid documented variant parent.'}
+        }elseif($binding.DocumentedTag -cnotin $docIndex[$binding.DocumentId].Tags){throw 'SELECTION: undocumented registry tag.'}
         $manifest=ConvertFrom-AdaptiveRegistryManifest ([Convert]::FromBase64String($binding.RawManifestBase64)) ''
         $documented=$tagIndex[$binding.DocumentedTag]
         if($manifest.Digest -cne $binding.ManifestDigest -or !$documented -or
             $documented.Name -cne $binding.DocumentedTag -or $documented.Digest -cne $manifest.Digest -or
             $documented.ConfigDigest -cne $manifest.ConfigDigest){throw 'SELECTION: registry evidence or documented tag changed.'}
-        $bindingIndex.Add($key,$manifest)
+        $bindingIndex.Add($key,@{Manifest=$manifest;PublisherTag=$binding.PublisherTag})
     }
     foreach($row in $rows){
         $e=$row.SelectionEvidence;$key="$($e.PublicationDocumentId)|$($e.DocumentedTag)"
         if(!(Test-AdaptiveDocumentedRegistryReceipt $row $e) -or !$bindingIndex.ContainsKey($key) -or
             $docIndex[$e.PublicationDocumentId].Sha256 -cne $e.SourceSha256 -or $row.SelectionStatus -cne 'SELECTION_CANDIDATE'){throw 'SELECTION: invalid documented receipt.'}
-        $manifest=$bindingIndex[$key]
+        if($bindingIndex[$key].PublisherTag -cne $e.PublisherTag){throw 'SELECTION: publication scope mismatch.'}
+        $manifest=$bindingIndex[$key].Manifest
         $weights=@($manifest.Descriptors|Where-Object MediaType -ceq 'application/vnd.ollama.image.model')
         if($manifest.Digest -cne $row.Digest -or $manifest.ConfigDigest -cne $row.ConfigDigest -or
             $weights.Count -ne 1 -or $weights[0].Digest -cne $e.ModelBlobDigest -or $weights[0].Bytes -ne $e.ModelBytes){
@@ -869,9 +884,9 @@ function Set-AdaptiveAutomaticReviewedSelection {
             if(!@($eligible|Where-Object {@($_.ModelWeightDescriptors).Count -eq 1}).Count){continue}
             $source=Get-AdaptiveUpstreamSourceObservation $claim.Repository $Deadline $Fetcher -PinnedRevision $claim.Revision
             if($source.Status -ceq 'MODEL_CARD_COLLECTED_REVIEW_REQUIRED'){
-                $matches=@(Get-AdaptiveSourceWeightMatches @{Candidates=$eligible} @($source))
+                $sourceMatches=@(Get-AdaptiveSourceWeightMatches @{Candidates=$eligible} @($source))
                 $targetKeys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-                foreach($match in $matches){$null=$targetKeys.Add("$($match.Name)|$($match.ManifestDigest)")}
+                foreach($match in $sourceMatches){$null=$targetKeys.Add("$($match.Name)|$($match.ManifestDigest)")}
                 $targets=@($eligible|Where-Object {$targetKeys.Contains("$($_.Name)|$($_.Digest)")})
             }
         }else{continue}
@@ -902,7 +917,7 @@ function Set-AdaptiveAutomaticReviewedSelection {
     if($EnableDocumentedRegistry){
         # Resume only from the immutable same-inventory prior selection
         # already validated by the caller; recheck raw evidence locally.
-        if($PreviousSelection.RegistryPublicationEvidence -and @($PreviousSelection.RegistryPublicationEvidence.Documents).Count -eq @(Get-AdaptiveRegistryPublicationDocuments).Count){
+        if($PreviousSelection.RegistryPublicationEvidence -and @($PreviousSelection.RegistryPublicationEvidence.Documents).Count -eq @(Get-AdaptiveRegistryPublicationDocuments).Count -and @($PreviousSelection.RegistryPublicationEvidence.Bindings|Where-Object PublisherTag).Count){
             Assert-AdaptiveDocumentedRegistryEvidence $PreviousSelection
             $publication=@{}+$PreviousSelection.RegistryPublicationEvidence
             $publication.Receipts=@($PreviousSelection.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}|ForEach-Object SelectionEvidence)
@@ -993,10 +1008,10 @@ function Set-AdaptiveAutomaticReviewedSelection {
             if($rule.Status -ceq 'FIRST_PARTY_CARD_RULE_VERIFIED'){$ruleSources.Add($source);$ruleIndex.Add("$($source.Repository)|$($source.Revision)",$source)}
         }
         # Keep classification independent of technical eligibility.
-        $matches=@(Get-AdaptiveSourceWeightMatches $Catalog $ruleSources.ToArray())
+        $sourceMatches=@(Get-AdaptiveSourceWeightMatches $Catalog $ruleSources.ToArray())
         $targetIndex=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         foreach($target in $Catalog.Candidates){$targetIndex.Add([string]$target.Name,$target)}
-        foreach($match in $matches){
+        foreach($match in $sourceMatches){
             if($match.MatchesTruncated){$null=$conflicts.Add($match.Name);continue}
             $target=$targetIndex[$match.Name]
             foreach($binding in $match.Matches){
@@ -1031,7 +1046,7 @@ function Set-AdaptiveAutomaticReviewedSelection {
             CompletedRepositoryCount=$completed.Count;AttemptedRepositoryNames=$batch.AttemptedRepositoryNames
             SourceReceipts=@($sourceReceipts.Values|Sort-Object Repository)
             DeferredRepositories=@($batch.RepositoryPlan|Where-Object {!$completed.Contains($_)});EvidenceBudgetDeferred=$deferredEvidence;RetainedEvidenceBytes=$evidenceBytes
-            RuleVerifiedRepositories=$ruleSources.Count;ExactMatchedVariants=$matches.Count
+            RuleVerifiedRepositories=$ruleSources.Count;ExactMatchedVariants=$sourceMatches.Count
             ExactMatchedVariantsBeforeRules=$allMatches.Count;OriginalCardsAttempted=$baseFetches
             HistoricalSearch=if($history){[ordered]@{Coverage=$history.Coverage;EligibleRepositoryHints=$history.EligibleRepositoryHints;Repositories=$history.Repositories;RetainedExactMatchObservations=$history.Observations.Count}}else{$null}}
     }

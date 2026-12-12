@@ -153,7 +153,7 @@ function Get-OfficialLibraryDiscovery {
             foreach($family in $families){
                 $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
                 if($remaining -lt 1){break}
-                try{$sourcePageResults[$family]=@(& $FetchLinks "$source/$family" ([int][math]::Min(30,[math]::Floor($remaining))))}catch{}
+                try{$sourcePageResults[$family]=@(& $FetchLinks "$source/$family" ([int][math]::Min(30,[math]::Floor($remaining))))}catch{Write-Verbose ('SOURCE_HINT_FETCH_FAILED: '+$_.Exception.GetType().Name)}
             }
         }else{
             $sourcePages=@($families|ForEach-Object -Parallel {
@@ -163,7 +163,7 @@ function Get-OfficialLibraryDiscovery {
                 try{
                     $response=Invoke-WebRequest -Uri "https://ollama.com/library/$family" -TimeoutSec ([int][math]::Min(30,[math]::Floor($remaining))) -MaximumRedirection 0 -ErrorAction Stop
                     [ordered]@{Family=$family;Links=@($response.Links|ForEach-Object {$_.href})}
-                }catch{}
+                }catch{Write-Verbose ('SOURCE_HINT_FETCH_FAILED: '+$_.Exception.GetType().Name)}
             } -ThrottleLimit $ThrottleLimit)
             foreach($page in $sourcePages){$sourcePageResults[$page.Family]=$page.Links}
         }

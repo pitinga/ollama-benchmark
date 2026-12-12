@@ -12,9 +12,9 @@ function Get-AdaptivePrivateQualityPlan {
         $winner=$comparison.QualityReplayCandidate
     }
     if (!$winner) {return}
-    $profile=@($Node.Profiles|Where-Object {$_.Cache -ceq $winner.Cache -and $_.Campaign -ceq $winner.Campaign -and $_.SummarySha256 -ceq $winner.SummarySha256})
-    if ($profile.Count -ne 1) {throw 'QUALITY: ambiguous winning profile.'}
-    $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile[0] $Node.Digest $QueueIdentity
+    $winningProfile=@($Node.Profiles|Where-Object {$_.Cache -ceq $winner.Cache -and $_.Campaign -ceq $winner.Campaign -and $_.SummarySha256 -ceq $winner.SummarySha256})
+    if ($winningProfile.Count -ne 1) {throw 'QUALITY: ambiguous winning profile.'}
+    $data=Get-AdaptivePrivateQueueProfileEvidence $Root $winningProfile[0] $Node.Digest $QueueIdentity
     $qualification=$data.Qualifications[0]
     if($Node.FrontierFinalist -and ($data.EvaluationStage -cne $fp.PhaseB -or $data.PolicySha256 -cne $fp.PolicySha256 -or $qualification.Methodology -cne $fp.Methodology -or $qualification.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: legacy frontier receipt.'}
     $directory=Join-Path $Root $winner.Campaign
@@ -56,6 +56,21 @@ function Write-AdaptivePrivateFunctionalAdmission {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha) {throw 'QUALITY: functional admission changed.'}
     [ordered]@{Status='ADMISSION_PREPARED_NOT_EXECUTED';AdmissionSha256=$sha;ReplaySha256=$Plan.ReplaySha256;File=[IO.Path]::GetFileName($path)}
 }
+function Get-AdaptivePrivateRetrievalReceipt {
+    param($Plan)
+    if(!$Plan.Replay.PolicySha256){return}
+    $path=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "retrieval-quality-$($Plan.ReplaySha256).json") -MayNotExist
+    if(![IO.File]::Exists($path)){return}
+    $record=Read-AdaptiveStageJson $path
+    $e=$record.Receipt
+    if(!$e -or $record.Sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e)) -cne $record.Sha256 -or $e.Schema -ne 1 -or
+        $e.ReplaySha256 -cne $Plan.ReplaySha256 -or $e.PolicySha256 -cne $Plan.Replay.PolicySha256 -or
+        $e.Digest -cne $Plan.Replay.ManifestDigest -or $e.Cache -cne $Plan.Replay.Cache -or $e.Context -ne $Plan.Replay.Probe.Context -or
+        $e.Status -cnotin @('PASSED','FAILED') -or $e.Diagnostic.Method -cne 'INDEPENDENT_CONTEXT_MARKERS_V2' -or
+        $e.Diagnostic.Passed -isnot [bool] -or ($e.Status -ceq 'PASSED') -ne $e.Diagnostic.Passed){throw 'QUALITY: retrieval receipt integrity or identity mismatch.'}
+    $e
+}
 function Get-AdaptivePrivateHeuristicReceipt {
     param($Plan)
     $path=Assert-AdaptiveStagePath (Join-Path $Plan.Directory 'heuristic-summary.json') -MayNotExist
@@ -83,7 +98,9 @@ function Get-AdaptivePrivateHeuristicReceipt {
         }
     }
     if ($model.Attempted -ne $attempted -or $model.Valid -ne $valid -or $model.Completed -ne ($attempted -eq 14)) {throw 'QUALITY: inconsistent lexical summary counts.'}
-    [ordered]@{Status=if($model.Completed){'HEURISTIC_COMPLETED'}else{'HEURISTIC_RESUMABLE'}
+    $cognitiveReceipt=Get-AdaptivePrivateRetrievalReceipt $Plan
+    if($Plan.Replay.PolicySha256 -and !$cognitiveReceipt){return}
+    [ordered]@{Retrieval=$cognitiveReceipt;Status=if($model.Completed){'HEURISTIC_COMPLETED'}else{'HEURISTIC_RESUMABLE'}
         Campaign=$Plan.Replay.Campaign;ReplaySha256=$Plan.ReplaySha256;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
         Cache=$Plan.Replay.Cache;Context=$Plan.Replay.Probe.Context;Attempted=$attempted;Valid=$valid;Scheduled=14
         EvidencePct=$model.EvidencePct;ScoreType=$summary.ScoreType;FunctionalComplete=$false}
@@ -171,14 +188,26 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         }
         # Fresh minimum-context check establishes quantized KV evidence for this launch.
         # No credit from old log files or cached performance checkpoints.
+        $retrievalReceipt=Get-AdaptivePrivateRetrievalReceipt $plan
         $revalidation=@($plan.Qualification.ContextResults[0].BestSettings)
         if($plan.Replay.Probe.Context -ne $revalidation[0].Context){$revalidation+=@($plan.Replay.Probe)}
         foreach($probe in $revalidation){
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false}}
-            $check=Invoke-AdaptiveRuntimeProbe $catalog.Candidates[0] $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify
+            $evaluateRetrieval=([bool]$Node.FrontierFinalist -and !$retrievalReceipt -and $probe.Context -eq $plan.Replay.Probe.Context)
+            $check=Invoke-AdaptiveRuntimeProbe $catalog.Candidates[0] $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify -EvaluateRetrieval:$evaluateRetrieval
             if ($check.EffectiveProfile.Status -cne 'VERIFIED' -or $check.EffectiveProfile.EffectiveKvCache -cne $plan.Replay.Cache -or
                 !(Get-AdaptiveContextDecision $probe $check).ContextQualified) {
                 return @{Status='QUALITY_REVALIDATION_DEFERRED';Reason=$check.Status;Context=$probe.Context;FunctionalComplete=$false}
+            }
+            if($evaluateRetrieval){
+                if($check.RetrievalStatus -cnotin @('PASSED','FAILED') -or !$check.RetrievalDiagnostic){return @{Status='QUALITY_RETRIEVAL_DEFERRED';FunctionalComplete=$false}}
+                # Keep the cognitive result independent of programming scores.
+                # Bind it to the exact replay and verified measured context.
+                $retrievalReceipt=[ordered]@{Schema=1;ReplaySha256=$plan.ReplaySha256;PolicySha256=$plan.Replay.PolicySha256;Digest=$Node.Digest;Cache=$plan.Replay.Cache;Context=$probe.Context;Status=$check.RetrievalStatus;Diagnostic=$check.RetrievalDiagnostic}
+                $retrievalBytes=Get-AdaptiveJsonBytes $retrievalReceipt
+                $retrievalPath=Join-Path $plan.Directory "retrieval-quality-$($plan.ReplaySha256).json"
+                if(![IO.File]::Exists($retrievalPath)){Write-AdaptiveAtomicBytes $retrievalPath (Get-AdaptiveJsonBytes ([ordered]@{Sha256=(Get-AdaptiveSha256 $retrievalBytes);Receipt=$retrievalReceipt}))}
+                $retrievalReceipt=Get-AdaptivePrivateRetrievalReceipt $plan
             }
             $qualityCacheVerified.Value=$true
         }
@@ -193,6 +222,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         $receipt=Get-AdaptivePrivateHeuristicReceipt $plan
         if (!$receipt) {return @{Status='HEURISTIC_RESUMABLE';FunctionalComplete=$false}}
         $receipt.FunctionalAdmission=$functionalAdmission
+        if($retrievalReceipt){$receipt.Retrieval=$retrievalReceipt}
         if ($receipt.Status -ceq 'HEURISTIC_COMPLETED' -and !$TaskBundle) {
             $receipt.Functional=@{Status='FUNCTIONAL_DEFERRED_NO_SANDBOX';Complete=$false}
             $receipt.FunctionalComplete=$false

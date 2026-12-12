@@ -497,7 +497,7 @@ def adaptive_settings(args, model_digest):
             raise InfrastructureError("Missing or ambiguous winning measurement.")
         m = measured[0]
         if (m.get("Context") != ctx or m.get("Status") != "OK" or m.get("Stable") is not True
-                or (retrieval and m.get("RetrievalPassed") is not True)
+                or (retrieval and (not frontier or policy["RetrievalDecisionEnabled"]) and m.get("RetrievalPassed") is not True)
                 or len(m.get("Samples", [])) < repeats):
             raise InfrastructureError("Unstable or incomplete adaptive measurement.")
         if private:

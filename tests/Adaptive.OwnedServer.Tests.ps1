@@ -7,18 +7,18 @@ $root=Join-Path ([IO.Path]::GetTempPath()) ('owned-server-test-'+[guid]::NewGuid
 $null=[IO.Directory]::CreateDirectory($root)
 try {
     $envBefore=$env:OLLAMA_HOST
-    $profile=Get-AdaptiveControlledServerEnvironment q4_0 $root -Port 11435
-    Assert-Equal $profile.OLLAMA_HOST '127.0.0.1:11435' 'private loopback endpoint'
-    Assert-Equal $profile.OLLAMA_KV_CACHE_TYPE 'q4_0' 'quantized KV only'
-    Assert-Equal $profile.OLLAMA_NO_CLOUD '1' 'cloud disabled'
-    Assert-Equal $profile.OLLAMA_IGPU_ENABLE '1' 'integrated GPU explicitly enabled'
-    Assert-Equal $profile.OLLAMA_VULKAN '1' 'Vulkan explicitly enabled'
+    $testProfile=Get-AdaptiveControlledServerEnvironment q4_0 $root -Port 11435
+    Assert-Equal $testProfile.OLLAMA_HOST '127.0.0.1:11435' 'private loopback endpoint'
+    Assert-Equal $testProfile.OLLAMA_KV_CACHE_TYPE 'q4_0' 'quantized KV only'
+    Assert-Equal $testProfile.OLLAMA_NO_CLOUD '1' 'cloud disabled'
+    Assert-Equal $testProfile.OLLAMA_IGPU_ENABLE '1' 'integrated GPU explicitly enabled'
+    Assert-Equal $testProfile.OLLAMA_VULKAN '1' 'Vulkan explicitly enabled'
     $cpu=Get-AdaptiveControlledServerEnvironment q4_0 $root -Port 11435 -CpuOnly
     Assert-Equal $cpu.OLLAMA_VULKAN '0' 'CPU-only disables Vulkan discovery'
     Assert-Equal $cpu.OLLAMA_IGPU_ENABLE '0' 'CPU-only disables iGPU'
     foreach($key in @('CUDA_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','GGML_VK_VISIBLE_DEVICES','GPU_DEVICE_ORDINAL')){
         Assert-Equal $cpu[$key] '-1' "CPU-only device visibility: $key"
-        Assert-Equal ($profile.Contains($key)) $false "ordinary mode retains original environment: $key"
+        Assert-Equal ($testProfile.Contains($key)) $false "ordinary mode retains original environment: $key"
     }
     Assert-Equal $cpu.OLLAMA_KV_CACHE_TYPE 'q4_0' 'CPU mode retains cache'
     Assert-Equal $cpu.OLLAMA_NO_CLOUD '1' 'CPU mode retains local-only gate'

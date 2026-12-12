@@ -62,17 +62,17 @@ function Get-AdaptiveFunctionalSummaries {
         $hash=$Matches[1]
         if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $hash) {throw 'REPORT: functional admission integrity mismatch.'}
         $ad=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -AsHashtable
-        $matches=@($Performance.Qualifications|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest -and $_.QualityEligible -eq $true})
+        $admissionMatches=@($Performance.Qualifications|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest -and $_.QualityEligible -eq $true})
         if ($ad.protocol -cne '3.8' -or !(Get-AdaptiveFunctionalAdmission $ad.qualification $ad.ollama)) {throw 'REPORT: invalid functional admission.'}
         # During replay, prior functional artifacts can precede rehydration of
         # their corresponding performance qualification. Do not publish them
         # until the exact qualification has been restored and checked.
-        if ($matches.Count -eq 0 -and !$Performance.TraversalFinished -and @($Performance.Candidates|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest}).Count -eq 1) {
+        if ($admissionMatches.Count -eq 0 -and !$Performance.TraversalFinished -and @($Performance.Candidates|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest}).Count -eq 1) {
             $deferredAdmissions[$hash]=$true
             continue
         }
-        if ($matches.Count -ne 1) {throw 'REPORT: functional admission is not linked to this campaign.'}
-        $expected=Get-AdaptiveFunctionalAdmission $matches[0] $ad.ollama
+        if ($admissionMatches.Count -ne 1) {throw 'REPORT: functional admission is not linked to this campaign.'}
+        $expected=Get-AdaptiveFunctionalAdmission $admissionMatches[0] $ad.ollama
         if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $expected)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $ad))) {throw 'REPORT: qualification evidence changed.'}
         $admissions[$hash]=$ad
     }

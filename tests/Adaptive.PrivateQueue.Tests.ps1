@@ -110,8 +110,8 @@ try {
     $n.Profiles+=@((Make-Profile 'q4_0' 5))
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PERFORMANCE_RECORDED' '5 t/s never definitively rejected'
     # Production ordered references and persisted JSON round trip.
-    $orderedProfiles=@(foreach($profile in $n.Profiles){
-        [ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256}
+    $orderedProfiles=@(foreach($testProfile in $n.Profiles){
+        [ordered]@{Cache=$testProfile.Cache;Campaign=$testProfile.Campaign;SummarySha256=$testProfile.SummarySha256}
     })
     $orderedNode=[ordered]@{Digest=$digest;Profiles=$orderedProfiles}
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $orderedNode $queueId) 'PERFORMANCE_RECORDED' 'production ordered caches distinct'
@@ -269,7 +269,7 @@ try {
     Assert-Equal $comparison.QualityReplayCandidate.Cache 'q4_0' '16K profile identified'
     Assert-Equal $comparison.QualityReplayCandidate.Status 'RECORDED_NOT_REPLAYED' 'no quality claim'
     Assert-Equal $comparison.QualityComplete $false 'performance never marks quality complete'
-    $orderedNode=[ordered]@{Digest=$digest;Profiles=@(foreach($profile in $n.Profiles){[ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256}})}
+    $orderedNode=[ordered]@{Digest=$digest;Profiles=@(foreach($testProfile in $n.Profiles){[ordered]@{Cache=$testProfile.Cache;Campaign=$testProfile.Campaign;SummarySha256=$testProfile.SummarySha256}})}
     $comparison=Get-AdaptivePrivateQueueComparison $root $orderedNode $queueId
     Assert-Equal $comparison.Rungs[0].BothContextEvidenceValid $true 'production ordered comparison rows distinct'
     Assert-Equal $comparison.Rungs[0].PreferredMeasuredCache 'q4_0' 'ordered comparison retains winner'

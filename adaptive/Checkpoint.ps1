@@ -33,10 +33,10 @@ function Write-AdaptiveAtomicBytes {
 # The queue sets a unique, benchmark-owned session path under its locks.
 # No prompts, answers, raw HTTP bodies or private filesystem paths are logged.
 function Write-AdaptiveOperationalEvent {
-    param([Parameter(Mandatory)][string]$Event,[System.Collections.IDictionary]$Fields=@{})
+    param([Parameter(Mandatory)][Alias('Event')][string]$EventName,[System.Collections.IDictionary]$Fields=@{})
     $configured=Get-Variable -Name AdaptiveOperationLogPath -Scope Script -ErrorAction SilentlyContinue
     if (!$configured -or !$configured.Value){return}
-    $record=[ordered]@{Schema=1;Utc=[datetime]::UtcNow.ToString('o');Event=$Event;Fields=$Fields}
+    $record=[ordered]@{Schema=1;Utc=[datetime]::UtcNow.ToString('o');Event=$EventName;Fields=$Fields}
     $bytes=[Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $record -Depth 12 -Compress)+"`n")
     $file=[IO.FileStream]::new([string]$configured.Value,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try {$file.Write($bytes,0,$bytes.Length);$file.Flush($true)} finally {$file.Dispose()}

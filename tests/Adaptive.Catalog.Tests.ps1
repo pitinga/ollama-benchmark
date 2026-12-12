@@ -416,6 +416,25 @@ $docReceipt.ModelBlobDigest='0'*64
 Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong weight digest rejected'
 $docReceipt.ModelBlobDigest='b'*64;$docReceipt.RegistryConfigDigest='0'*64
 Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong config digest rejected'
+# Explicitly documented model size + exact observed official registry
+# variant, never a third-party name or upstream tensor equivalence.
+$variantDoc=Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION'
+$variantCandidate=@{Name='qwen2.5:0.5b-instruct-q2_K';Family='qwen2.5';Tag='0.5b-instruct-q2_K';Quantization='Q2_K';ParametersB=0.5;Digest=('d'*64);ConfigDigest=('c'*64);ConfigModelFamily='qwen2';ModelFormat='gguf';MetadataSource='official-manifest-and-config-v1';RegistryManifestUrl='https://registry.ollama.ai/v2/library/qwen2.5/manifests/0.5b-instruct-q2_K';Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})}
+Assert-Equal (Get-AdaptiveDocumentedVariantParent $variantDoc $variantCandidate) 'qwen2.5:0.5b' 'official instruct variant parent'
+$variantReceipt=@{Method='PUBLISHER_DOCUMENTED_REGISTRY_V1';Name=$variantCandidate.Name;ManifestDigest=$variantCandidate.Digest;ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Distributor='Ollama'
+    Specialties=@($variantDoc.Specialties);SourceRevision="https://github.com/$($variantDoc.Repository)/blob/$($variantDoc.Revision)/$($variantDoc.Path)";SourceSha256=('a'*64);SourceReviewed=$true
+    PublicationDocumentId=$variantDoc.Id;PublicationGitBlob=$variantDoc.GitBlob;DocumentedTag=$variantCandidate.Name;PublisherTag='qwen2.5:0.5b';PublicationScope='OFFICIAL_LIBRARY_QUANTIZED_DISTRIBUTION_V1';RegistryConfigDigest=$variantCandidate.ConfigDigest;ModelBlobDigest=('b'*64);ModelBytes=1234}
+Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $variantCandidate $variantReceipt) $true 'exact distribution structural binding'
+foreach($field in @('PublisherTag','ModelBlobDigest','RegistryConfigDigest','PublicationScope')){
+    $bad=@{}+$variantReceipt;$bad[$field]='invalid'
+    Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $variantCandidate $bad) $false "reject changed $field"
+}
+foreach($field in @('RegistryManifestUrl','ConfigModelFamily','Quantization','MetadataSource','Locality','Name')){
+    $bad=@{}+$variantCandidate;$bad[$field]='invalid'
+    Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $bad $variantReceipt) $false "reject changed $field"
+}
+$variantCandidate.SelectionEvidence=$variantReceipt;$variantCandidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $variantReceipt);$variantCandidate.SelectionStatus='SELECTION_CANDIDATE'
+Assert-Throws {Assert-AdaptiveDocumentedRegistryEvidence @{Candidates=@($variantCandidate)}} 'raw registry and document evidence mandatory for variant'
 Write-Host 'Publisher-document evidence controls passed.'
 
 # Owner-approved temporary rules: all residual repositories, case-insensitive.

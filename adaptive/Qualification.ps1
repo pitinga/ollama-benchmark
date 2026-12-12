@@ -55,9 +55,14 @@ function Get-AdaptiveContextDecision {
         }
     }
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
-    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context -Frontier:$isFrontierProbe
+    $retrievalGate=(!$decisionPolicy.RetrievalDecisionEnabled -or $retrieval)
+    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrievalGate -Stable:$valid -ContextTokens $Probe.Context -Frontier:$isFrontierProbe
     $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
-    $d.ContextEvidenceValid=[bool]($d.RateEvidenceValid -and $retrieval)
+    $d.ContextEvidenceValid=[bool]($d.RateEvidenceValid -and $retrievalGate)
+    if($isFrontierProbe){
+        $d.RetrievalStatus=if($Measurement.RetrievalStatus){$Measurement.RetrievalStatus}elseif($retrieval){'PASSED'}else{'FAILED'}
+        $d.RetrievalPassed=[bool]$retrieval
+    }
     $d.ContextQualified=[bool]($d.ContextEvidenceValid -and $d.MinimumRate -ge $decisionPolicy.QualityMinTokensPerSecond)
     $d.QualityEligible=[bool]($d.QualityEligible -and $d.ContextQualified)
     if (!$d.RateEvidenceValid) {$d.Prune=$false;$d.Status='UNCONFIRMED'}
@@ -71,7 +76,7 @@ function Invoke-AdaptiveRungProbe {
 }
 function Get-AdaptiveRungBest {
     param([object[]]$Rows)
-    # Prefer a retrieval-valid workload, then the greatest confirmed minimum
+    # Prefer a workload that passes the applicable policy, then the greatest confirmed minimum
     # generation speed; failed measurements never replace a valid baseline.
     $Rows|Sort-Object -Property @{Expression={[int]$_.Decision.ContextEvidenceValid};Descending=$true},
         @{Expression={[int]$_.Decision.RateEvidenceValid};Descending=$true},

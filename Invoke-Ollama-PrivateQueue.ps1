@@ -57,7 +57,7 @@ try {
         Write-Host "Automatic batch: $($inputs.BatchRole) | Catalog: $CatalogSha256 | Review: $ReviewSha256"
     }
     $catalog=Read-AdaptiveRemoteCatalog (Assert-AdaptiveStagePath $CatalogPath) $CatalogSha256 '0.40.21'
-    if($Discover -and $catalog.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'QUEUE: automatic discovery requires strict source selection.'}
+    if($catalog.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'QUEUE: strict source selection required for current benchmark.'}
 $null=Assert-AdaptiveStagePath $ReviewPath
 if ($ReviewSha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $ReviewPath -Algorithm SHA256).Hash -ine $ReviewSha256) {throw 'QUEUE: review snapshot digest mismatch.'}
 if ([IO.FileInfo]::new($ReviewPath).Length -gt 4MB) {throw 'QUEUE: review document exceeds metadata budget.'}
@@ -99,9 +99,9 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             foreach($field in @('ScreeningProfiles','Profiles')){
                 Assert-AdaptiveUniqueCacheEvidence @($old[0][$field]) -Scope 'frontier resume'
                 $phase=if($field -ceq 'ScreeningProfiles'){'A'}else{'B'}
-                foreach($profile in @($old[0][$field])){
-                    $null=Get-AdaptiveFrontierReceipt $root $queueId $node $profile $phase
-                    $node[$field]+= @($profile)
+                foreach($savedProfile in @($old[0][$field])){
+                    $null=Get-AdaptiveFrontierReceipt $root $queueId $node $savedProfile $phase
+                    $node[$field]+= @($savedProfile)
                 }
             }
         }
@@ -110,8 +110,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             if(!$auth){throw 'FRONTIER: resumed Q5 authorization missing.'}
             $node.Q5AuthorizationSha256=$auth.Sha256
             $node.Status='PENDING'
-            foreach($profile in $node.Profiles){
-                $profileIdentity=Read-AdaptiveStageJson (Join-Path $root "$($profile.Campaign)/identity.json")
+            foreach($savedProfile in $node.Profiles){
+                $profileIdentity=Read-AdaptiveStageJson (Join-Path $root "$($savedProfile.Campaign)/identity.json")
                 if($profileIdentity.Q5AuthorizationSha256 -cne $auth.Sha256){throw 'FRONTIER: resumed Q5 authorization changed.'}
             }
         }

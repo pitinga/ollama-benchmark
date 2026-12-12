@@ -10,7 +10,7 @@ function Read-AdaptiveFrontierPolicy {
     if(!$bytes.Length -or $bytes.Length -gt 16384){throw 'POLICY: invalid configuration size.'}
     $raw=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
     $c=ConvertFrom-Json -InputObject $raw -AsHashtable -ErrorAction Stop
-    $keys=@('MinimumContext','TargetContext','MinimumTokensPerSecond','KvCaches','WeightQuantizations','DesiredWeight','TuningAlternatives','TtftDecisionEnabled','PromptFraction','OutputTokens','Repeats')
+    $keys=@('MinimumContext','TargetContext','MinimumTokensPerSecond','KvCaches','WeightQuantizations','DesiredWeight','TuningAlternatives','TtftDecisionEnabled','RetrievalDecisionEnabled','PromptFraction','OutputTokens','Repeats')
     if($c -isnot [Collections.IDictionary] -or $c.Count -ne $keys.Count -or @($keys|Where-Object {$_ -cnotin @($c.Keys)}).Count){throw 'POLICY: unexpected configuration fields.'}
     foreach($key in @('MinimumContext','TargetContext','TuningAlternatives','OutputTokens','Repeats')){
         if($c[$key] -isnot [int] -and $c[$key] -isnot [long]){throw "POLICY: invalid integer $key."}
@@ -22,7 +22,7 @@ function Read-AdaptiveFrontierPolicy {
         $c.MinimumTokensPerSecond -le 0 -or $c.TuningAlternatives -lt 1 -or $c.TuningAlternatives -gt 8 -or
         $c.PromptFraction -lt 0.5 -or $c.PromptFraction -gt 0.8 -or $c.OutputTokens -lt 64 -or
         $c.OutputTokens -gt ($c.MinimumContext*(1-$c.PromptFraction)-128) -or $c.Repeats -lt 2 -or $c.Repeats -gt 10 -or
-        $c.TtftDecisionEnabled -isnot [bool] -or $c.TtftDecisionEnabled){throw 'POLICY: unsupported or unsafe benchmark configuration.'}
+        $c.TtftDecisionEnabled -isnot [bool] -or $c.TtftDecisionEnabled -or $c.RetrievalDecisionEnabled -isnot [bool]){throw 'POLICY: unsupported or unsafe benchmark configuration.'}
     # Supported ordered prefixes preserve the first-cache Q4 proof required
     # for Q5 authorization. Extending supported algorithms needs engineering.
     $supportedCaches=@('q4_0','q8_0')
@@ -36,7 +36,7 @@ function Read-AdaptiveFrontierPolicy {
     [ordered]@{Methodology='FRONTIER_POLICY_V2';PolicySha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
         MinimumContext=[int]$c.MinimumContext;TargetContext=[int]$c.TargetContext;Contexts=@([int]$c.MinimumContext,[int]$c.TargetContext)
         MinimumRate=[double]$c.MinimumTokensPerSecond;Caches=$caches;Weights=$weights
-        InitialWeight=$weights[0];InitialCache=$caches[0];TuningAlternatives=[int]$c.TuningAlternatives;TtftDecisionEnabled=$false
+        InitialWeight=$weights[0];InitialCache=$caches[0];TuningAlternatives=[int]$c.TuningAlternatives;TtftDecisionEnabled=$false;RetrievalDecisionEnabled=$c.RetrievalDecisionEnabled
         DesiredWeight=$c.DesiredWeight;TargetWeight=$weights[-1];TargetCache=$caches[-1]
         PromptFraction=[double]$c.PromptFraction;OutputTokens=[int]$c.OutputTokens;Repeats=[int]$c.Repeats
         PhaseA='FRONTIER_A';PhaseB='FRONTIER_B'}
@@ -61,6 +61,7 @@ function Get-AdaptivePolicy {
         QualityMinTokensPerSecond = if($Frontier){$frontierPolicy.MinimumRate}else{10.0}
         MinimumConfirmationSamples = if($Frontier){$frontierPolicy.Repeats}else{2}
         QuickOutputTokens = if($Frontier){$frontierPolicy.OutputTokens}else{64}
+        RetrievalDecisionEnabled = if($Frontier){$frontierPolicy.RetrievalDecisionEnabled}else{$true}
         PerformanceWorkload = 'RAW_CODE_CONTINUATION_V1'
         GenerationWallBudgetMultiplier = 2.0
         GenerationWallBudgetGraceSec = 15.0
@@ -133,11 +134,33 @@ function Get-AdaptiveRegistryPublicationDocuments {
             Path='docs/source/run_locally/ollama.md';GitBlob='42b447747b55f425b09fac14697a13fe9aabfb42';Architecture='qwen2';Specialties=@('GENERAL')}
     )
 }
+# Narrow publisher-documented Qwen2.5 instruct distribution. The exact
+# registry variant has its own digest; the documented size is attribution,
+# not an assertion of byte/tensor equality with another distribution.
+function Get-AdaptiveDocumentedVariantParent {
+    param($Document,$Candidate)
+    if($Document.Id -cne 'QWEN25_OLLAMA_DOCUMENTATION' -or $Candidate.Family -cne 'qwen2.5' -or
+        $Candidate.Name -cne "qwen2.5:$($Candidate.Tag)" -or
+        $Candidate.MetadataSource -cne 'official-manifest-and-config-v1' -or
+        $Candidate.RegistryManifestUrl -cne "https://registry.ollama.ai/v2/library/qwen2.5/manifests/$($Candidate.Tag)" -or
+        $Candidate.Locality -cne 'REMOTE_LOCAL_WEIGHTS_VERIFIED' -or $Candidate.ConfigModelFamily -cne $Document.Architecture -or
+        $Candidate.ModelFormat -cne 'gguf' -or $Candidate.DraftConfig -or $Candidate.Status -cne 'REMOTE_REVIEW_REQUIRED'){return}
+    $tagMatch=[regex]::Match([string]$Candidate.Tag,'^(?<size>0\.5|1\.5|3|7|14|32|72)b-instruct-(?<weight>q[2345]_[kK](?:_[mM])?)$')
+    if(!$tagMatch.Success -or $tagMatch.Groups['weight'].Value.ToUpperInvariant() -cne $Candidate.Quantization -or
+        $Candidate.Quantization -cnotin (Get-AdaptiveFrontierPolicy).Weights -or
+        ![double]::IsFinite([double]$Candidate.ParametersB) -or $Candidate.ParametersB -le 0){return}
+    "qwen2.5:$($tagMatch.Groups['size'].Value)b"
+}
 function Test-AdaptiveDocumentedRegistryReceipt {
     param($Candidate,$Evidence)
     $docs=@(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq $Evidence.PublicationDocumentId)
     if($docs.Count -ne 1){return $false}
     $doc=$docs[0]
+    if($Evidence.PublicationScope -or $Evidence.PublisherTag){
+        if($Evidence.PublicationScope -cne 'OFFICIAL_LIBRARY_QUANTIZED_DISTRIBUTION_V1' -or
+            $Evidence.DocumentedTag -cne $Candidate.Name -or
+            !$Evidence.PublisherTag -or (Get-AdaptiveDocumentedVariantParent $doc $Candidate) -cne $Evidence.PublisherTag){return $false}
+    }
     if($Evidence.SourceReviewed -ne $true -or $Evidence.ActualDeveloper -cne 'Alibaba / Qwen' -or
         $Evidence.BaseDeveloper -cne 'Alibaba / Qwen' -or $Evidence.Distributor -cne 'Ollama' -or
         $Evidence.SourceRevision -cne "https://github.com/$($doc.Repository)/blob/$($doc.Revision)/$($doc.Path)" -or
@@ -235,6 +258,7 @@ function Get-AdaptiveModelSelectionDecision {
     $labels=@('GENERAL','CODING','REASONING','VISION','EMBEDDING','RERANKING','AUDIO','IMAGE','VIDEO','TRANSLATION','MATH','SAFETY','OTHER')
     if(@($e.Specialties|Where-Object {$_ -isnot [string] -or $_ -cnotin $labels}).Count){return $result}
     $result.ActualDeveloper=$e.ActualDeveloper;$result.BaseDeveloper=$e.BaseDeveloper;$result.Distributor=$e.Distributor
+    if($e.PublicationScope){$result.PublicationScope=$e.PublicationScope;$result.PublisherTag=$e.PublisherTag}
     $result.Specialties=@($e.Specialties|Sort-Object -CaseSensitive -Unique)
     $result.SourceRevision=$e.SourceRevision;$result.Confidence=if($e.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'){'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT'}elseif($e.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'){'PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION'}else{'EXPLICIT_REVIEW_RECEIPT'}
     # Explicit review is a reviewer assertion; rule receipts record a

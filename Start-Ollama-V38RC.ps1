@@ -1,9 +1,13 @@
 #requires -Version 7.6
 [CmdletBinding()]
 param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $PSScriptRoot 'quality-data/tasks.json'),[string]$StateParent=$PSScriptRoot,
-    [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly,[switch]$WithFunctional)
+    [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly,[switch]$WithFunctional,
+    [string]$CatalogPath,[string]$CatalogSha256,[string]$ReviewPath,[string]$ReviewSha256)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
+$pinned=@(@($CatalogPath,$CatalogSha256,$ReviewPath,$ReviewSha256)|Where-Object {$_}).Count
+if($pinned -notin @(0,4) -or ($pinned -and $CheckOnly)){throw 'RC: supply all four pinned input parameters only for execution.'}
+$queueInputs=if($pinned){@{CatalogPath=$CatalogPath;CatalogSha256=$CatalogSha256;ReviewPath=$ReviewPath;ReviewSha256=$ReviewSha256}}else{@{Discover=$true}}
 if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cnotin @('7.6.10','7.7.0')){throw 'RC requires Windows and PowerShell 7.6.10 (LTS) or the previously tested 7.7.0.'}
 if (!$OllamaExecutable){
     $command=Get-Command ollama.exe -CommandType Application -All -ErrorAction Stop|Where-Object {[IO.File]::Exists($_.Source)}|Select-Object -First 1
@@ -52,7 +56,7 @@ if (!$WithFunctional){
         FunctionalStatus='FUNCTIONAL_DEFERRED_NO_SANDBOX';FunctionalScheduled=225;SweDeferred=105;FullQualityComplete=$false}|ConvertTo-Json -Compress
     if ($CheckOnly){return}
     Write-Host 'V3.8 RC: performance/context + eligible heuristic assessments; functional execution deferred (no sandbox).'
-    & (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') -Discover -OllamaExecutable $OllamaExecutable -Python '' -TaskBundle '' -StateParent $StateParent -Hours $Hours
+    & (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') @queueInputs -OllamaExecutable $OllamaExecutable -Python '' -TaskBundle '' -StateParent $StateParent -Hours $Hours
     return
 }
 if (!$Python){$Python=Join-Path $PSScriptRoot '.quality-venv/Scripts/python.exe'}
@@ -62,4 +66,4 @@ if (![IO.File]::Exists($TaskBundle)){throw 'RC requires the expanded-v5 task bun
 if ($LASTEXITCODE -ne 0){throw 'RC readiness failed; do not start the campaign.'}
 if ($CheckOnly){return}
 Write-Host 'V3.8 RC: 15 functional cohorts / 225 tasks + 14 heuristic fixtures; SWE deferred. Full release qualification remains open.'
-& (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') -Discover -OllamaExecutable $OllamaExecutable -Python $Python -TaskBundle $TaskBundle -StateParent $StateParent -Hours $Hours
+& (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') @queueInputs -OllamaExecutable $OllamaExecutable -Python $Python -TaskBundle $TaskBundle -StateParent $StateParent -Hours $Hours
