@@ -1,9 +1,13 @@
 # Project handoff — Ollama Benchmark
 
-**Last updated:** 2026-12-11  
+**Last updated:** 2026-12-12  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current integration branch:** `feature/v3.8-adaptive` — [draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), `main` currently `f6b2d35` (unrelated ROADMAP.md change since e4573b3); owner directs all PR #3 changes to `feature/v3.8-adaptive` only. Old work ref was identical at 812566d; deletion is authorized but not supported by current connector. Do not write to it or recreate it.
 **Latest validated hosted implementation:** `cac89a858c1b1085e85e5c49b72d0f04f2306324` passed all three applicable workflows (CAT-01 observed inventory acceptance; see checkpoint below); `69bdb7b175fa26f4a09c834da05cc3de8b1ec988` passed both applicable workflows; `d3b80a92f5801f94cd72e3d95ad6dbccd467b0fb` passed both applicable workflows; `65c3d2368a0224d75881a3fca61ab37bdb00d325` passed both applicable workflows; `53b5082fd1aff291f767f4384822fd14224da6f1` passed all three workflows; `fbd59b7` originally completed Phase 4 in hosted scope. See evidence below; physical validation and remaining CAT acceptance are open.
+
+## V3.8 — frontier validation result (2026-12-12 08:29 BRT)
+
+Production cutover `8eb55f397ff934232c7873105062169a11d45171`: [PowerShell run 48926578468](https://github.com/pitinga/ollama-benchmark/actions/runs/48926578468) PASS; [real integration run 48926578494](https://github.com/pitinga/ollama-benchmark/actions/runs/48926578494) FAIL before inference, step 5, job 150478433467. The unauthenticated GitHub REST release metadata request hit the shared runner IP API rate limit (03:42:19 UTC / 00:42:19 BRT); exit code 1. No new real inference artifacts or production 8K/64K acceptance. Next: use authenticated release metadata request with minimal read-only workflow permissions or rerun when rate limit clears; preserve exact versions, SHA256 checks, and all acceptance gates. No new run dispatched on this status check. Cross-batch catalog coverage and SWE controls remain open.
 
 ## V3.8 — production frontier cutover (2026-12-12 BRT)
 
