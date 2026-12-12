@@ -241,3 +241,38 @@ $failedScreen=Invoke-AdaptiveModelQualification $c 8 -ScreenOnly -Measure {param
 Assert-Equal $failedScreen.Prune $false 'failed screen is never below-floor evidence'
 Assert-Equal $failedScreen.StopReason 'GENERATION_ERROR_DEFERRED' 'defer not completed screen'
 Write-Host 'Two-stage screening controls passed.'
+
+# New methodology qualification lane: only 8K/64K, verified 10 t/s,
+# no quality eligibility for Phase A and no TTFT influence.
+$fc=@{Name='example:frontier';Digest=('f'*64);MaxContext=65536;Blocks=24}
+$fa=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -Measure {param($candidate,$probe);New-TestMeasurement $probe 10}
+Assert-Equal ($fa.ContextResults.Context -join ',') '8192' 'Phase A 8K only'
+Assert-Equal $fa.MaximumQualifiedContext 8192 'Phase A exact minimum threshold'
+Assert-Equal $fa.QualityEligible $false 'Phase A not functional admission'
+Assert-Equal $fa.Methodology 'FRONTIER_8K_64K_V1' 'new policy identity'
+$fb=Invoke-AdaptiveModelQualification $fc 8 -Frontier -Measure {param($candidate,$probe);New-TestMeasurement $probe 12}
+Assert-Equal ($fb.ContextResults.Context -join ',') '8192,65536' 'Phase B only two contexts'
+Assert-Equal $fb.QualityContext 65536 'largest verified quality context'
+$fbFallback=Invoke-AdaptiveModelQualification $fc 8 -Frontier -Measure {param($candidate,$probe);New-TestMeasurement $probe $(if($probe.Context -eq 8192){12}else{9})}
+Assert-Equal $fbFallback.QualityContext 8192 '64K failure preserves 8K'
+$slow8=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -Measure {param($candidate,$probe);New-TestMeasurement $probe 9.99}
+Assert-Equal $slow8.Prune $true 'new confirmed below-10 floor'
+Assert-Equal ($slow8.ContextResults.Context -join ',') '8192' 'slow 8K never tries 64K'
+$recovery8=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -Measure {param($candidate,$probe);New-TestMeasurement $probe $(if($probe.Batch -eq 512){10}else{9})}
+Assert-Equal $recovery8.Prune $false 'retain all applicable rescue alternatives'
+Assert-Equal $recovery8.MaximumQualifiedContext 8192 'last batch alternative passes'
+$unknown8=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -Measure {param($candidate,$probe);New-TestMeasurement $probe 8 $true $true}
+Assert-Equal $unknown8.Prune $false 'invalid workload cannot prune'
+$probeA=New-AdaptiveProbe 'ttft-a' 0 8 8192 0
+$probeB=New-AdaptiveProbe 'ttft-b' 0 4 8192 0
+$mA=New-TestMeasurement $probeA 20;$mB=New-TestMeasurement $probeB 20
+foreach($m in @($mA,$mB)){$m.MinFreeRamBytes=2GB;$m.MedianPromptRate=100}
+$mA.MedianTtftSec=100;$mB.MedianTtftSec=0.01
+$rowA=@{Probe=$probeA;Measurement=$mA;Decision=(Get-AdaptiveContextDecision $probeA $mA)}
+$rowB=@{Probe=$probeB;Measurement=$mB;Decision=(Get-AdaptiveContextDecision $probeB $mB)}
+$before=Get-AdaptiveMarginalObservation $rowA $rowB 'threads'
+$mA.MedianTtftSec=0.01;$mB.MedianTtftSec=100
+$after=Get-AdaptiveMarginalObservation $rowA $rowB 'threads'
+Assert-Equal $before.Stagnant $after.Stagnant 'TTFT is informational only'
+Assert-Equal $before.Stagnant $true 'identical rate RAM prompt throughput stagnant despite TTFT'
+Write-Host '8K/64K qualification and TTFT controls passed.'

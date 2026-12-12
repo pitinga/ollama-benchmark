@@ -4,10 +4,21 @@
 # both benchmark locks. No generated code executes in the PowerShell process.
 function Get-AdaptiveFunctionalAdmission {
     param([Parameter(Mandatory)]$Qualification,[Parameter(Mandatory)][string]$OllamaVersion)
-    if ($Qualification.QualityEligible -ne $true -or $Qualification.QualityContext -ne 16384 -or
-        $Qualification.Prune -ne $false -or [string]::IsNullOrWhiteSpace($OllamaVersion)) {return}
-    $rungs=@($Qualification.ContextResults|Select-Object -First 4)
-    if (($rungs.Context -join ',') -cne '2048,4096,8192,16384') {throw 'Missing sequential qualification.'}
+    if ($Qualification.QualityEligible -ne $true -or $Qualification.Prune -ne $false -or
+        [string]::IsNullOrWhiteSpace($OllamaVersion)) {return}
+    $frontier=($Qualification.Methodology -ceq 'FRONTIER_8K_64K_V1')
+    if($frontier){
+        if($Qualification.QualityContext -notin @(8192,65536) -or
+            $Qualification.QualityContext -ne $Qualification.MaximumQualifiedContext){return}
+        if($Qualification.QualityContext -eq 8192 -and @($Qualification.ContextResults|Where-Object {$_.Context -eq 65536 -and $_.Outcome -ceq 'QUALIFIED'}).Count){return}
+        $expected=if($Qualification.QualityContext -eq 65536){'8192,65536'}else{'8192'}
+        $rungs=@($Qualification.ContextResults|Where-Object {$_.Context -le $Qualification.QualityContext})
+        if(($rungs.Context -join ',') -cne $expected -or $Qualification.QualitySettings.Context -ne $Qualification.QualityContext){throw 'Missing frontier qualification.'}
+    }else{
+        if($Qualification.QualityContext -ne 16384){return}
+        $rungs=@($Qualification.ContextResults|Select-Object -First 4)
+        if (($rungs.Context -join ',') -cne '2048,4096,8192,16384') {throw 'Missing sequential qualification.'}
+    }
     foreach ($rung in $rungs) {
         if ($rung.Outcome -cne 'QUALIFIED' -or !$rung.Decision.ContextQualified) {throw 'Unqualified context rung.'}
     }

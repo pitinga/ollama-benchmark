@@ -1,0 +1,190 @@
+#requires -Version 7.2
+# Pure, bounded A/B/C search for one independently reviewed comparable branch.
+# The caller owns admission, measurement, immutable checkpoint persistence,
+# and actual functional sandbox. Never infer cross-weight pairing from tags.
+function Get-AdaptiveFrontierPolicy {
+    [ordered]@{Methodology='FRONTIER_8K_64K_V1';MinimumContext=8192;TargetContext=65536
+        MinimumRate=10.0;Caches=@('q4_0','q8_0');Weights=@('Q2_K','Q3_K_M','Q4_K_M','Q5_K_M')
+        InitialWeight='Q2_K';InitialCache='q4_0';TuningAlternatives=8;TtftDecisionEnabled=$false
+        DesiredWeight='Q4_K_M';TargetWeight='Q5_K_M';TargetCache='q8_0'}
+}
+function Get-AdaptiveFrontierProfileDecision {
+    param([Parameter(Mandatory)]$Variant,[ValidateSet('q4_0','q8_0')][string]$Cache,
+        [Parameter(Mandatory)]$Qualification,[switch]$ScreenOnly)
+    $p=Get-AdaptiveFrontierPolicy
+    if($Qualification.Methodology -cne $p.Methodology -or $Qualification.Digest -cne $Variant.Digest){
+        throw 'FRONTIER: qualification identity mismatch.'
+    }
+    $rungs=@($Qualification.ContextResults)
+    if($rungs.Count -gt 2 -or ($rungs.Count -and $rungs[0].Context -ne 8192) -or
+        ($rungs.Count -eq 2 -and $rungs[1].Context -ne 65536) -or ($ScreenOnly -and $rungs.Count -gt 1)){
+        throw 'FRONTIER: invalid context order.'
+    }
+    $results=@(foreach($rung in $rungs){
+        $ctx=[int]$rung.Context
+        $probes=@($Qualification.Probes|Where-Object {$_.Context -eq $ctx})
+        $measured=@($Qualification.Measurements|Where-Object {$_.Context -eq $ctx})
+        if(!$probes.Count -or $probes.Count -ne $rung.ProbeCount -or $measured.Count -ne $probes.Count -or
+            @($probes|ForEach-Object {$_.Id}|Sort-Object -Unique).Count -ne $probes.Count){throw 'FRONTIER: invalid rung measurements.'}
+        $rows=@(foreach($probe in $probes){
+            if($probe.InputTarget -ne [int][math]::Floor($ctx*0.65) -or $probe.OutputTarget -ne 192 -or
+                $probe.Repeats -ne 2 -or $probe.Retrieval -ne $true -or $probe.Thinking -ne $false){
+                throw 'FRONTIER: nonrepresentative workload.'
+            }
+            $m=@($measured|Where-Object {$_.Id -ceq $probe.Id})
+            if($m.Count -ne 1){throw 'FRONTIER: ambiguous probe measurement.'}
+            $d=Get-AdaptiveContextDecision $probe $m[0]
+            $verified=($m[0].EffectiveProfile.Status -ceq 'VERIFIED' -and
+                $m[0].EffectiveProfile.EffectiveKvCache -ceq $Cache -and $m[0].EffectiveProfile.FlashAttention -eq $true)
+            [ordered]@{Probe=$probe;Measurement=$m[0];Decision=$d;Verified=$verified}
+        })
+        $valid=@($rows|Where-Object {$_.Verified -and $_.Decision.RateEvidenceValid})
+        $winningProbeJson=ConvertTo-Json -InputObject $rung.BestSettings -Depth 16 -Compress
+        $winner=@($valid|Where-Object {$_.Decision.ContextQualified -and $_.Probe.Id -ceq $rung.BestSettings.Id -and
+            (ConvertTo-Json -InputObject $_.Probe -Depth 16 -Compress) -ceq $winningProbeJson})
+        $maximum=if($valid.Count){($valid|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
+        $deferred=@($rows|Where-Object {$_.Measurement.Status -match 'DEFERRED|UNCONFIRMED|PROFILE_UNVERIFIED|METADATA_REQUIRED|EARLY_GENERATION_CANCELLED'}).Count
+        $confirmedLow=($valid.Count -eq $rows.Count -and $null -ne $maximum -and $maximum -lt $p.MinimumRate -and
+            $rung.AllProbesConfirmed -eq $true -and $rung.Outcome -ceq 'BELOW_PERFORMANCE_FLOOR' -and !$deferred)
+        if($ctx -eq 8192 -and $confirmedLow -and $Qualification.Prune -ne $true){$confirmedLow=$false}
+        $status=if($winner.Count -eq 1){'PASS'}elseif($confirmedLow){'BELOW_FLOOR'}else{'UNCONFIRMED'}
+        [ordered]@{Context=$ctx;Status=$status;MaximumRate=$maximum
+            MinimumRate=if($winner.Count -eq 1){$winner[0].Decision.MinimumRate}else{$null}
+            Probe=if($winner.Count -eq 1){$winner[0].Probe}else{$null}
+            MedianTtftSec=if($winner.Count -eq 1){$winner[0].Measurement.MedianTtftSec}else{$null}
+            MedianPromptRate=if($winner.Count -eq 1){$winner[0].Measurement.MedianPromptRate}else{$null}
+            MinFreeRamBytes=if($winner.Count -eq 1){$winner[0].Measurement.MinFreeRamBytes}else{$null}
+            Complete=(!$deferred);ObservedProbes=$rows.Count}
+    })
+    if($results.Count -eq 2 -and $results[0].Status -cne 'PASS'){throw 'FRONTIER: 64K without verified 8K pass.'}
+    [ordered]@{Methodology=$p.Methodology;Digest=$Variant.Digest;Cache=$Cache;Rungs=$results
+        Status8K=if($results.Count){$results[0].Status}else{'UNCONFIRMED'}
+        Status64K=if($results.Count -eq 2){$results[1].Status}elseif($ScreenOnly){'NOT_REQUESTED'}elseif($Qualification.StopReason -ceq 'MODEL_CONTEXT_LIMIT'){'UNSUPPORTED_CONTEXT'}elseif($results.Count -and $results[0].Status -ceq 'PASS'){'UNCONFIRMED'}else{'NOT_ELIGIBLE'}
+        LargestQualifiedContext=if(@($results|Where-Object {$_.Status -ceq 'PASS'}).Count){(@($results|Where-Object {$_.Status -ceq 'PASS'})[-1]).Context}else{$null}}
+}
+function Get-AdaptiveFrontierFinalists {
+    param([object[]]$Profiles=@())
+    # Keep the best independently verified weight at each size/cache/context.
+    # Never infer programming quality from size, precision, context or TTFT.
+    $policy=Get-AdaptiveFrontierPolicy
+    $best=@{}
+    foreach($profile in @($Profiles|Where-Object {$_.Phase -ceq 'B'})){
+        foreach($rung in @($profile.Decision.Rungs|Where-Object {$_.Status -ceq 'PASS'})){
+            $variant=$profile.Variant
+            $key="$($variant.BranchKey)|$($variant.SizeKey)|$($profile.Cache)|$($rung.Context)"
+            $weightIndex=[array]::IndexOf([object[]]$policy.Weights,[object]$variant.Quantization)
+            if($weightIndex -lt 0){throw 'FRONTIER: invalid finalist weight.'}
+            $old=$best[$key]
+            if(!$old -or $weightIndex -gt $old.WeightIndex){
+                $best[$key]=[ordered]@{BranchKey=$variant.BranchKey;SizeKey=$variant.SizeKey;ParametersB=$variant.ParametersB
+                    Name=$variant.Name;Digest=$variant.Digest;Quantization=$variant.Quantization;Cache=$profile.Cache
+                    Context=$rung.Context;WeightIndex=$weightIndex;MinimumRate=$rung.MinimumRate;Probe=$rung.Probe
+                    MedianTtftSec=$rung.MedianTtftSec;MedianPromptRate=$rung.MedianPromptRate;MinFreeRamBytes=$rung.MinFreeRamBytes
+                    Receipt=$profile.Receipt;QualityStatus='FUNCTIONAL_PENDING'}
+            }
+        }
+    }
+    # An exact configuration is evaluated functionally only at its highest
+    # qualified context. Different sizes/weights/caches remain competitors.
+    $unique=@{}
+    foreach($row in $best.Values){
+        $key="$($row.Digest)|$($row.Cache)"
+        if(!$unique[$key] -or $row.Context -gt $unique[$key].Context){$unique[$key]=$row}
+    }
+    @($unique.Values|Sort-Object @{Expression={$_.ParametersB};Descending=$true},
+        @{Expression={$_.Context};Descending=$true},@{Expression={$_.WeightIndex};Descending=$true},@{Expression={$_.Cache}})
+}
+function Invoke-AdaptiveFrontierSearch {
+    param([Parameter(Mandatory)][object[]]$Variants,
+        [Parameter(Mandatory)][scriptblock]$MeasureProfile,
+        [Parameter(Mandatory)][datetime]$DeadlineUtc,
+        [scriptblock]$Save={param($state)})
+    $p=Get-AdaptiveFrontierPolicy
+    if(!$Variants.Count){throw 'FRONTIER: empty reviewed branch.'}
+    $branch=[string]$Variants[0].BranchKey
+    $bySize=@{};$digests=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($v in $Variants){
+        if(!$branch -or $v.BranchKey -cne $branch -or $v.BranchVerified -ne $true -or
+            $v.SizeKey -isnot [string] -or !$v.SizeKey -or $v.Digest -cnotmatch '^[a-f0-9]{64}$' -or
+            $v.Quantization -cnotin $p.Weights -or ![double]::IsFinite([double]$v.ParametersB) -or
+            $v.ParametersB -le 0 -or !$digests.Add($v.Digest)){throw 'FRONTIER: invalid or unreviewed variant identity.'}
+        if(!$bySize.ContainsKey($v.SizeKey)){$bySize[$v.SizeKey]=[ordered]@{SizeKey=$v.SizeKey;ParametersB=$v.ParametersB;Variants=@{}}}
+        $size=$bySize[$v.SizeKey]
+        if($size.ParametersB -ne $v.ParametersB -or $size.Variants.ContainsKey($v.Quantization)){throw 'FRONTIER: ambiguous same-size weight pairing.'}
+        $size.Variants[$v.Quantization]=$v
+    }
+    $sizes=@($bySize.Values|Sort-Object @{Expression={$_.ParametersB}},@{Expression={$_.SizeKey}})
+    if(@($sizes|ForEach-Object {$_.ParametersB}|Sort-Object -Unique).Count -ne $sizes.Count){throw 'FRONTIER: ambiguous parameter order.'}
+    $state=[ordered]@{Methodology=$p.Methodology;BranchKey=$branch;Phase='A';PhaseA=@();Profiles=@();Finalists=@()
+        MaximumAchieved=$false;Completed=$false;FunctionalComplete=$false;Unresolved=@();StopReason='IN_PROGRESS'}
+    # The service must return an immutable, exact source/hardware/cache-bound
+    # receipt plus qualification. It may reuse matching saved checkpoints.
+    $getProfile={param($variant,$cache,$stage,[bool]$screen)
+        if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){return $null}
+        $receipt=& $MeasureProfile $variant $cache $stage $screen $DeadlineUtc
+        if(!$receipt -or !$receipt.Qualification){return $null}
+        if(@($receipt).Count -ne 1 -or $receipt.Digest -cne $variant.Digest -or $receipt.Cache -cne $cache -or
+            $receipt.EvidenceSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'FRONTIER: invalid profile receipt binding.'}
+        $decision=Get-AdaptiveFrontierProfileDecision $variant $cache $receipt.Qualification -ScreenOnly:$screen
+        [ordered]@{Variant=$variant;Cache=$cache;Phase=$stage;Decision=$decision;Receipt=$receipt.EvidenceSha256}
+    }
+    $survivors=[Collections.Generic.List[object]]::new()
+    $cut=$null
+    foreach($size in $sizes){
+        if($cut){
+            $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Status='PRUNED_COMPARABLE_DESCENDANT';AncestorDigest=$cut.Digest;AncestorReceipt=$cut.Receipt})
+            $null=& $Save $state
+            continue
+        }
+        $variant=$size.Variants['Q2_K']
+        if(!$variant){
+            $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Status='MISSING_Q2_K'})
+            $state.Unresolved+=@("$($size.SizeKey):MISSING_Q2_K")
+            $null=& $Save $state
+            continue
+        }
+        if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){$state.StopReason='TIME_BUDGET';$null=& $Save $state;return $state}
+        $profile=& $getProfile $variant 'q4_0' 'A' $true
+        $status=if($profile){$profile.Decision.Status8K}else{'UNCONFIRMED'}
+        $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Digest=$variant.Digest;Status=$status;Receipt=$profile.Receipt})
+        if($profile){$state.Profiles+=@($profile)}
+        if($status -ceq 'PASS'){$survivors.Add($size)}
+        elseif($status -ceq 'BELOW_FLOOR'){$cut=@{Digest=$variant.Digest;Receipt=$profile.Receipt}}
+        else{$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
+        $null=& $Save $state
+    }
+    $state.Phase='B';$null=& $Save $state
+    foreach($size in @($survivors.ToArray()|Sort-Object @{Expression={$_.ParametersB};Descending=$true})){
+        foreach($cache in $p.Caches){
+            foreach($weight in $p.Weights){
+                if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){
+                    $state.StopReason='TIME_BUDGET';$state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles);$null=& $Save $state;return $state
+                }
+                $variant=$size.Variants[$weight]
+                if(!$variant){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MISSING_VARIANT");continue}
+                # A's Q4_0/Q2_K 8K probe checkpoints must be reused by the
+                # full profile callback where exact identities match.
+                $profile=& $getProfile $variant $cache 'B' $false
+                if(!$profile){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:UNCONFIRMED");continue}
+                $state.Profiles+=@($profile)
+                $state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles)
+                $null=& $Save $state
+                if($profile.Decision.Status8K -ceq 'BELOW_FLOOR'){break}
+                if($profile.Decision.Status8K -cne 'PASS'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:8K_UNCONFIRMED");continue}
+                if($profile.Decision.Status64K -eq 'UNCONFIRMED'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:64K_UNCONFIRMED")}
+                if($cache -ceq $p.TargetCache -and $weight -ceq $p.TargetWeight -and $profile.Decision.Status64K -ceq 'PASS'){
+                    $state.MaximumAchieved=$true;break
+                }
+            }
+            if($state.MaximumAchieved){break}
+        }
+        if($state.MaximumAchieved){break}
+    }
+    $state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles)
+    # The caller's isolated functional evaluator consumes this plan once per
+    # configuration at the largest qualified context. No synthetic score.
+    $state.Phase='C';$state.StopReason=if($state.MaximumAchieved){'MAXIMUM_64K_Q8_Q5_ACHIEVED'}else{'FRONTIER_SEARCH_EXHAUSTED'}
+    $state.Completed=($state.Unresolved.Count -eq 0)
+    $null=& $Save $state
+    $state
+}

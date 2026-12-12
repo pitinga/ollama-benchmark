@@ -31,7 +31,7 @@ concurrency:
 jobs:
   real-cpu-smoke:
     runs-on: windows-latest
-    timeout-minutes: 48
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -277,6 +277,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
             ${{ runner.temp }}/real-ollama-cache-transition.json
             ${{ runner.temp }}/real-ollama-sample-diagnostics.json
+            ${{ runner.temp }}/frontier-real-8k.json
             ${{ runner.temp }}/real-ollama-recovery.json
             ${{ runner.temp }}/real-ollama-phase4.json
             ${{ runner.temp }}/portable-operational.jsonl

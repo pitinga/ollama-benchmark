@@ -7,7 +7,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
-        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate,[switch]$ScreenOnly)
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate,[switch]$ScreenOnly,[switch]$Frontier)
     $privatePilotSession=$null
     $privatePilotSessionState=@{Session=$null;Restarts=0;GenerationRetries=0}
     $privatePilotError=$null
@@ -79,6 +79,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             RuntimeProfile=[ordered]@{Mode='PRIVATE_STAGED_MODEL_PILOT';ExecutableSha256=$privatePilotSession.ExecutableSha256;RequestedKvCache=$Cache
                 RequestedFlashAttention=$true;Backend='OBSERVED_ALLOCATION_ONLY';ProfileVerificationRequired=$true}
             ManifestDigest=$digest;ModelsDirectory=$privatePilotSession.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
+        if ($Frontier){$identity.Methodology='FRONTIER_8K_64K_V1'}
         if ($QueueIdentity) {$identity.QueueIdentity=$QueueIdentity}
         if ($q5Authorization){$identity.Q5AuthorizationSha256=$q5Authorization.Sha256}
         $privatePilotStore=New-AdaptiveCampaignStore $root $identity
@@ -131,7 +132,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$privatePilotCacheEvidence.Verified=$false}
             $measurement
         }
-        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft -ScreenOnly:$ScreenOnly
+        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft:(!$Frontier) -ScreenOnly:$ScreenOnly -Frontier:$Frontier
     } catch {
         $privatePilotError=$_
         throw
@@ -147,7 +148,7 @@ function Invoke-AdaptivePrivatePilotLocked {
     # because performance finished; quality and comparisons may remain.
     if ($EvictConfirmedRejected -and $deadline -gt [datetime]::UtcNow.AddSeconds(10)) {
         Assert-AdaptiveNoOutstandingOwnership $root
-        $decision=Write-AdaptivePrivatePilotRejection $root $digest $privatePilotStore
+        $decision=if(!$Frontier){Write-AdaptivePrivatePilotRejection $root $digest $privatePilotStore}
         if ($decision) {
             $eviction=Invoke-AdaptivePrivateStoreEviction $root $digest $ProtectedModelsDirectory $deadline $offline
             Write-Host "Private model retention: $($eviction.Status)"

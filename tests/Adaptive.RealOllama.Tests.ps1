@@ -81,7 +81,7 @@ $null=[IO.Directory]::CreateDirectory($root)
 $protected=if($env:OLLAMA_MODELS){$env:OLLAMA_MODELS}else{Join-Path $HOME '.ollama/models'}
 $protected=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($protected))
 $null=Assert-AdaptiveSeparateStorePath $root $protected
-$deadline=[datetime]::UtcNow.AddMinutes(9)
+$deadline=[datetime]::UtcNow.AddMinutes(13)
 $port=11435
 $exe=Assert-AdaptiveStagePath $OllamaExecutable
 $locks=Enter-AdaptiveCampaignLocks (Join-Path $root 'locks')
@@ -430,6 +430,17 @@ try {
         throw 'REAL_CI: missing or inconsistent real RAM observations.'
     }
     $decision=Get-AdaptiveContextDecision $probe $result
+    if($cache -ceq 'q4_0'){
+        $frontierProbe=New-AdaptiveProbe 'frontier-real-8k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
+        $frontierMeasurement=Invoke-AdaptiveCheckpointedProbe $store $local $frontierProbe $measure
+        $frontierDecision=Get-AdaptiveContextDecision $frontierProbe $frontierMeasurement
+        $frontierReceipt=[ordered]@{Methodology='FRONTIER_8K_64K_V1';Scope='HOSTED_SINGLE_8K_CONFIGURATION_ONLY';ManifestDigest=$local.Digest;WeightQuantization=$local.Quantization;Cache=$cache;Probe=$frontierProbe;Measurement=$frontierMeasurement;RateEvidenceValid=$frontierDecision.RateEvidenceValid;ContextQualified=$frontierDecision.ContextQualified;FullPhaseA=$false;FullPhaseB=$false;FullPhaseC=$false}
+        Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'frontier-real-8k.json') (Get-AdaptiveJsonBytes $frontierReceipt) -Replace
+        if($frontierMeasurement.EffectiveProfile.Status -cne 'VERIFIED' -or $frontierMeasurement.EffectiveProfile.EffectiveKvCache -cne 'q4_0' -or
+            !$frontierDecision.RateEvidenceValid){throw 'REAL_CI: 8K frontier workload not verified.'}
+        # A valid measured result can be slow or fail retrieval. Do not
+        # require a tiny smoke fixture to qualify or manufacture a pass.
+    }
     $resumed=Invoke-AdaptiveCheckpointedProbe $store $local $probe {throw 'REAL_CI: completed checkpoint was not reused.'}
     if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $result)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $resumed))){
         throw 'REAL_CI: checkpoint content changed.'
@@ -861,7 +872,7 @@ public static class AdaptiveHostedFault {
         Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
         Write-Host "REAL_CI: $faultKind recovered with valid measured samples and clean stop."
     }
-    $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_2K_ONLY';Commit=$env:GITHUB_SHA
+    $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_2K_AND_SINGLE_8K_PROBE_ONLY';Commit=$env:GITHUB_SHA
         Model=$candidate.Name;ManifestDigest=$manifest.Digest;Quantization=$local.Quantization;OllamaVersion='0.40.21'
         PowerShell=$PSVersionTable.PSVersion.ToString();RequestedContext=2048;RequestedGpuLayers=0
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention

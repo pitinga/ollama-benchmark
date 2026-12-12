@@ -44,7 +44,11 @@ namespace AdaptiveBenchmark {
         [DllImport("kernel32.dll", SetLastError=true)]
         static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
         [DllImport("kernel32.dll", SetLastError=true)]
-        static extern bool IsProcessInJob(IntPtr process, SafeFileHandle job, out bool result);
+        static extern bool IsProcessInJob(SafeFileHandle process, SafeFileHandle job, out bool result);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern SafeFileHandle OpenProcess(uint access, bool inherit, int processId);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool GetProcessTimes(SafeFileHandle process, out long creation, out long exit, out long kernel, out long user);
         [DllImport("kernel32.dll", SetLastError=true)]
         static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
 
@@ -85,10 +89,23 @@ namespace AdaptiveBenchmark {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         public bool Contains(Process process) {
-            bool result;
-            if (!IsProcessInJob(process.Handle, handle, out result))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            return result;
+            if (process == null) throw new ArgumentNullException(nameof(process));
+            // IsProcessInJob requires PROCESS_QUERY_INFORMATION, not
+            // PROCESS_ALL_ACCESS. Bind the fresh handle to creation time
+            // so PID reuse cannot turn another process into an owned one.
+            int pid = process.Id;
+            long expectedCreation = process.StartTime.ToUniversalTime().ToFileTimeUtc();
+            using (var query = OpenProcess(0x0400, false, pid)) {
+                if (query.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                long creation, exit, kernel, user;
+                if (!GetProcessTimes(query, out creation, out exit, out kernel, out user))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (creation != expectedCreation) return false;
+                bool result;
+                if (!IsProcessInJob(query, handle, out result))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return result;
+            }
         }
         public uint ActiveCount() {
             Accounting data;

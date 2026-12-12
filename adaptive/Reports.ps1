@@ -63,7 +63,7 @@ function Get-AdaptiveFunctionalSummaries {
         if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $hash) {throw 'REPORT: functional admission integrity mismatch.'}
         $ad=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -AsHashtable
         $matches=@($Performance.Qualifications|Where-Object {$_.Name -ceq $ad.qualification.Name -and $_.Digest -ceq $ad.qualification.Digest -and $_.QualityEligible -eq $true})
-        if ($ad.protocol -cne '3.8' -or $ad.qualification.QualityContext -ne 16384) {throw 'REPORT: invalid functional admission.'}
+        if ($ad.protocol -cne '3.8' -or !(Get-AdaptiveFunctionalAdmission $ad.qualification $ad.ollama)) {throw 'REPORT: invalid functional admission.'}
         # During replay, prior functional artifacts can precede rehydration of
         # their corresponding performance qualification. Do not publish them
         # until the exact qualification has been restored and checked.
@@ -89,7 +89,7 @@ function Get-AdaptiveFunctionalSummaries {
         $ad=$admissions[[string]$meta.source.admission_sha256]
         if (!$ad -or $meta.protocol -cne 'functional-adaptive-v2' -or $meta.model -cne $ad.qualification.Name -or
             (ConvertTo-AdaptiveDigest $meta.digest) -cne (ConvertTo-AdaptiveDigest $ad.qualification.Digest) -or
-            $meta.options.num_ctx -ne 16384 -or $meta.bundle_sha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'REPORT: unlinked functional summary.'}
+            $meta.options.num_ctx -ne $ad.qualification.QualityContext -or $meta.bundle_sha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'REPORT: unlinked functional summary.'}
         $suites=@(foreach ($suite in @($data.results.Keys|Sort-Object)) {
             if ($suite -cnotmatch '^[a-z0-9-]{1,80}$') {throw 'REPORT: invalid suite name.'}
             $score=$data.results[$suite]
@@ -104,7 +104,7 @@ function Get-AdaptiveFunctionalSummaries {
                 LowerBound=[math]::Round($lower,6);UpperBound=[math]::Round($upper,6)}
         })
         [ordered]@{Name=$meta.model;Digest=(ConvertTo-AdaptiveDigest $meta.digest);Run=$dir.Name
-            BundleSha256=$meta.bundle_sha256;Context=16384;Suites=$suites}
+            BundleSha256=$meta.bundle_sha256;Context=$ad.qualification.QualityContext;Suites=$suites}
     }
 }
 function New-AdaptiveReport {
@@ -207,7 +207,7 @@ function Write-AdaptiveCampaignReport {
         $lines.Add('# Ollama Benchmark V3.8')
         $lines.Add('')
         $lines.Add("Coverage: $($report.Coverage). Stage: $($report.EvaluationStage). Stage traversal: $($report.TraversalFinished). Screening complete: $($report.ScreeningCompleted). Full performance complete: $($report.PerformanceCompleted). Global catalog completeness is not asserted.")
-        $lines.Add("Candidates: $($report.StatusCounts.Total); measured: $($report.StatusCounts.Measured); 16K quality eligible: $($report.StatusCounts.Qualified); pending: $($report.StatusCounts.PendingQueue); blocked: $($report.StatusCounts.Blocked).")
+        $lines.Add("Candidates: $($report.StatusCounts.Total); measured: $($report.StatusCounts.Measured); quality eligible: $($report.StatusCounts.Qualified); pending: $($report.StatusCounts.PendingQueue); blocked: $($report.StatusCounts.Blocked).")
         $lines.Add("Recorded probe seconds (including reused checkpoints): $(ConvertTo-AdaptiveReportCell $report.Timing.MeasuredProbeElapsedSec). Current session seconds: $(ConvertTo-AdaptiveReportCell $report.Timing.SessionElapsedSec); remaining session seconds: $(ConvertTo-AdaptiveReportCell $report.Timing.SessionRemainingSec).")
         $range=$report.Timing.RemainingPerformanceRange
         if ($null -ne $range) {$lines.Add("Empirical pending-queue range: $($range.LowerSec)-$($range.UpperSec) seconds; not a completion guarantee.")}

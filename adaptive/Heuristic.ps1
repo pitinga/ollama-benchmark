@@ -238,7 +238,7 @@ function Invoke-AdaptiveHeuristicReviews {
         if (!(Get-AdaptiveFunctionalAdmission $qualification $Version)) {throw 'REVIEW: missing sequential quality admission.'}
         $candidate=@($Catalog.Candidates|Where-Object {$_.Name -ceq $qualification.Name -and $_.Digest -ceq $qualification.Digest})
         if ($candidate.Count -ne 1) {throw 'REVIEW: candidate identity mismatch.'}
-        $row=[ordered]@{Name=$qualification.Name;Digest=$qualification.Digest;Context=16384;Cases=@();Attempted=0;Valid=0;EvidencePct=$null;Completed=$false}
+        $row=[ordered]@{Name=$qualification.Name;Digest=$qualification.Digest;Context=$qualification.QualityContext;Cases=@();Attempted=0;Valid=0;EvidencePct=$null;Completed=$false}
         $results.Add($row)
         & $save
         foreach ($case in $cases) {

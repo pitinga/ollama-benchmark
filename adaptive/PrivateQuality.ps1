@@ -15,7 +15,8 @@ function Get-AdaptivePrivateQualityPlan {
     $identity=Read-AdaptiveStageJson (Join-Path $directory 'identity.json')
     if (!(Get-AdaptiveFunctionalAdmission $qualification $identity.OllamaVersion)) {throw 'QUALITY: missing sequential admission.'}
     # Verify every preceding rung, not merely the winning 16K summary.
-    foreach($rung in @($qualification.ContextResults|Select-Object -First 4)) {
+    $requiredRungs=if($qualification.Methodology -ceq 'FRONTIER_8K_64K_V1'){@($qualification.ContextResults|Where-Object {$_.Context -le $qualification.QualityContext})}else{@($qualification.ContextResults|Select-Object -First 4)}
+    foreach($rung in $requiredRungs) {
         $probe=$rung.BestSettings
         $recorded=@($qualification.Probes|Where-Object {$_.Id -ceq $probe.Id -and $_.Context -eq $probe.Context})
         $measured=@($qualification.Measurements|Where-Object {$_.Id -ceq $probe.Id -and $_.Context -eq $probe.Context})
@@ -57,14 +58,14 @@ function Get-AdaptivePrivateHeuristicReceipt {
         $summary.ScoreType -cne 'HEURISTIC_LEXICAL_EVIDENCE_NOT_FUNCTIONAL_CORRECTNESS' -or $summary.CasesPerVariant -ne 14 -or
         @($summary.Models).Count -ne 1) {throw 'QUALITY: invalid heuristic summary.'}
     $model=$summary.Models[0]
-    if ($model.Digest -cne $Plan.Replay.ManifestDigest -or $model.Name -cne 'benchmark-model:latest' -or $model.Context -ne 16384) {throw 'QUALITY: heuristic model identity mismatch.'}
+    if ($model.Digest -cne $Plan.Replay.ManifestDigest -or $model.Name -cne 'benchmark-model:latest' -or $model.Context -ne $Plan.Replay.Probe.Context) {throw 'QUALITY: heuristic model identity mismatch.'}
     $ids=@(Get-AdaptiveReviewCases|ForEach-Object {$_.Id})
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $attempted=0;$valid=0
     foreach($row in @($model.Cases)) {
         # Deferrals contain only a probe identity; they are not scores.
         $id=([string]$row.Id) -creplace '^review-',''
-        if ($id -cnotin $ids -or !$seen.Add($id) -or $row.Context -ne 16384) {throw 'QUALITY: unexpected lexical case.'}
+        if ($id -cnotin $ids -or !$seen.Add($id) -or $row.Context -ne $Plan.Replay.Probe.Context) {throw 'QUALITY: unexpected lexical case.'}
         if ($row.Status -cin @('OK','INVALID_SAMPLE')) {
             if ($row.CaseId -cne $id -or $row.EffectiveProfile.Status -cne 'VERIFIED' -or
                 $row.EffectiveProfile.EffectiveKvCache -cne $Plan.Replay.Cache -or $row.EffectiveProfile.FlashAttention -ne $true -or
@@ -76,7 +77,7 @@ function Get-AdaptivePrivateHeuristicReceipt {
     if ($model.Attempted -ne $attempted -or $model.Valid -ne $valid -or $model.Completed -ne ($attempted -eq 14)) {throw 'QUALITY: inconsistent lexical summary counts.'}
     [ordered]@{Status=if($model.Completed){'HEURISTIC_COMPLETED'}else{'HEURISTIC_RESUMABLE'}
         Campaign=$Plan.Replay.Campaign;ReplaySha256=$Plan.ReplaySha256;SummarySha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-        Cache=$Plan.Replay.Cache;Context=16384;Attempted=$attempted;Valid=$valid;Scheduled=14
+        Cache=$Plan.Replay.Cache;Context=$Plan.Replay.Probe.Context;Attempted=$attempted;Valid=$valid;Scheduled=14
         EvidencePct=$model.EvidencePct;ScoreType=$summary.ScoreType;FunctionalComplete=$false}
 }
 function Get-AdaptivePrivateQualityCompletion {
@@ -162,7 +163,9 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         }
         # Fresh 2K check establishes quantized KV evidence for this launch.
         # No credit from old log files or cached performance checkpoints.
-        foreach($probe in @($plan.Qualification.ContextResults[0].BestSettings,$plan.Replay.Probe)){
+        $revalidation=@($plan.Qualification.ContextResults[0].BestSettings)
+        if($plan.Replay.Probe.Context -ne $revalidation[0].Context){$revalidation+=@($plan.Replay.Probe)}
+        foreach($probe in $revalidation){
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false}}
             $check=Invoke-AdaptiveRuntimeProbe $catalog.Candidates[0] $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify
             if ($check.EffectiveProfile.Status -cne 'VERIFIED' -or $check.EffectiveProfile.EffectiveKvCache -cne $plan.Replay.Cache -or

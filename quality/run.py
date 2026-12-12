@@ -441,15 +441,24 @@ def adaptive_settings(args, model_digest):
         if not re.fullmatch(r"[a-f0-9]{64}", value):
             raise InfrastructureError("Invalid model digest.")
         return value
+    frontier = q.get("Methodology") == "FRONTIER_8K_64K_V1"
+    quality_context = q.get("QualityContext")
+    allowed_contexts = (8192, 65536) if frontier else (16384,)
+    allowed_max = (8192, 65536) if frontier else (16384, 32768, 65536)
     if (data.get("schema") != (2 if private else 1) or data.get("protocol") != "3.8"
             or not isinstance(data.get("ollama"), str) or not data["ollama"]
             or q.get("Name") != args.model or normalize(q.get("Digest")) != normalize(model_digest)
-            or q.get("QualityEligible") is not True or q.get("QualityContext") != 16384
-            or q.get("MaximumQualifiedContext") not in (16384, 32768, 65536)
+            or q.get("QualityEligible") is not True or quality_context not in allowed_contexts
+            or q.get("MaximumQualifiedContext") not in allowed_max
+            or (frontier and quality_context != q.get("MaximumQualifiedContext"))
             or q.get("Prune") is not False):
-        raise InfrastructureError("No compatible qualified 16K adaptive admission.")
-    expected = (2048, 4096, 8192, 16384)
-    rungs = q["ContextResults"][:4]
+        raise InfrastructureError("No compatible qualified adaptive admission.")
+    expected = ((8192, 65536) if quality_context == 65536 else (8192,)) if frontier else (2048, 4096, 8192, 16384)
+    rungs = q["ContextResults"][:len(expected)]
+    if frontier and quality_context == 8192 and any(row.get("Context") == 65536 and row.get("Outcome") == "QUALIFIED" for row in q["ContextResults"]):
+        raise InfrastructureError("Functional context is not the largest qualified frontier.")
+    if frontier and tuple(row.get("Context") for row in q["ContextResults"]) not in ((8192,), (8192, 65536)):
+        raise InfrastructureError("Invalid frontier context sequence.")
     if tuple(row.get("Context") for row in rungs) != expected:
         raise InfrastructureError("Missing sequential qualification rungs.")
     for ctx, rung in zip(expected, rungs):
@@ -521,7 +530,7 @@ def adaptive_settings(args, model_digest):
                 raise InfrastructureError("Adaptive performance threshold not confirmed.")
     winner = rungs[-1]["BestSettings"]
     if q.get("QualitySettings") != winner:
-        raise InfrastructureError("Functional settings differ from the 16K winner.")
+        raise InfrastructureError("Functional settings differ from the qualified context winner.")
     gpu, threads, batch = (winner.get(k) for k in ("Gpu", "Threads", "Batch"))
     if any(type(n) is not int for n in (gpu, threads, batch)) or gpu < -1 or threads < 0 or batch < 0:
         raise InfrastructureError("Invalid winning options.")
@@ -536,13 +545,13 @@ def adaptive_settings(args, model_digest):
             allowed.update(("DraftKind", "TargetBlobDigest", "DraftBlobDigest"))
     if set(winner) != allowed:
         raise InfrastructureError("Unsupported adaptive option profile.")
-    options = {"temperature": 0, "seed": 42, "num_ctx": 16384, "num_gpu": gpu, "num_predict": 1024}
+    options = {"temperature": 0, "seed": 42, "num_ctx": quality_context, "num_gpu": gpu, "num_predict": 1024}
     if threads:
         options["num_thread"] = threads
     if batch:
         options["num_batch"] = batch
     provenance = {"protocol": "3.8", "admission_sha256": hashlib.sha256(raw).hexdigest(),
-                  "qualified_context": 16384, "ollama": data["ollama"]}
+                  "qualified_context": quality_context, "ollama": data["ollama"]}
     if private:
         if "UseMMap" in winner:
             options["use_mmap"] = winner["UseMMap"]

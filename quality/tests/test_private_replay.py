@@ -61,6 +61,43 @@ class PrivateReplayTests(unittest.TestCase):
             with self.assertRaises(run.InfrastructureError):
                 run.adaptive_settings(args, "a" * 64)
 
+    def test_frontier_replay_uses_only_largest_verified_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "admission.json"
+            args = argparse.Namespace(adaptive_admission=path, model="benchmark-model:latest", private_broker=True)
+            for target in (8192, 65536):
+                data = self.admission()
+                q = data["qualification"]
+                q["Methodology"] = "FRONTIER_8K_64K_V1"
+                q["QualityContext"] = q["MaximumQualifiedContext"] = target
+                q["ContextResults"] = [q["ContextResults"][2]]
+                q["Probes"] = [q["Probes"][2]]
+                q["Measurements"] = [q["Measurements"][2]]
+                if target == 65536:
+                    from copy import deepcopy
+                    probe = deepcopy(q["Probes"][0])
+                    probe.update(Id="context-65536", Context=65536, InputTarget=int(65536 * .65))
+                    m = deepcopy(q["Measurements"][0])
+                    m.update(Id=probe["Id"], Context=65536)
+                    for sample in m["Samples"]:
+                        sample["InputTokens"] = probe["InputTarget"]
+                    q["ContextResults"].append({"Context": 65536, "Outcome": "QUALIFIED", "BestSettings": probe})
+                    q["Probes"].append(probe)
+                    q["Measurements"].append(m)
+                q["QualitySettings"] = q["Probes"][-1]
+                replay = json.loads(data["replay_json"])
+                replay["Probe"] = q["QualitySettings"]
+                raw = json.dumps(replay, separators=(",", ":"))
+                data.update(replay_json=raw, replay_sha256=hashlib.sha256(raw.encode()).hexdigest())
+                path.write_text(json.dumps(data))
+                options, provenance = run.adaptive_settings(args, "a" * 64)
+                self.assertEqual(options["num_ctx"], target)
+                self.assertEqual(provenance["qualified_context"], target)
+                q["Measurements"][-1]["Samples"][0]["Rate"] = 9.99
+                path.write_text(json.dumps(data))
+                with self.assertRaises(run.InfrastructureError):
+                    run.adaptive_settings(args, "a" * 64)
+
     def test_speculative_replay_requires_effective_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "admission.json"

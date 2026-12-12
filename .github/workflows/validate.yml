@@ -82,6 +82,8 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.Qualification.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive qualification tests failed' }
+          & pwsh -NoProfile -File tests/Adaptive.Frontier.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Adaptive frontier tests failed' }
       - name: Run V3.8 functional handoff tests
         shell: pwsh
         run: |
@@ -206,6 +208,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version metadata tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Qualification.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version qualification tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Frontier.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version frontier tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Functional.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version functional handoff tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Compression.Tests.ps1
@@ -270,6 +274,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version metadata tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Qualification.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version qualification tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.Frontier.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-version frontier tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Functional.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version functional handoff tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Compression.Tests.ps1

@@ -103,7 +103,7 @@ function Get-AdaptivePilotServerIdentity {
 function Invoke-AdaptivePerformanceCampaign {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure,
-        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization,[switch]$EnableVerifiedDraft,[switch]$ScreenOnly)
+        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization,[switch]$EnableVerifiedDraft,[switch]$ScreenOnly,[switch]$Frontier)
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
@@ -133,7 +133,7 @@ function Invoke-AdaptivePerformanceCampaign {
     $summaryPath=Join-Path $Store.Directory 'performance-summary.json'
     $save={
         $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
-            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray();EvaluationStage=if($ScreenOnly){'SCREENING_2K'}else{'FULL'}
+            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray();EvaluationStage=if($Frontier){if($ScreenOnly){'FRONTIER_A_8K'}else{'FRONTIER_B_8K_64K'}}elseif($ScreenOnly){'SCREENING_2K'}else{'FULL'}
             TraversalFinished=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE')}).Count -eq 0)
             Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE','METADATA_REQUIRED','REMOTE_METADATA_REQUIRED','REMOTE_REVIEW_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED') -or $_.DeferredProbes -gt 0 -or $_.StopReason -in @('UNCONFIRMED','GENERATION_ERROR_DEFERRED')}).Count -eq 0)
             UpdatedUtc=[datetime]::UtcNow.ToString('o')}
@@ -150,7 +150,7 @@ function Invoke-AdaptivePerformanceCampaign {
         }
         if (!$candidate) {break}
         $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $campaignEvidenceStore $c $p $campaignMeasureService}
-        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap -EnableVerifiedDraft:$EnableVerifiedDraft -ScreenOnly:$ScreenOnly
+        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap -EnableVerifiedDraft:$EnableVerifiedDraft -ScreenOnly:$ScreenOnly -Frontier:$Frontier
         $candidate.Status=$qualification.Status
         $candidate.QualityEligible=$qualification.QualityEligible
         $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext
@@ -158,7 +158,7 @@ function Invoke-AdaptivePerformanceCampaign {
         $candidate.DeferredProbes=@($qualification.Measurements|Where-Object {$_.Id -cnotmatch '^draft-' -and $_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED|EARLY_GENERATION_CANCELLED'}).Count
         $candidate.SpeculativeDeferredProbes=@($qualification.Measurements|Where-Object {$_.Id -cmatch '^draft-' -and $_.Status -match 'DEFERRED|METADATA_REQUIRED|PROFILE_UNVERIFIED|EARLY_GENERATION_CANCELLED'}).Count
         $results.Add($qualification);$history.Add($candidate.Family)
-        foreach ($skipped in @(Get-AdaptivePrunedDescendants $candidate $qualification $queue)) {
+        foreach ($skipped in @(if(!$Frontier){Get-AdaptivePrunedDescendants $candidate $qualification $queue})) {
             $descendant=$queue|Where-Object {$_.Name -ceq $skipped.Name}|Select-Object -First 1
             $descendant.Status=$skipped.Status;$descendant.PrunedBy=$skipped.Ancestor
         }

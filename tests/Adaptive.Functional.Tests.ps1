@@ -12,3 +12,13 @@ $failed=$false
 try {Get-AdaptiveFunctionalAdmission $q '0.40.21'|Out-Null}catch{$failed=$true}
 if (!$failed) {throw 'Failed rung admitted'}
 Write-Host '3 functional handoff assertions passed.'
+
+$frontierAdmission=@{Methodology='FRONTIER_8K_64K_V1';QualityEligible=$true;QualityContext=8192;MaximumQualifiedContext=8192;Prune=$false
+    QualitySettings=@{Context=8192};ContextResults=@(@{Context=8192;Outcome='QUALIFIED';Decision=@{ContextQualified=$true}})}
+if(!(Get-AdaptiveFunctionalAdmission $frontierAdmission '0.40.21')){throw '8K functional admission missing'}
+$frontierAdmission.QualityContext=65536;$frontierAdmission.MaximumQualifiedContext=65536;$frontierAdmission.QualitySettings.Context=65536
+$frontierAdmission.ContextResults+=@(@{Context=65536;Outcome='QUALIFIED';Decision=@{ContextQualified=$true}})
+if(!(Get-AdaptiveFunctionalAdmission $frontierAdmission '0.40.21')){throw '64K functional admission missing'}
+$frontierAdmission.QualityEligible=$false
+if(Get-AdaptiveFunctionalAdmission $frontierAdmission '0.40.21'){throw 'screening incorrectly admitted to functional phase'}
+Write-Host 'Frontier functional admission controls passed.'

@@ -70,12 +70,17 @@ function Invoke-AdaptiveOwnedServerRequest {
     $ownedRequestSession=$Session
     $ownedRequestRunnerHandles=[Collections.Generic.List[object]]::new()
     $ownedRequestTrackRunner=($Path -ceq '/api/generate' -and $Body -and $Body.stream -eq $true -and $Session.Process -is [Diagnostics.Process])
+    try {
     if ($ownedRequestTrackRunner){
         foreach($runnerInfo in @(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object ParentProcessId -eq $Session.Process.Id)){
             $runnerHandle=Get-Process -Id $runnerInfo.ProcessId -ErrorAction SilentlyContinue
             if (!$runnerHandle){continue}
-            if (!$runnerHandle.HasExited -and $Session.Job.Contains($runnerHandle)){$ownedRequestRunnerHandles.Add($runnerHandle)}
-            else{$runnerHandle.Dispose()}
+            $tracked=$false
+            try{
+                if (!$runnerHandle.HasExited -and $Session.Job.Contains($runnerHandle)){
+                    $ownedRequestRunnerHandles.Add($runnerHandle);$tracked=$true
+                }
+            }finally{if(!$tracked){$runnerHandle.Dispose()}}
         }
     }
     $ownedRequestGuard={
@@ -94,7 +99,6 @@ function Invoke-AdaptiveOwnedServerRequest {
     }
     $observerArgs=@{}
     if ($FirstTextObserver){$observerArgs.FirstTextObserver=$FirstTextObserver}
-    try {
         $response=Invoke-AdaptiveLocalRequest $Path $Body $Timeout $Deadline $ownedRequestGuard -GenerationWallBudgetSec $WallBudget -Port $Session.Port @observerArgs
         Assert-AdaptiveOwnedServer $Session
         $response
