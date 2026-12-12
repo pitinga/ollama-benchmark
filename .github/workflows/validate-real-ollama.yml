@@ -53,10 +53,17 @@ jobs:
           if ($a.Hash -cne $b.Hash) {throw 'Non-deterministic portable build'}
       - name: Download exact upstream releases and verify asset digests
         shell: pwsh
+        env:
+          RELEASE_API_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_API_TOKEN)) {throw 'Release metadata authentication unavailable.'}
+          $releaseApiToken=ConvertTo-SecureString $env:RELEASE_API_TOKEN -AsPlainText -Force
+          Remove-Item Env:RELEASE_API_TOKEN
           function Get-VerifiedReleaseZip($Repository,$Tag,$Asset,$Destination) {
-            $release=Invoke-RestMethod "https://api.github.com/repos/$Repository/releases/tags/$Tag" -TimeoutSec 30
+            # Authenticate only the fixed GitHub REST metadata endpoint.
+            # Never forward the credential to redirects or asset downloads.
+            $release=Invoke-RestMethod "https://api.github.com/repos/$Repository/releases/tags/$Tag" -Authentication Bearer -Token $releaseApiToken -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json'} -TimeoutSec 30
             $selected=@($release.assets|Where-Object name -ceq $Asset)
             if ($release.tag_name -cne $Tag -or $selected.Count -ne 1 -or
                 $selected[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$' -or
