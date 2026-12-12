@@ -435,6 +435,17 @@ foreach($field in @('RegistryManifestUrl','ConfigModelFamily','Quantization','Me
 }
 $variantCandidate.SelectionEvidence=$variantReceipt;$variantCandidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $variantReceipt);$variantCandidate.SelectionStatus='SELECTION_CANDIDATE'
 Assert-Throws {Assert-AdaptiveDocumentedRegistryEvidence @{Candidates=@($variantCandidate)}} 'raw registry and document evidence mandatory for variant'
+$variantReview=@{ManifestDigest=$variantCandidate.Digest;GeometryVerified=$true;Geometry=@{Architecture='qwen2';MemoryGeometry=@{}}}
+$variantBranch=Get-AdaptiveDocumentedComparableBranch $variantCandidate $variantReview
+Assert-Equal $variantBranch.Release '2.5' 'documented quantized parent supplies release'
+Assert-Equal $variantBranch.ModelKind 'dense' 'independently reviewed dense geometry'
+$invalidVariantReview=@{}+$variantReview
+$invalidVariantReview.Geometry=@{Architecture='qwen2';MemoryGeometry=@{ExpertGeometry=@{Experts=8}}}
+Assert-Equal ($null -eq (Get-AdaptiveDocumentedComparableBranch $variantCandidate $invalidVariantReview)) $true 'expert geometry cannot inherit dense branch'
+foreach($field in @('ManifestDigest','Name','SourceSha256','Method')){
+    $bad=@{}+$variantReceipt;$bad[$field]='invalid'
+    Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $variantCandidate $bad) $false "reject altered receipt identity $field"
+}
 Write-Host 'Publisher-document evidence controls passed.'
 
 # Owner-approved temporary rules: all residual repositories, case-insensitive.

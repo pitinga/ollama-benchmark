@@ -40,6 +40,16 @@ function Get-AdaptiveContextDecision {
     $valid=$Measurement.Status -ceq 'OK' -and $Measurement.Id -ceq $Probe.Id -and
         $Measurement.Context -eq $Probe.Context -and $Measurement.Stable -eq $true -and $samples.Count -ge $Probe.Repeats
     foreach ($sample in $samples) {
+        if($isFrontierProbe){
+            # Independently reject malformed or over-context counters on replay.
+            $inputCount=$sample.InputTokens;$outputCount=$sample.OutputTokens
+            if(($inputCount -isnot [int] -and $inputCount -isnot [long]) -or
+                ($outputCount -isnot [int] -and $outputCount -isnot [long]) -or
+                $inputCount -lt 0 -or $outputCount -lt 0 -or
+                $inputCount -gt $Probe.Context -or $outputCount -gt ($Probe.Context-$inputCount) -or
+                ($sample.Rate -isnot [int] -and $sample.Rate -isnot [long] -and $sample.Rate -isnot [double] -and
+                 $sample.Rate -isnot [single] -and $sample.Rate -isnot [decimal])){$valid=$false;continue}
+        }
         if ($sample.Status -cne 'OK' -or $sample.InputTokens -lt [math]::Floor($Probe.InputTarget*0.8) -or
             $sample.OutputTokens -lt $Probe.OutputTarget -or $sample.DoneReason -cnotin @('stop','length')) {$valid=$false}
         if ($Probe.DraftNumPredict -gt 0 -and ($null -eq $sample.DraftObservations -or $sample.DraftObservations -lt 1 -or
@@ -53,6 +63,10 @@ function Get-AdaptiveContextDecision {
         foreach($counter in @('DraftObservations','DraftGenerated','DraftAccepted')){
             if (($samples|ForEach-Object {$_.$counter}|Measure-Object -Sum).Sum -gt $Measurement.EffectiveProfile.$counter){$valid=$false}
         }
+    }
+    if($isFrontierProbe -and !$valid){
+        return [ordered]@{Status='UNCONFIRMED';ValidSamples=0;MinimumRate=$null;MaximumRate=$null;Prune=$false;QualityEligible=$false
+            RateEvidenceValid=$false;ContextEvidenceValid=$false;ContextQualified=$false;RetrievalStatus='UNCONFIRMED';RetrievalPassed=$false}
     }
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
     $retrievalGate=(!$decisionPolicy.RetrievalDecisionEnabled -or $retrieval)

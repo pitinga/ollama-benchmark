@@ -537,9 +537,9 @@ function Get-AdaptiveRemoteCatalog {
             $row=[ordered]@{}
             foreach($key in $original.Keys){$row[$key]=$original[$key]}
             $row.Installed=$false;$row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataAttempted=$false
+            $row.RegistryManifestUrl="https://registry.ollama.ai/v2/library/$($row.Family)/manifests/$($row.Tag)"
             if($CompleteInventory){
                 $row.InventoryStatus='NOT_COLLECTED';$row.ManifestObserved=$false;$row.ConfigVerified=$false;$row.LicensesVerified=$false
-                $row.RegistryManifestUrl="https://registry.ollama.ai/v2/library/$($row.Family)/manifests/$($row.Tag)"
             }
             if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {
                 $row.Status='EXCLUDED_REMOTE'

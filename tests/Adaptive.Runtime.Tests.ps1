@@ -334,13 +334,18 @@ Assert-Equal ($challenge.Prompt.IndexOf($challenge.Last) -gt $challenge.Prompt.L
 Assert-Equal ($challenge.Prompt -match 'Ignore this reference') $false 'no contradictory instruction'
 $reply=@{Data=@{done=$true;done_reason='stop';prompt_eval_count=$p.InputTarget;eval_count=24};Answer="$($challenge.First) $($challenge.Last)";ThinkingObserved=$false}
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $true 'both independent markers required'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $true 'valid retrieval measurement'
 $reply.Answer="POLICY-$($challenge.Last.Substring(5)) $($challenge.Last)"
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'cannot derive first from last'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $true 'wrong answer is cognitive failure not technical deferral'
 $reply.Answer="$($challenge.First) $($challenge.Last)"
 $reply.Data.prompt_eval_count=1
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'short context refused'
 $reply.Data.prompt_eval_count=$p.Context
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'overflow refused'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $false 'overflow is not cognitive evidence'
+$reply.Data.prompt_eval_count='5300'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $false 'numeric string is not token evidence'
 $reply.Data.prompt_eval_count=$p.InputTarget;$reply.ThinkingObserved=$true
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'thinking refused'
 $reply.ThinkingObserved=$false;$reply.Data.done_reason='length'

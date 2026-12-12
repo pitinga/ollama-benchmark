@@ -161,7 +161,10 @@ function Test-AdaptiveDocumentedRegistryReceipt {
             $Evidence.DocumentedTag -cne $Candidate.Name -or
             !$Evidence.PublisherTag -or (Get-AdaptiveDocumentedVariantParent $doc $Candidate) -cne $Evidence.PublisherTag){return $false}
     }
-    if($Evidence.SourceReviewed -ne $true -or $Evidence.ActualDeveloper -cne 'Alibaba / Qwen' -or
+    if($Evidence.Method -cne 'PUBLISHER_DOCUMENTED_REGISTRY_V1' -or $Evidence.Name -cne $Candidate.Name -or
+        $Evidence.ManifestDigest -cne $Candidate.Digest -or $Candidate.Digest -cnotmatch '^[a-f0-9]{64}$' -or
+        $Evidence.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $Evidence.SourceReviewed -ne $true -or $Evidence.ActualDeveloper -cne 'Alibaba / Qwen' -or
         $Evidence.BaseDeveloper -cne 'Alibaba / Qwen' -or $Evidence.Distributor -cne 'Ollama' -or
         $Evidence.SourceRevision -cne "https://github.com/$($doc.Repository)/blob/$($doc.Revision)/$($doc.Path)" -or
         $Evidence.PublicationGitBlob -cne $doc.GitBlob -or ($Evidence.Specialties -join ',') -cne ($doc.Specialties -join ',') -or
@@ -283,8 +286,9 @@ function Get-AdaptiveModelSelectionDecision {
 function Get-AdaptiveDocumentedComparableBranch {
     param($Candidate,$Review)
     $e=$Candidate.SelectionEvidence
+    $documentedParent=if($e.PublicationScope -ceq 'OFFICIAL_LIBRARY_QUANTIZED_DISTRIBUTION_V1'){$e.PublisherTag}else{$e.DocumentedTag}
     if($e.Method -cne 'PUBLISHER_DOCUMENTED_REGISTRY_V1' -or $e.PublicationDocumentId -cne 'QWEN25_OLLAMA_DOCUMENTATION' -or
-        $Candidate.Family -cne 'qwen2.5' -or $e.DocumentedTag -cnotmatch '^qwen2\.5:(0\.5|1\.5|3|7|14|32|72)b$' -or
+        $Candidate.Family -cne 'qwen2.5' -or $documentedParent -cnotmatch '^qwen2\.5:(0\.5|1\.5|3|7|14|32|72)b$' -or
         $Review.ManifestDigest -cne $Candidate.Digest -or $Review.GeometryVerified -ne $true -or
         $Review.Geometry.Architecture -cne 'qwen2' -or $Review.Geometry.MemoryGeometry.ExpertGeometry -or
         $Review.Geometry.MemoryGeometry.HybridGeometry -or $Review.ExternalDraft -or $Candidate.DraftConfig -or

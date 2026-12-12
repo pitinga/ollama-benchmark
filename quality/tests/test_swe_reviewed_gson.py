@@ -206,6 +206,7 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertIn("src/plugin/utc/index.js",review["context_paths"])
             self.assertNotIn("timezone_profile",swe_dayjs.recipe(row,review))
         self.assertIn("types/index.d.ts",swe_dayjs.REVIEWS["iamkun__dayjs_882"]["context_paths"])
+        self.assertIn("src/plugin/utc/index.js",swe_dayjs.REVIEWS["iamkun__dayjs_882"]["context_paths"])
 
     def test_committed_inventory_matches_original_artifact(self):
         path=Path(__file__).resolve().parents[1]/'data'/'swe-image-inventory-2026-12-07.json'

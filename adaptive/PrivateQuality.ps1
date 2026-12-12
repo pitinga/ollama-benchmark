@@ -68,7 +68,18 @@ function Get-AdaptivePrivateRetrievalReceipt {
         $e.ReplaySha256 -cne $Plan.ReplaySha256 -or $e.PolicySha256 -cne $Plan.Replay.PolicySha256 -or
         $e.Digest -cne $Plan.Replay.ManifestDigest -or $e.Cache -cne $Plan.Replay.Cache -or $e.Context -ne $Plan.Replay.Probe.Context -or
         $e.Status -cnotin @('PASSED','FAILED') -or $e.Diagnostic.Method -cne 'INDEPENDENT_CONTEXT_MARKERS_V2' -or
-        $e.Diagnostic.Passed -isnot [bool] -or ($e.Status -ceq 'PASSED') -ne $e.Diagnostic.Passed){throw 'QUALITY: retrieval receipt integrity or identity mismatch.'}
+        $e.Diagnostic.EvidenceValid -ne $true -or $e.Diagnostic.Passed -isnot [bool] -or
+        ($e.Status -ceq 'PASSED') -ne $e.Diagnostic.Passed){throw 'QUALITY: retrieval receipt integrity or identity mismatch.'}
+    $d=$e.Diagnostic
+    if(($d.InputTokens -isnot [int] -and $d.InputTokens -isnot [long]) -or
+        ($d.OutputTokens -isnot [int] -and $d.OutputTokens -isnot [long]) -or
+        $d.InputTokens -lt [math]::Floor($Plan.Replay.Probe.InputTarget*0.8) -or
+        $d.InputTokens -gt $e.Context -or $d.OutputTokens -le 0 -or $d.OutputTokens -gt ($e.Context-$d.InputTokens) -or
+        $d.AnswerSha256 -cnotmatch '^[a-f0-9]{64}$' -or $d.ExpectedSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $d.FirstMarkerMatched -isnot [bool] -or $d.LastMarkerMatched -isnot [bool] -or
+        $d.Passed -ne ($d.FirstMarkerMatched -and $d.LastMarkerMatched -and $d.AnswerSha256 -ceq $d.ExpectedSha256)){
+        throw 'QUALITY: invalid retrieval measurement evidence.'
+    }
     $e
 }
 function Get-AdaptivePrivateHeuristicReceipt {
@@ -200,7 +211,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
                 return @{Status='QUALITY_REVALIDATION_DEFERRED';Reason=$check.Status;Context=$probe.Context;FunctionalComplete=$false}
             }
             if($evaluateRetrieval){
-                if($check.RetrievalStatus -cnotin @('PASSED','FAILED') -or !$check.RetrievalDiagnostic){return @{Status='QUALITY_RETRIEVAL_DEFERRED';FunctionalComplete=$false}}
+                if($check.RetrievalStatus -cnotin @('PASSED','FAILED') -or $check.RetrievalDiagnostic.EvidenceValid -ne $true){return @{Status='QUALITY_RETRIEVAL_DEFERRED';FunctionalComplete=$false}}
                 # Keep the cognitive result independent of programming scores.
                 # Bind it to the exact replay and verified measured context.
                 $retrievalReceipt=[ordered]@{Schema=1;ReplaySha256=$plan.ReplaySha256;PolicySha256=$plan.Replay.PolicySha256;Digest=$Node.Digest;Cache=$plan.Replay.Cache;Context=$probe.Context;Status=$check.RetrievalStatus;Diagnostic=$check.RetrievalDiagnostic}

@@ -234,7 +234,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     }
     $runQuality={
         param($queueNode,$until)
-        if(!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return @{Status='FUNCTIONAL_DEFERRED_NO_SANDBOX';FunctionalComplete=$false}}
+        # Retrieval and lexical quality are local non-execution evidence.
+        # The quality worker itself defers functional execution without a sandbox.
         $qualityPlan=Get-AdaptivePrivateQualityPlan $root $queueNode $queueId
         if ($qualityPlan) {
             $completed=Get-AdaptivePrivateQualityCompletion $qualityPlan $TaskBundle $PSScriptRoot

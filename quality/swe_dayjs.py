@@ -44,8 +44,10 @@ REVIEWS={
         "base_commit":"bcea06730da2d19ddbad844de3557ee077af821c",
         "pinned_reference":"docker.io/mswebench/iamkun_m_dayjs@sha256:6902798ce8a7f7cd8e276941653929a40fc05596fc2c7173b3c1779b7b9722fb",
         "issue":"https://github.com/iamkun/dayjs/issues/881",
-        # The issue describes zero-valued date parts and custom parsing.
-        "context_paths":["src/plugin/customParseFormat/index.js","src/index.js","types/index.d.ts"],
+        # Issue 881 concerns formatted parsing. At this pinned base utc()
+        # constructs the same parse configuration and wraps proto.parse.
+        # Include the independently relevant shared parsing entry point.
+        "context_paths":["src/plugin/customParseFormat/index.js","src/index.js","types/index.d.ts","src/plugin/utc/index.js"],
     },
     "iamkun__dayjs_1470":{
         **SHARED,"id":"iamkun__dayjs_1470",

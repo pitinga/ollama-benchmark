@@ -300,3 +300,17 @@ $unverifiedScreen=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly 
     $m
 }
 Assert-Equal ($unverifiedScreen.Probes.Count -gt 1) $true 'no early stop on unverified cache'
+
+# Independent replay must not qualify impossible or coerced token counters.
+$boundsProbe=New-AdaptiveProbe 'frontier-counter-bounds' 0 4 $fp.MinimumContext -Frontier
+foreach($invalidInput in @($boundsProbe.Context,'5300',$true,5300.5)){
+    $badMeasurement=New-TestMeasurement $boundsProbe 12
+    $badMeasurement.Samples[0].InputTokens=$invalidInput
+    $boundsDecision=Get-AdaptiveContextDecision $boundsProbe $badMeasurement
+    Assert-Equal $boundsDecision.RateEvidenceValid $false 'invalid frontier input evidence'
+    Assert-Equal $boundsDecision.Prune $false 'invalid evidence never prunes'
+    Assert-Equal $boundsDecision.ContextQualified $false 'invalid evidence never qualifies'
+}
+$badMeasurement=New-TestMeasurement $boundsProbe 12
+$badMeasurement.Samples[0].Rate='not numeric'
+Assert-Equal (Get-AdaptiveContextDecision $boundsProbe $badMeasurement).ContextQualified $false 'malformed frontier rate fails closed'
