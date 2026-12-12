@@ -8,7 +8,7 @@ param([string]$CatalogPath,[string]$CatalogSha256,[switch]$Discover,[switch]$Ref
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
-foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','SourceInventory','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')) {
+foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','SourceInventory','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs','Frontier','FrontierQueue')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 if (!$ProtectedModelsDirectory) {
@@ -73,9 +73,9 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     })
     $sources+=@([ordered]@{Name='queue-entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $sources+=@([ordered]@{Name='license-references';Hash=(Get-AdaptiveLicenseReferenceIdentity)})
-    $identity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder='SCREEN_THEN_FULL_V1';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
+    $identity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder='FRONTIER_8K_64K_V1';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
         ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
+        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q4_0','q8_0');FrontierPolicy=(Get-AdaptiveFrontierPolicy);EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
         OllamaVersion='0.40.21';SelectionPolicy=if($catalog.SelectionPolicy){$catalog.SelectionPolicy}else{'LEGACY_UNFILTERED'}
         ProtectedModelsDirectory=$ProtectedModelsDirectory;Workload=(Get-AdaptivePolicy)}
     $identityBytes=Get-AdaptiveJsonBytes $identity
@@ -89,54 +89,30 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $conditionalQ5=@{Root=$root;Nodes=$nodes;QueueIdentity=$queueId}
     $queueFamilyHistory=[Collections.Generic.List[string]]::new()
     if ([IO.File]::Exists($summaryPath)) {
-        # Resume only same immutable identity. Re-run incomplete profiles
-        # from their own checkpoints; completed profiles are hash-verified.
         $prior=Read-AdaptiveStageJson $summaryPath
-        if ($prior.Queue -cne $queueId -or @($prior.Candidates).Count -ne $nodes.Count) {throw 'QUEUE: resume identity mismatch.'}
-        $knownFamilies=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        foreach($node in $nodes){$null=$knownFamilies.Add([string]$node.Family)}
-        if ($null -ne $prior.FamilyHistory){
-            if ($prior.FamilyHistory -isnot [Collections.IList] -or @($prior.FamilyHistory).Count -gt $knownFamilies.Count){throw 'QUEUE: invalid family history.'}
-            foreach($family in $prior.FamilyHistory){
-                if ($family -isnot [string] -or !$knownFamilies.Contains($family) -or $queueFamilyHistory.Contains($family)){throw 'QUEUE: invalid family history entry.'}
-                $queueFamilyHistory.Add($family)
-            }
-        }
-        foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'PENDING'})) {
+        if ($prior.Queue -cne $queueId -or $prior.Methodology -cne 'FRONTIER_8K_64K_V1' -or @($prior.Candidates).Count -ne $nodes.Count){throw 'FRONTIER: resume identity mismatch.'}
+        foreach($node in @($nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
-            if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
-            $node.EverAttempted=($old[0].EverAttempted -eq $true -or $old[0].AttemptedThisRun -eq $true -or @($old[0].Profiles).Count -gt 0)
-            Assert-AdaptiveUniqueCacheEvidence @($old[0].ScreeningProfiles) -Scope 'screening resume'
-            foreach($profile in @($old[0].ScreeningProfiles)){
-                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
-                if($data.EvaluationStage -cne 'SCREENING_2K'){throw 'QUEUE: wrong screening stage on resume.'}
-                if($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
-                    @($data.Qualifications).Count -eq 1 -and $data.Qualifications[0].Screen.Context -eq 2048 -and
-                    $data.Qualifications[0].Screen.AllProbesConfirmed -eq $true){$node.ScreeningProfiles+=@($profile)}
+            if($old.Count -ne 1){throw 'FRONTIER: missing resume candidate.'}
+            $node.EverAttempted=($old[0].EverAttempted -eq $true -or $old[0].AttemptedThisRun -eq $true -or @($old[0].Profiles).Count -gt 0 -or @($old[0].ScreeningProfiles).Count -gt 0)
+            foreach($field in @('ScreeningProfiles','Profiles')){
+                Assert-AdaptiveUniqueCacheEvidence @($old[0][$field]) -Scope 'frontier resume'
+                $phase=if($field -ceq 'ScreeningProfiles'){'A'}else{'B'}
+                foreach($profile in @($old[0][$field])){
+                    $null=Get-AdaptiveFrontierReceipt $root $queueId $node $profile $phase
+                    $node[$field]+= @($profile)
+                }
             }
-            Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
-            foreach($profile in @($old[0].Profiles)){
-                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
-                if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true) {$node.Profiles+=@($profile)}
-            }
-            if ($node.Profiles.Count -eq 2) {$node.Status=Get-AdaptivePrivateQueueOutcome $root $node $queueId}
         }
-        # Restore Q5 only after its Q4 references have been reconstructed.
-        foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE'})){
+        foreach($node in @($nodes|Where-Object {$_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE' -and @($_.Profiles).Count})){
             $auth=Get-AdaptivePrivateQ5Authorization $root $nodes $queueId $node
-            if (!$auth){continue}
-            $node.Q5AuthorizationSha256=$auth.Sha256;$node.Status='PENDING'
-            $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
-            if ($old.Count -ne 1){throw 'Q5: missing saved candidate.'}
-            $node.EverAttempted=($old[0].EverAttempted -eq $true -or $old[0].AttemptedThisRun -eq $true -or @($old[0].Profiles).Count -gt 0)
-            Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
-            foreach($profile in @($old[0].Profiles)){
-                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
+            if(!$auth){throw 'FRONTIER: resumed Q5 authorization missing.'}
+            $node.Q5AuthorizationSha256=$auth.Sha256
+            $node.Status='PENDING'
+            foreach($profile in $node.Profiles){
                 $profileIdentity=Read-AdaptiveStageJson (Join-Path $root "$($profile.Campaign)/identity.json")
-                if ($profileIdentity.Q5AuthorizationSha256 -cne $auth.Sha256){throw 'Q5: saved profile authorization mismatch.'}
-                if ($data.Completed -eq $true -and $data.TraversalFinished -eq $true){$node.Profiles+=@($profile)}
+                if($profileIdentity.Q5AuthorizationSha256 -cne $auth.Sha256){throw 'FRONTIER: resumed Q5 authorization changed.'}
             }
-            if ($node.Profiles.Count -eq 2){$node.Status=Get-AdaptivePrivateQueueOutcome $root $node $queueId}
         }
     }
     $verifyCompletedQuality={
@@ -153,17 +129,17 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         }
     }
     $save={
-        param($queueRows)
+        param($queueRows,$branchStates=@(),$qualityRows=@(),$ranking=@())
         $rows=@(foreach($row in $queueRows){$record=[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles);ScreeningProfiles=@($row.ScreeningProfiles)
-            Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;SelectionDecision=$row.SelectionDecision;LicensePolicy=$row.Review.LicensePolicy;LicensePolicySha256=$row.Review.LicensePolicySha256;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}
+            Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;SelectionDecision=$row.SelectionDecision;LicensePolicy=$row.Review.LicensePolicy;LicensePolicySha256=$row.Review.LicensePolicySha256;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=$null}
             if($row.EverAttempted){$record.EverAttempted=$true}
             if($row.BranchPrune){$record.BranchPrune=$row.BranchPrune;$record.BranchPruneSha256=$row.BranchPruneSha256}
             $record
         })
-        Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_REMOTE_QUEUE_PILOT'
+        Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_FRONTIER_BATCH';Methodology='FRONTIER_8K_64K_V1';Branches=@($branchStates);FinalistQuality=@($qualityRows);FamilyRanking=@($ranking)
             GlobalCoverageComplete=$false;QualityComplete=$false;FamilyHistory=$queueFamilyHistory.ToArray();FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
-            BranchInventory=(Get-AdaptivePrivateBranchInventory $queueRows);WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows);Q5Headroom=@(Get-AdaptivePrivateQ5Headroom $root $queueRows $queueId)})) -Replace
+            BranchInventory=(Get-AdaptivePrivateBranchInventory $queueRows);WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows)})) -Replace
     }
     $reject={
         param($queueNode,$until)
@@ -241,15 +217,15 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     }
     $run={
         param($queueNode,$cache,$until,[bool]$screenOnly=$false)
-        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate -ScreenOnly:$screenOnly
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate -ScreenOnly:$screenOnly -Frontier
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
         $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Save-AdaptivePrivateQueueProfileSnapshot $out.Store.Directory)}
         $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest $queueId
         @{Status='PERFORMANCE_RECORDED';Profile=$ref}
     }
-    $evaluate={param($queueNode) Get-AdaptivePrivateQueueOutcome $root $queueNode $queueId}
     $runQuality={
         param($queueNode,$until)
+        if(!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return @{Status='FUNCTIONAL_DEFERRED_NO_SANDBOX';FunctionalComplete=$false}}
         $qualityPlan=Get-AdaptivePrivateQualityPlan $root $queueNode $queueId
         if ($qualityPlan) {
             $completed=Get-AdaptivePrivateQualityCompletion $qualityPlan $TaskBundle $PSScriptRoot
@@ -269,18 +245,9 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
-    $applyBranchPruning={param($queueRows)
-        if($AutoReview){Set-AdaptivePrivateBranchPruning $root $queueRows $queueId -CrossBatchIdentity $identity -Deadline $deadline}
-        else{Set-AdaptivePrivateBranchPruning $root $queueRows $queueId -Deadline $deadline}
-    }
-    $historyScope=if($AutoReview){Get-AdaptivePrivateBranchHistoryScope $identity}else{$null}
-    $beforeAttempt={param($node)
-        if($historyScope -and $node.Quantization -cin @('Q2_K','Q3_K_M','Q4_K_M')){
-            Save-AdaptivePrivateBranchAttempt $root $historyScope $node.Digest $queueId
-        }
-    }
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning -BeforeAttempt $beforeAttempt -PreferredInitialDeveloper 'Alibaba / Qwen' -ScreenFirst
-    if ($Discover -and $inputs){$null=Set-AdaptiveAutomaticBatchAdvance $root $inputs $nodes}
+    Invoke-AdaptiveFrontierQueue $root $queueId $nodes $deadline $prepare $run $save $runQuality $resolveQ5
+    # Bounded batches are not complete family catalogs. No legacy advance
+    # or cross-batch pruning using old performance receipts.
     $attemptedCount=@($nodes|Where-Object Attempted).Count
     $profileCount=0;$screenProfileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count;$screenProfileCount+=@($node.ScreeningProfiles).Count}
     Write-Host "[SUMMARY] Screening profiles: $screenProfileCount; full/rejection profile references: $profileCount"

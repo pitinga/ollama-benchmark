@@ -132,7 +132,7 @@ function Invoke-AdaptivePrivatePilotLocked {
             elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$privatePilotCacheEvidence.Verified=$false}
             $measurement
         }
-        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft:(!$Frontier) -ScreenOnly:$ScreenOnly -Frontier:$Frontier
+        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap:(!$Frontier) -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft:(!$Frontier) -ScreenOnly:$ScreenOnly -Frontier:$Frontier
     } catch {
         $privatePilotError=$_
         throw

@@ -718,6 +718,18 @@ function Get-AdaptivePrivateQ5Headroom {
             $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
             if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
             $qual=$data.Qualifications[0]
+            if($qual.Methodology -ceq 'FRONTIER_8K_64K_V1'){
+                # Stable first-cache authorization, same-size Q4 reference,
+                # and conservative measured free RAM. Q5 rechecks live RAM.
+                if($profile.Cache -cne 'q4_0' -or $data.EvaluationStage -cne 'FRONTIER_B_8K_64K'){continue}
+                $proof=Get-AdaptiveFrontierProfileDecision $ref $profile.Cache $qual
+                if($proof.Status8K -cne 'PASS' -or $proof.Status64K -cnotin @('PASS','BELOW_FLOOR','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')){continue}
+                $free=@($proof.Rungs|Where-Object Status -ceq 'PASS'|ForEach-Object MinFreeRamBytes)
+                if(!$free.Count -or @($free|Where-Object {$null -eq $_ -or $_ -lt $policy.ReserveRamBytes -or ![double]::IsFinite([double]$_)}).Count){continue}
+                $bestMinimum=[long]($free|Measure-Object -Minimum).Minimum
+                $decision.MinimumMeasuredFreeBytes=$bestMinimum;$decision.Profile=$profile
+                continue
+            }
             if ($qual.Name -cne 'benchmark-model:latest' -or (ConvertTo-AdaptiveDigest $qual.Digest) -cne $ref.Digest -or
                 $qual.QualityEligible -ne $true -or $qual.QualityContext -ne 16384 -or $qual.MaximumQualifiedContext -notin @(16384,32768,65536)){continue}
             $rungs=@($qual.ContextResults|Where-Object {$_.Outcome -ceq 'QUALIFIED'})
@@ -768,9 +780,17 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     }
     if ($referenceNodes.Count -ne 1){Write-Verbose "Q5: expected one Q4 reference, found $($referenceNodes.Count).";return}
     $referenceProfiles=@($referenceNodes[0].Profiles)
+    $queueIdentityPath=Join-Path $Root "private-queues/$QueueIdentity/identity.json"
+    $queueIdentityRecord=if([IO.File]::Exists($queueIdentityPath)){
+        if((Get-FileHash -LiteralPath $queueIdentityPath -Algorithm SHA256).Hash -ine $QueueIdentity){throw 'Q5: queue identity hash mismatch.'}
+        Read-AdaptiveStageJson $queueIdentityPath
+    }
+    $isFrontier=($queueIdentityRecord.EvaluationOrder -ceq 'FRONTIER_8K_64K_V1')
+    if($isFrontier){$referenceProfiles=@($referenceProfiles|Where-Object Cache -ceq 'q4_0')}
     Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
-    if ($referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'){
+    $invalidCaches=if($isFrontier){$referenceProfiles.Count -ne 1 -or $referenceCaches[0] -cne 'q4_0'}else{$referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'}
+    if ($invalidCaches){
         Write-Verbose "Q5: incomplete dual-cache evidence: $($referenceCaches -join ',').";return
     }
     foreach($referenceProfile in $referenceProfiles){

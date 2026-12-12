@@ -5,6 +5,7 @@ param([Parameter(Mandatory)][string]$ManifestDigest,[Parameter(Mandatory)][strin
     [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12,
     [switch]$ExportSanitized,[switch]$EvictConfirmedRejected)
 $ErrorActionPreference='Stop'
+if($EvictConfirmedRejected){throw 'FRONTIER: manual eviction requires a separate verified retention decision.'}
 if (!$IsWindows) {throw 'Private store development pilot requires Windows.'}
 foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
@@ -25,7 +26,7 @@ try {
     Repair-AdaptiveOfflineServerReceipts $root
     Repair-AdaptiveOfflineProbeJournals $root
     . (Join-Path $PSScriptRoot 'adaptive/PrivatePilot.ps1')
-    $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $digest $ProtectedModelsDirectory $OllamaExecutable $started $deadline -Cache $Cache -Port $Port -ExportSanitized:$ExportSanitized -EvictConfirmedRejected:$EvictConfirmedRejected
+    $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $digest $ProtectedModelsDirectory $OllamaExecutable $started $deadline -Cache $Cache -Port $Port -ExportSanitized:$ExportSanitized -EvictConfirmedRejected:$EvictConfirmedRejected -Frontier
     if ($out.Status -cne 'PERFORMANCE_RECORDED') {throw "PILOT: $($out.Status)"}
     Write-Host "Private pilot results: $($out.Store.Directory)"
 } finally {foreach($lock in $locks){$lock.Dispose()}}

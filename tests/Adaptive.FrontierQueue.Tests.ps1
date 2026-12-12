@@ -1,0 +1,36 @@
+#requires -Version 7.2
+$ErrorActionPreference='Stop'
+foreach($module in @('Policy','Metadata','Scheduler','Qualification','Advanced','Checkpoint','PrivateQueue','AutoReview','Frontier','FrontierQueue')){
+    . (Join-Path $PSScriptRoot "../adaptive/$module.ps1")
+}
+function Assert-FrontierQueue($actual,$expected,$label){if($actual -cne $expected){throw "$label : $actual != $expected"}}
+function New-QueueFixture($size,$q,$id){
+    [ordered]@{Name="fixture:$size-$q";Family='fixture';Tag="$size-$q";Digest=$id.ToString('x64');ParametersB=$size;Quantization=$q
+        InitialStatus='PENDING';Status='PENDING';Review=@{};Candidate=@{};SelectionDecision=@{};Profiles=@();ScreeningProfiles=@()}
+}
+$nodes=@((New-QueueFixture 1 'Q2_K' 1),(New-QueueFixture 7 'Q2_K' 2),(New-QueueFixture 1 'Q4_K_M' 3))
+$branches=@(Get-AdaptiveFrontierQueueVariants $nodes)
+Assert-FrontierQueue $branches.Count 3 'unreviewed sizes isolated'
+Assert-FrontierQueue @($branches|Where-Object HasQ2).Count 2 'Q2-only screening eligible'
+$r=@{Family='fixture';Name='a';Digest='a';Cache='q4_0';Context=8192;Quantization='Q2_K';Quality=@{FunctionalComplete=$true;Functional=@{Complete=$true;BundleSha256=('a'*64);Profile='fixture';Suites=@(@{Suite='coding';Scheduled=15;Attempted=15;Passed=7})}}}
+$b=@{};foreach($k in $r.Keys){$b[$k]=$r[$k]}
+$b.Name='b';$b.Quality=@{FunctionalComplete=$true;Functional=@{Complete=$true;BundleSha256=('a'*64);Profile='fixture';Suites=@(@{Suite='coding';Scheduled=15;Attempted=15;Passed=9})}}
+$rank=@(Get-AdaptiveFrontierFamilyRanking @($r,$b))
+Assert-FrontierQueue $rank.Count 1 'same cohort'
+Assert-FrontierQueue $rank[0].Winners[0].Name 'b' 'functional winner'
+$b.Quality.Functional.Suites[0].Attempted=14
+$rank=@(Get-AdaptiveFrontierFamilyRanking @($r,$b))
+Assert-FrontierQueue $rank[0].Candidates.Count 1 'incomplete score excluded'
+$entry=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../Invoke-Ollama-PrivateQueue.ps1') -Raw
+if($entry -match '(?m)^\s*Invoke-AdaptivePrivateQueue \$nodes' -or $entry -match 'SCREENING_2K|SCREEN_THEN_FULL_V1' -or $entry -notmatch 'Invoke-AdaptiveFrontierQueue' -or $entry -notmatch '-ScreenOnly:\$screenOnly -Frontier'){throw 'Legacy production queue regression.'}
+# Exercise actual adapter traversal even without a real Ollama runner.
+# This service explicitly denies downloads; it must only be called for A/Q2.
+$script:attemptedNames=[Collections.Generic.List[string]]::new()
+$script:lastStates=@()
+$deny={param($node,$until) $script:attemptedNames.Add($node.Name);@{Status='RAM_ADMISSION_DEFERRED'}}
+$save={param($rows,$states,$quality,$ranking) $script:lastStates=@($states)}
+Invoke-AdaptiveFrontierQueue 'unused' ('a'*64) $nodes ([datetime]::UtcNow.AddMinutes(5)) $deny {throw 'unexpected inference'} $save {throw 'unexpected quality'} {throw 'unexpected Q5'}
+Assert-FrontierQueue $script:attemptedNames.Count 2 'only A Q2 attempts'
+Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA.Status -contains 'MISSING_Q2_K'}).Count 1 'missing Q2 explicit'
+Assert-FrontierQueue $nodes[2].Status 'FRONTIER_MISSING_Q2_K' 'missing Q2 status visible'
+Write-Host 'Frontier production adapter and ranking regression passed.'

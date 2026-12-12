@@ -250,7 +250,8 @@ function Invoke-AdaptiveModelQualification {
         $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
         $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
         $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $floor)
-        $outcome=if($best.Decision.ContextQualified){'QUALIFIED'}elseif($confirmedLow){'BELOW_PERFORMANCE_FLOOR'}elseif(!$validRows.Count -or $validRows.Count -ne $rows.Count){'UNCONFIRMED'}else{'NOT_QUALIFIED'}
+        $hardwareDenied=($Frontier -and $rows.Count -gt 0 -and @($rows|Where-Object {$_.Measurement.Status -ceq 'HARDWARE_INELIGIBLE' -and $_.Measurement.Admission.TotalDeficitBytes -gt 0}).Count -eq $rows.Count)
+        $outcome=if($best.Decision.ContextQualified){'QUALIFIED'}elseif($confirmedLow){'BELOW_PERFORMANCE_FLOOR'}elseif($hardwareDenied){'HARDWARE_INELIGIBLE'}elseif(!$validRows.Count -or $validRows.Count -ne $rows.Count){'UNCONFIRMED'}else{'NOT_QUALIFIED'}
         $rung=[pscustomobject]@{Context=$ctx;Outcome=$outcome;Decision=$best.Decision;BestSettings=$best.Probe;TuningAttempts=$attempts;SkippedAlternatives=$skipped.ToArray();SpeculativeTrials=$speculative.ToArray();ProbeCount=$rows.Count;MaximumObservedRate=$highest;AllProbesConfirmed=($validRows.Count -eq $rows.Count)}
         $result.ContextResults+=@($rung)
         if ($ctx -eq $firstContext) {

@@ -443,6 +443,10 @@ function Get-AdaptiveDiscoveryPriority {
     param($Item,$BootstrapReview,[Collections.Generic.HashSet[string]]$PriorAttempts,[switch]$PreferDocumentedDefaults)
     $unattempted=(!$PriorAttempts -or !$PriorAttempts.Contains([string]$Item.Name))
     if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name -and $unattempted){return -1.0}
+    if($PreferDocumentedDefaults -and $unattempted -and $Item.Family -cin @('qwen2.5','qwen3') -and $Item.Tag -match '(?i)-instruct-q2_k$'){
+        $hint=Get-AdaptiveParameterBillions $Item.Tag
+        if($hint -gt 0){return (-0.95+[math]::Min(0.04,[double]$hint/2000.0))}
+    }
     # Scheduling hint only: prioritize observed size-only tags in the two
     # already reviewed publisher-documentation families. Their default
     # manifests can be bound to the publisher receipts, unlike base/Q2

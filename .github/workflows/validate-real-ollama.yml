@@ -168,7 +168,9 @@ jobs:
           $screenProfiles=@($queue.Candidates|ForEach-Object {$_.ScreeningProfiles})
           $seenRefs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
           $profiles=@(foreach($ref in @($fullProfiles)+@($screenProfiles)){if($seenRefs.Add("$($ref.Campaign)/$($ref.SummarySha256)")){$ref}})
-          if (!$profiles.Count -or !$screenProfiles.Count){throw 'E2E: zero recorded screening profiles.'}
+          if (!$profiles.Count -or !$screenProfiles.Count){throw 'E2E: zero recorded frontier Phase A profiles.'}
+          if($queue.Methodology -cne 'FRONTIER_8K_64K_V1'){throw 'E2E: production queue used legacy methodology.'}
+          if(@($queue.Candidates|Where-Object {@($_.ScreeningProfiles).Count -and $_.Quantization -cne 'Q2_K'}).Count -or @($screenProfiles|Where-Object Cache -cne 'q4_0').Count){throw 'E2E: invalid Phase A cache or weights.'}
           $queueIdentity=Get-Content -LiteralPath (Join-Path $queues[0].DirectoryName 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
           if($queueIdentity.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'E2E: automatic strict selection not enforced.'}
           foreach($row in @($queue.Candidates|Where-Object {$_.AttemptedThisRun -or @($_.Profiles).Count})){
@@ -181,9 +183,13 @@ jobs:
           foreach($profile in $profiles){
             $summary=Join-Path $root "$($profile.Campaign)/performance-summary-$($profile.SummarySha256).json"
             if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
+            $profileSummary=Get-Content -LiteralPath $summary -Raw|ConvertFrom-Json -AsHashtable
+            $probes=@($profileSummary.Qualifications|ForEach-Object {$_.Probes})
+            if($profileSummary.EvaluationStage -cnotin @('FRONTIER_A_8K','FRONTIER_B_8K_64K') -or @($probes|Where-Object Context -notin @(8192,65536)).Count -or ($profileSummary.EvaluationStage -ceq 'FRONTIER_A_8K' -and @($probes|Where-Object Context -ne 8192).Count)){throw 'E2E: invalid frontier context.'}
             if(!$seenCampaigns.Add($profile.Campaign)){continue}
             foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
               $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
+              if($record.Identity.Probe.Context -notin @(8192,65536)){throw 'E2E: legacy inference checkpoint in production queue.'}
               if ($record.Measurement.EffectiveProfile.Status -cne 'VERIFIED'){continue}
               $observation=$record.Measurement.MemoryObservation
               if ($observation.Method -ceq 'SYSTEM_FREE_RAM_SAMPLED_V1' -and $observation.RunnerGpuAllocationBytes -eq 0 -and
@@ -212,7 +218,7 @@ jobs:
             }
           })
           $qwenMeasured=@($measuredModels|Where-Object {$_.Developer -ceq 'Alibaba / Qwen' -and $_.Confidence -cin @('PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION','FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT')})
-          [ordered]@{Commit=$env:GITHUB_SHA;Queue=$queue.Queue;Scope='HOSTED_WINDOWS_ONLY';Models=$measuredModels;BranchInventory=$queue.BranchInventory;QwenMeasured=$qwenMeasured;Pruned=@($queue.Candidates|Where-Object {$_.Status -ceq 'SKIPPED_ANCESTOR_BELOW_FLOOR'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;BranchPrune=$_.BranchPrune;BranchPruneSha256=$_.BranchPruneSha256}})}|ConvertTo-Json -Depth 12|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-model-evidence.json')
+          [ordered]@{Commit=$env:GITHUB_SHA;Queue=$queue.Queue;Scope='HOSTED_WINDOWS_ONLY';Models=$measuredModels;BranchInventory=$queue.BranchInventory;QwenMeasured=$qwenMeasured;Methodology=$queue.Methodology;Branches=@($queue.Branches|ForEach-Object {@{BranchKey=$_.BranchKey;Phase=$_.Phase;PhaseA=$_.PhaseA;StopReason=$_.StopReason;MaximumAchieved=$_.MaximumAchieved}})}|ConvertTo-Json -Depth 12|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-model-evidence.json')
           if(!$qwenMeasured.Count){throw 'CAT-09: no Qwen with verified publication/source and actual valid measured profile.'}
           $logs=@(Get-ChildItem -LiteralPath (Join-Path $root 'operational-logs') -Filter '*.jsonl' -File)
           if ($logs.Count -ne 1){throw 'E2E: expected one durable session log.'}
@@ -246,18 +252,6 @@ jobs:
           if (!$usedPorts.Count){throw 'E2E: no owned server receipts.'}
           if (@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object {$_.LocalPort -in $usedPorts}).Count){throw 'E2E: private listener survived.'}
           [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;BudgetMinutes=$budgetMinutes;ActualElapsedSeconds=[math]::Round($campaignTimer.Elapsed.TotalSeconds,3);Profiles=$fullProfiles.Count;ScreeningProfiles=$screenProfiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
-      - name: Reproduce Qwen 0.5B Q4 cache context transition on the same runner
-        if: always() && env.PORTABLE_RUNTIME != ''
-        shell: pwsh
-        timeout-minutes: 8
-        run: |
-          $ErrorActionPreference='Stop'
-          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
-          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
-          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
-          $state=Join-Path $dir 'ollama-benchmark-adaptive/state'
-          & $pwsh -NoProfile -NonInteractive -File tests/Adaptive.QwenCache.Repro.Tests.ps1 -RepositoryRoot $env:PORTABLE_RUNTIME -StateParent $state -OllamaExecutable $ollama
-          if($LASTEXITCODE){throw 'QWEN_4K: reproduction gate failed; inspect the separate diagnostic receipt.'}
       - name: Capture portable store diagnostics even on failure
         if: always()
         shell: pwsh
@@ -282,7 +276,6 @@ jobs:
             ${{ runner.temp }}/real-ollama-phase4.json
             ${{ runner.temp }}/portable-operational.jsonl
             ${{ runner.temp }}/portable-cpu-memory.json
-            ${{ runner.temp }}/qwen-q4-4096-reproduction.json
             ${{ runner.temp }}/portable-model-evidence.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json

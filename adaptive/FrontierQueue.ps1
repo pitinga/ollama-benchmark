@@ -1,0 +1,158 @@
+#requires -Version 7.2
+# Production adapter: verified branches, exact profile receipts, functional
+# finalists. Unknown comparison identities never inherit a cut.
+function Get-AdaptiveFrontierQueueVariants {
+    param([object[]]$Nodes)
+    $entries=@(foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){
+        if($n.Review.ExternalDraft -or $n.Candidate.DraftConfig -or !$n.ParametersB -or $n.ParametersB -le 0){$n.Status='FRONTIER_UNSUPPORTED_COMPARISON';continue}
+        $branch=Get-AdaptivePrivateReviewedBranch $n
+        $key=$null
+        if($branch){
+            $e=$branch.Identity
+            $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($e.Family,$e.Release,$e.Architecture,$e.ModelKind,$e.Tuning,$e.BackendProfile,$e.ActiveParametersB))
+        }elseif($n.Family -ceq 'qwen2.5' -and $n.Review.Geometry.Architecture -ceq 'qwen2' -and
+            !$n.Review.Geometry.MemoryGeometry.ExpertGeometry -and !$n.Review.Geometry.MemoryGeometry.HybridGeometry -and
+            $n.SelectionDecision.Confidence -ceq 'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT' -and
+            (Get-AdaptiveModelSelectionDecision $n.Candidate).Status -ceq 'SELECTION_CANDIDATE' -and
+            $n.Candidate.SelectionEvidence.SourceRepository -cmatch '^Qwen/Qwen2\.5-(0\.5|1\.5|3|7|14|32|72)B-Instruct-GGUF$'){
+            $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @('qwen2.5','2.5','qwen2','dense','instruct','PRIVATE_ADAPTIVE_DUAL_CACHE_V1',$null))
+        }
+        [ordered]@{Node=$n;Key=$key;Pair=(Get-AdaptiveReviewedPairKey $n)}
+    })
+    foreach($entry in $entries){
+        if(!$entry.Key -and $entry.Pair){
+            $anchors=@($entries|Where-Object {$_.Pair -ceq $entry.Pair -and $_.Key}|ForEach-Object {$_.Key}|Sort-Object -Unique)
+            if($anchors.Count -eq 1){$entry.Key=$anchors[0]}
+            elseif(!$anchors.Count){$entry.Key="pair-$($entry.Pair)"}
+        }
+    }
+    $groups=@{};$byDigest=@{}
+    foreach($entry in $entries){
+        $n=$entry.Node;$byDigest[$n.Digest]=$n
+        $key=if($entry.Key){$entry.Key}else{"singleton-$($n.Digest)"}
+        if(!$groups.ContainsKey($key)){$groups[$key]=[Collections.Generic.List[object]]::new()}
+        $groups[$key].Add([ordered]@{BranchKey=$key;BranchVerified=$true;SizeKey=([double]$n.ParametersB).ToString('R',[cultureinfo]::InvariantCulture)
+            ParametersB=[double]$n.ParametersB;Name=$n.Name;Digest=$n.Digest;Quantization=$n.Quantization;Family=$n.Family
+            Preferred=($n.SelectionDecision.ActualDeveloper -ceq 'Alibaba / Qwen' -and $n.SelectionDecision.Confidence -cne 'TEMPORARY_NAME_ONLY_NOT_WEIGHT_PROOF')})
+    }
+    foreach($key in @($groups.Keys|Sort-Object)){
+        $members=$groups[$key].ToArray()
+        if(@($members|Group-Object -Property {"$($_.SizeKey)/$($_.Quantization)"}|Where-Object Count -gt 1).Count){
+            foreach($v in $members){$byDigest[$v.Digest].Status='FRONTIER_PAIR_AMBIGUOUS'}
+            continue
+        }
+        [ordered]@{Key=$key;Variants=$members;Preferred=(@($members|Where-Object Preferred).Count -gt 0)
+            HasQ2=(@($members|Where-Object Quantization -ceq 'Q2_K').Count -gt 0)}
+    }
+}
+function Get-AdaptiveFrontierReceipt {
+    param([string]$Root,[string]$QueueIdentity,$Variant,$Reference,[string]$Phase)
+    $data=Get-AdaptivePrivateQueueProfileEvidence $Root $Reference $Variant.Digest $QueueIdentity
+    $expected=if($Phase -ceq 'A'){'FRONTIER_A_8K'}else{'FRONTIER_B_8K_64K'}
+    $identity=Read-AdaptiveStageJson (Join-Path $Root "$($Reference.Campaign)/identity.json")
+    if($identity.Methodology -cne 'FRONTIER_8K_64K_V1' -or $data.EvaluationStage -cne $expected -or
+        @($data.Qualifications).Count -gt 1 -or ($Phase -ceq 'A' -and ($Reference.Cache -cne 'q4_0' -or $Variant.Quantization -cne 'Q2_K'))){
+        throw 'FRONTIER: saved profile stage mismatch.'
+    }
+    if(!@($data.Qualifications).Count){return}
+    $decision=Get-AdaptiveFrontierProfileDecision $Variant $Reference.Cache $data.Qualifications[0] -ScreenOnly:($Phase -ceq 'A')
+    [ordered]@{Digest=$Variant.Digest;Cache=$Reference.Cache;EvidenceSha256=$Reference.SummarySha256
+        Qualification=$data.Qualifications[0];Decision=$decision;Reference=$Reference
+        Terminal=($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
+            $decision.Status8K -cin @('PASS','BELOW_FLOOR') -and
+            ($Phase -ceq 'A' -or $decision.Status64K -cin @('PASS','BELOW_FLOOR','NOT_ELIGIBLE','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')))}
+}
+function Get-AdaptiveFrontierFamilyRanking {
+    param([object[]]$Rows)
+    $groups=@{}
+    foreach($r in $Rows){
+        $f=$r.Quality.Functional
+        if(!$r.Quality.FunctionalComplete -or !$f.Complete -or !$f.BundleSha256 -or !$f.Profile){continue}
+        $s=@($f.Suites|Sort-Object Suite)
+        if(!$s.Count -or @($s|Where-Object {$_.Scheduled -le 0 -or $_.Attempted -ne $_.Scheduled -or $_.Passed -lt 0 -or $_.Passed -gt $_.Scheduled}).Count){continue}
+        $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($r.Family,$f.BundleSha256,$f.Profile,@($s|ForEach-Object {"$($_.Suite):$($_.Scheduled)"})))
+        if(!$groups.ContainsKey($key)){$groups[$key]=[Collections.Generic.List[object]]::new()}
+        $total=($s|ForEach-Object {$_.Scheduled}|Measure-Object -Sum).Sum;$passed=($s|ForEach-Object {$_.Passed}|Measure-Object -Sum).Sum
+        $groups[$key].Add([ordered]@{Family=$r.Family;Name=$r.Name;Digest=$r.Digest;Cache=$r.Cache;Context=$r.Context
+            Quantization=$r.Quantization;Passed=$passed;Scheduled=$total;ScorePct=[math]::Round(100.0*$passed/$total,4)
+            Cohort=$key;BundleSha256=$f.BundleSha256;Profile=$f.Profile})
+    }
+    foreach($key in @($groups.Keys|Sort-Object)){
+        $ranked=@($groups[$key].ToArray()|Sort-Object @{Expression={$_.ScorePct};Descending=$true},@{Expression={$_.Name}},@{Expression={$_.Cache}})
+        [ordered]@{Family=$ranked[0].Family;Cohort=$key;Scope='MEASURED_COMPLETE_COHORT_ONLY';Winners=@($ranked|Where-Object ScorePct -eq $ranked[0].ScorePct);Candidates=$ranked}
+    }
+}
+function Invoke-AdaptiveFrontierQueue {
+    param([string]$Root,[string]$QueueIdentity,[object[]]$Nodes,[datetime]$DeadlineUtc,
+        [scriptblock]$PrepareProfile,[scriptblock]$ExecuteProfile,[scriptblock]$PersistQueue,[scriptblock]$ExecuteQuality,
+        [scriptblock]$ResolveQ5)
+    $frontierBranches=@(Get-AdaptiveFrontierQueueVariants $Nodes|Sort-Object @{Expression={$_.HasQ2};Descending=$true},@{Expression={$_.Preferred};Descending=$true},@{Expression={$_.Key}})
+    $frontierStates=[ordered]@{};$frontierQuality=[Collections.Generic.List[object]]::new();$byDigest=@{}
+    foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){$byDigest[$n.Digest]=$n}
+    $flushFrontier={
+        & $PersistQueue $Nodes @($frontierStates.Values) $frontierQuality.ToArray() @(Get-AdaptiveFrontierFamilyRanking $frontierQuality.ToArray())
+    }
+    & $flushFrontier
+    foreach($frontierBranch in $frontierBranches){
+        if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){break}
+        $measureFrontier={
+            param($variant,$cache,$phase,[bool]$screen,$until)
+            $n=$byDigest[$variant.Digest]
+            $field=if($screen){'ScreeningProfiles'}else{'Profiles'}
+            $old=@($n[$field]|Where-Object Cache -ceq $cache)
+            if($old.Count -gt 1){throw 'FRONTIER: duplicate cache receipt.'}
+            if($old.Count){
+                $saved=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $variant $old[0] $phase
+                if($saved -and $saved.Terminal){return $saved}
+            }
+            if([datetime]::UtcNow.AddSeconds(90) -ge $until){return}
+            if($n.Quantization -ceq 'Q5_K_M'){& $ResolveQ5 $Nodes}
+            if($n.InitialStatus -ceq 'WAITING_Q4_EVIDENCE' -and !$n.Q5AuthorizationSha256){return}
+            $n.Attempted=$true;$n.EverAttempted=$true
+            Write-Host "[FRONTIER $phase] $($n.Name) | $cache | $(if($screen){'8192'}else{'8192 -> 65536 if qualified'})"
+            & $flushFrontier
+            $ready=& $PrepareProfile $n $until
+            if($ready.Status -cne 'READY'){$n.Status=$ready.Status;& $flushFrontier;return}
+            $out=& $ExecuteProfile $n $cache $until $screen
+            if($out.Status -cne 'PERFORMANCE_RECORDED' -or !$out.Profile){$n.Status=$out.Status;& $flushFrontier;return}
+            $receipt=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $variant $out.Profile $phase
+            $n[$field]=@($n[$field]|Where-Object Cache -cne $cache)+@($out.Profile)
+            $n.Status=if($receipt -and $receipt.Terminal){'FRONTIER_PROFILE_RECORDED'}else{'FRONTIER_PROFILE_DEFERRED'}
+            & $flushFrontier
+            $receipt
+        }
+        $saveFrontier={
+            param($branchState)
+            $frontierStates[$branchState.BranchKey]=$branchState
+            foreach($row in $branchState.PhaseA){
+                foreach($v in @($frontierBranch.Variants|Where-Object SizeKey -ceq $row.SizeKey)){
+                    $n=$byDigest[$v.Digest]
+                    if($row.Status -ceq 'PRUNED_COMPARABLE_DESCENDANT' -and !$n.EverAttempted){$n.Status='FRONTIER_PRUNED_DESCENDANT'}
+                    elseif($row.Status -ceq 'MISSING_Q2_K' -and !$n.EverAttempted){$n.Status='FRONTIER_MISSING_Q2_K'}
+                    elseif($row.Status -ceq 'BELOW_FLOOR' -and $v.Digest -ceq $row.Digest){$n.Status='FRONTIER_BELOW_FLOOR'}
+                }
+            }
+            & $flushFrontier
+        }
+        $attempted=@($frontierBranch.Variants|Where-Object {$byDigest[$_.Digest].EverAttempted}|ForEach-Object Digest)
+        $state=Invoke-AdaptiveFrontierSearch $frontierBranch.Variants $measureFrontier $DeadlineUtc -Save $saveFrontier -PreviouslyAttemptedDigests $attempted
+        if($state.Phase -cne 'C'){continue}
+        foreach($finalist in $state.Finalists){
+            $n=$byDigest[$finalist.Digest]
+            $ref=@($n.Profiles|Where-Object {$_.Cache -ceq $finalist.Cache -and $_.SummarySha256 -ceq $finalist.Receipt})
+            if($ref.Count -ne 1){throw 'FRONTIER: finalist receipt not unique.'}
+            $exact=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $finalist $ref[0] 'B'
+            if(!$exact -or $exact.Decision.LargestQualifiedContext -ne $finalist.Context){throw 'FRONTIER: finalist context mismatch.'}
+            $n.FrontierFinalist=[ordered]@{Cache=$finalist.Cache;Campaign=$ref[0].Campaign;SummarySha256=$ref[0].SummarySha256;Probe=$finalist.Probe}
+            try{
+                $quality=if(!$exact.Terminal){@{Status='FUNCTIONAL_DEFERRED_PERFORMANCE_INCOMPLETE';FunctionalComplete=$false}}
+                    elseif([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){@{Status='FUNCTIONAL_TIME_DEFERRED';FunctionalComplete=$false}}
+                    else{& $ExecuteQuality $n $DeadlineUtc}
+            }finally{$null=$n.Remove('FrontierFinalist')}
+            $frontierQuality.Add([ordered]@{Family=$n.Family;Name=$n.Name;Digest=$n.Digest;Quantization=$n.Quantization
+                Cache=$finalist.Cache;Context=$finalist.Context;Receipt=$finalist.Receipt;Quality=$quality})
+            & $flushFrontier
+        }
+    }
+    & $flushFrontier
+}

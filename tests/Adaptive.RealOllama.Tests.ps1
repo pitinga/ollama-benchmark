@@ -42,7 +42,7 @@ if ($CrashRoot -or $CrashCampaign){
         }
         $workerSession=Start-AdaptiveOwnedServer $workerRoot $workerIdentity.ManifestDigest $workerProtected $OllamaExecutable $workerDeadline -CpuOnly -Cache $workerIdentity.RuntimeProfile.RequestedKvCache
         $workerCandidate=@{Name=$workerSession.ModelName;Digest=$workerIdentity.ManifestDigest}
-        $workerProbe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$workerIdentity.Hardware.LogicalCpus)) 2048 64
+        $workerProbe=New-AdaptiveProbe 'real-ci-interrupted-8k' 0 ([math]::Min(4,$workerIdentity.Hardware.LogicalCpus)) 8192 64
         $script:AdaptiveOperationLogPath=Join-Path $workerRoot 'crash-operational.jsonl'
         Write-AdaptiveOperationalEvent 'PROBE_STARTED' @{Campaign=$workerStore.IdentityHash;Digest=$workerCandidate.Digest;Probe=$workerProbe.Id}
         Set-AdaptiveOwnershipJournal $workerStore OWNED_INTENT $workerCandidate $workerProbe -SessionNonce $workerSession.Nonce
@@ -293,7 +293,7 @@ try {
         RuntimeProfile=@{Mode='PRIVATE_STAGED_MODEL_PILOT';RequestedKvCache='q8_0';ExecutableSha256=$session.ExecutableSha256}
         ManifestDigest=$sibling.Digest;ModelsDirectory=$session.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
     $failureStore=New-AdaptiveCampaignStore $root $failureIdentity
-    $failureProbe=New-AdaptiveProbe 'real-ci-http-failure' 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+    $failureProbe=New-AdaptiveProbe 'real-ci-http-failure' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
     $failureAdmit={param($c,$p)
         $estimate=Get-AdaptiveContextBufferEstimate $c $p.Context
         if (!$estimate -or $estimate.Bytes -gt $siblingReview.ContextBufferBytes){throw 'REAL_CI: failure fixture geometry differs from review.'}
@@ -384,7 +384,7 @@ try {
     if ($installed.Candidates.Count -ne 1 -or $local.Digest -cne $manifest.Digest -or $local.Quantization -cne 'Q2_K'){throw 'REAL_CI: installed identity mismatch.'}
     $estimate=Get-AdaptiveContextBufferEstimate $local 2048
     if (!$estimate -or $estimate.Bytes -gt $review.ContextBufferBytes){throw 'REAL_CI: runtime geometry differs from review.'}
-    $probe=New-AdaptiveProbe 'real-ci-cpu-2k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+    $probe=New-AdaptiveProbe 'real-ci-cpu-8k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
     $source=@(Get-ChildItem (Join-Path $repository 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
         [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}})
     $source+=@([ordered]@{Name='real-ci';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
@@ -415,7 +415,7 @@ try {
         ExpectedInputTokens=$probe.InputTarget;ExpectedOutputTokens=$probe.OutputTarget;Workload=(Get-AdaptivePolicy).PerformanceWorkload})
     # Always publish the actual failed sample diagnostics as well as success.
     Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-sample-diagnostics.json') (Get-AdaptiveJsonBytes $sampleDiagnostics.ToArray()) -Replace
-    # A tiny model may stop before 64 tokens. Preserve actual sample status;
+    # A tiny model may stop before the requested output tokens. Preserve actual sample status;
     # do not loosen the qualification policy or count invalid samples as OK.
     if ($result.Status -cnotin @('OK','INVALID_SAMPLE') -or $result.EffectiveProfile.Status -cne 'VERIFIED' -or $result.EffectiveProfile.EffectiveKvCache -cne $cache -or
         @($result.Samples).Count -ne 2 -or @($result.Samples|Where-Object {$_.OutputTokens -le 0 -or $_.Rate -le 0}).Count -or !@($result.Samples|Where-Object Status -ceq 'OK').Count){
@@ -431,8 +431,8 @@ try {
     }
     $decision=Get-AdaptiveContextDecision $probe $result
     if($cache -ceq 'q4_0'){
-        $frontierProbe=New-AdaptiveProbe 'frontier-real-8k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
-        $frontierMeasurement=Invoke-AdaptiveCheckpointedProbe $store $local $frontierProbe $measure
+        $frontierProbe=$probe
+        $frontierMeasurement=$result
         $frontierDecision=Get-AdaptiveContextDecision $frontierProbe $frontierMeasurement
         $frontierReceipt=[ordered]@{Methodology='FRONTIER_8K_64K_V1';Scope='HOSTED_SINGLE_8K_CONFIGURATION_ONLY';ManifestDigest=$local.Digest;WeightQuantization=$local.Quantization;Cache=$cache;Probe=$frontierProbe;Measurement=$frontierMeasurement;RateEvidenceValid=$frontierDecision.RateEvidenceValid;ContextQualified=$frontierDecision.ContextQualified;FullPhaseA=$false;FullPhaseB=$false;FullPhaseC=$false}
         Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'frontier-real-8k.json') (Get-AdaptiveJsonBytes $frontierReceipt) -Replace
@@ -597,7 +597,7 @@ try {
     $recoveryDeadline=[datetime]::UtcNow.AddMinutes(4)
     $recoveryState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $recoveryDeadline -CpuOnly -Cache $cache
     try {
-        $probe=New-AdaptiveProbe 'real-ci-interrupted-2k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+        $probe=New-AdaptiveProbe 'real-ci-interrupted-8k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
         $recoveryRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0)
             if (!$recoveryState.Injected -and $path -ceq '/api/generate' -and $body.prompt -and $body.keep_alive -ne 0){
                 Assert-AdaptiveOwnedServer $recoveryState.Session
@@ -791,7 +791,7 @@ public static class AdaptiveHostedFault {
                 if ((Invoke-AdaptiveLocalRequest '/api/version' $null 5 ([datetime]::UtcNow.AddSeconds(8)) -Port $foreignPort).Data.version -cne '0.40.21'){throw 'REAL_CI: independent server not healthy.'}
             }
             $faultState.Session=Start-AdaptiveOwnedServer $root $manifest.Digest $protected $exe $faultDeadline -CpuOnly -Cache $cache
-            $faultProbe=New-AdaptiveProbe "real-ci-$faultKind-2k" 0 ([math]::Min(4,$hardware.LogicalCpus)) 2048 64
+            $faultProbe=New-AdaptiveProbe "real-ci-$faultKind-8k" 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
             $faultObserver={
                 Assert-AdaptiveOwnedServer $faultState.Session
                 $faultState.ObservedFirstText=$true
@@ -872,9 +872,9 @@ public static class AdaptiveHostedFault {
         Write-AdaptiveAtomicBytes (Join-Path $env:RUNNER_TEMP 'real-ollama-recovery.json') (Get-AdaptiveJsonBytes $recoveryResults) -Replace
         Write-Host "REAL_CI: $faultKind recovered with valid measured samples and clean stop."
     }
-    $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_2K_AND_SINGLE_8K_PROBE_ONLY';Commit=$env:GITHUB_SHA
+    $receipt=[ordered]@{Schema=1;Status='REAL_CPU_INTEGRATION_PASSED';Scope='HOSTED_8K_COMPONENT_PROBES_ONLY';Commit=$env:GITHUB_SHA
         Model=$candidate.Name;ManifestDigest=$manifest.Digest;Quantization=$local.Quantization;OllamaVersion='0.40.21'
-        PowerShell=$PSVersionTable.PSVersion.ToString();RequestedContext=2048;RequestedGpuLayers=0
+        PowerShell=$PSVersionTable.PSVersion.ToString();RequestedContext=8192;RequestedGpuLayers=0
         EffectiveKvCache=$result.EffectiveProfile.EffectiveKvCache;FlashAttention=$result.EffectiveProfile.FlashAttention
         MeasurementStatus=$result.Status;QualificationStatus=$decision.Status;ContextQualified=$decision.ContextQualified
         Samples=@($result.Samples|ForEach-Object { @{Status=$_.Status;Tokens=$_.OutputTokens;Rate=$_.Rate;PromptRate=$_.PromptRate}})

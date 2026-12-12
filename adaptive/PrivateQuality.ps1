@@ -3,14 +3,19 @@
 # generated answers and no functional score implied by lexical checks.
 function Get-AdaptivePrivateQualityPlan {
     param([string]$Root,$Node,[string]$QueueIdentity)
-    if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'QUALITY_PENDING') {return}
-    $comparison=Get-AdaptivePrivateQueueComparison $Root $Node $QueueIdentity
-    $winner=$comparison.QualityReplayCandidate
+    if($Node.FrontierFinalist){
+        $winner=$Node.FrontierFinalist
+    }else{
+        if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'QUALITY_PENDING') {return}
+        $comparison=Get-AdaptivePrivateQueueComparison $Root $Node $QueueIdentity
+        $winner=$comparison.QualityReplayCandidate
+    }
     if (!$winner) {return}
     $profile=@($Node.Profiles|Where-Object {$_.Cache -ceq $winner.Cache -and $_.Campaign -ceq $winner.Campaign -and $_.SummarySha256 -ceq $winner.SummarySha256})
     if ($profile.Count -ne 1) {throw 'QUALITY: ambiguous winning profile.'}
     $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile[0] $Node.Digest $QueueIdentity
     $qualification=$data.Qualifications[0]
+    if($Node.FrontierFinalist -and ($data.EvaluationStage -cne 'FRONTIER_B_8K_64K' -or $qualification.Methodology -cne 'FRONTIER_8K_64K_V1')){throw 'QUALITY: legacy frontier receipt.'}
     $directory=Join-Path $Root $winner.Campaign
     $identity=Read-AdaptiveStageJson (Join-Path $directory 'identity.json')
     if (!(Get-AdaptiveFunctionalAdmission $qualification $identity.OllamaVersion)) {throw 'QUALITY: missing sequential admission.'}

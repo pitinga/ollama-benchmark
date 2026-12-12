@@ -16,6 +16,8 @@ function Get-AdaptiveFrontierProfileDecision {
         throw 'FRONTIER: qualification identity mismatch.'
     }
     $rungs=@($Qualification.ContextResults)
+    $allowed=if($ScreenOnly){@(8192)}else{@(8192,65536)}
+    if(@($Qualification.Probes|Where-Object {$_.Context -notin $allowed -or $_.Context -notin @($rungs.Context)}).Count -or @($Qualification.Measurements|Where-Object {$_.Context -notin $allowed -or $_.Context -notin @($rungs.Context)}).Count){throw 'FRONTIER: unexpected probe context.'}
     if($rungs.Count -gt 2 -or ($rungs.Count -and $rungs[0].Context -ne 8192) -or
         ($rungs.Count -eq 2 -and $rungs[1].Context -ne 65536) -or ($ScreenOnly -and $rungs.Count -gt 1)){
         throw 'FRONTIER: invalid context order.'
@@ -47,7 +49,8 @@ function Get-AdaptiveFrontierProfileDecision {
         $confirmedLow=($valid.Count -eq $rows.Count -and $null -ne $maximum -and $maximum -lt $p.MinimumRate -and
             $rung.AllProbesConfirmed -eq $true -and $rung.Outcome -ceq 'BELOW_PERFORMANCE_FLOOR' -and !$deferred)
         if($ctx -eq 8192 -and $confirmedLow -and $Qualification.Prune -ne $true){$confirmedLow=$false}
-        $status=if($winner.Count -eq 1){'PASS'}elseif($confirmedLow){'BELOW_FLOOR'}else{'UNCONFIRMED'}
+        $hardwareDenied=($rows.Count -gt 0 -and @($rows|Where-Object {$_.Measurement.Status -ceq 'HARDWARE_INELIGIBLE' -and $_.Measurement.Admission.TotalDeficitBytes -gt 0}).Count -eq $rows.Count)
+        $status=if($winner.Count -eq 1){'PASS'}elseif($confirmedLow){'BELOW_FLOOR'}elseif($hardwareDenied){'RESOURCE_INELIGIBLE'}elseif($valid.Count -eq $rows.Count -and $valid.Count -gt 0 -and !$deferred){'NOT_QUALIFIED'}else{'UNCONFIRMED'}
         [ordered]@{Context=$ctx;Status=$status;MaximumRate=$maximum
             MinimumRate=if($winner.Count -eq 1){$winner[0].Decision.MinimumRate}else{$null}
             Probe=if($winner.Count -eq 1){$winner[0].Probe}else{$null}
@@ -98,7 +101,7 @@ function Invoke-AdaptiveFrontierSearch {
     param([Parameter(Mandatory)][object[]]$Variants,
         [Parameter(Mandatory)][scriptblock]$MeasureProfile,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
-        [scriptblock]$Save={param($state)})
+        [scriptblock]$Save={param($state)},[string[]]$PreviouslyAttemptedDigests=@())
     $p=Get-AdaptiveFrontierPolicy
     if(!$Variants.Count){throw 'FRONTIER: empty reviewed branch.'}
     $branch=[string]$Variants[0].BranchKey
@@ -131,7 +134,7 @@ function Invoke-AdaptiveFrontierSearch {
     $survivors=[Collections.Generic.List[object]]::new()
     $cut=$null
     foreach($size in $sizes){
-        if($cut){
+        if($cut -and !@($size.Variants.Values|Where-Object {$_.Digest -cin $PreviouslyAttemptedDigests}).Count){
             $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Status='PRUNED_COMPARABLE_DESCENDANT';AncestorDigest=$cut.Digest;AncestorReceipt=$cut.Receipt})
             $null=& $Save $state
             continue
