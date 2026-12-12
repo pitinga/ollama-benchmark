@@ -13,3 +13,7 @@ Owner explicitly asks for one comprehensive real test with a larger 2-hour limit
 ### Launch correction
 
 The first authorization commit e433e12 produced [run 48865469623](https://github.com/pitinga/ollama-benchmark/actions/runs/48865469623), terminal failure with **zero jobs**. No runner or benchmark started. The unquoted YAML job condition contained a colon-space inside the commit-message literal; use a folded block scalar instead and bind the authorization to the immediately preceding failed-launch commit. GitHub did not expose its detailed validation annotation to this connector. This correction launches the same unused one-time owner authorization; it is not a second 120-minute execution, a retry of a completed benchmark, or a change in scope.
+
+### Campaign result
+
+[Run 48865686586](https://github.com/pitinga/ollama-benchmark/actions/runs/48865686586) ran the authorized real campaign once (7227.1304362 seconds, exit 0, clean shutdown); final acceptance failed on zero fully traversed dual-cache models and zero pruned descendants. [Preserved artifact 16574369424](https://github.com/pitinga/ollama-benchmark/actions/runs/48865686586/artifacts/16574369424), independently verified ZIP SHA-256 f9a85d659f69333ebe4c109a980536d72ac6c9620487563a81bf2df0a877c035. Authorization consumed. One-shot workflow removed after evidence capture; no subsequent long test authorized.
