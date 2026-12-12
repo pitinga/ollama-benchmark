@@ -103,7 +103,7 @@ function Get-AdaptivePilotServerIdentity {
 function Invoke-AdaptivePerformanceCampaign {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure,
-        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization,[switch]$EnableVerifiedDraft)
+        [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization,[switch]$EnableVerifiedDraft,[switch]$ScreenOnly)
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
@@ -133,7 +133,7 @@ function Invoke-AdaptivePerformanceCampaign {
     $summaryPath=Join-Path $Store.Directory 'performance-summary.json'
     $save={
         $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
-            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray()
+            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray();EvaluationStage=if($ScreenOnly){'SCREENING_2K'}else{'FULL'}
             TraversalFinished=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE')}).Count -eq 0)
             Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE','METADATA_REQUIRED','REMOTE_METADATA_REQUIRED','REMOTE_REVIEW_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED') -or $_.DeferredProbes -gt 0 -or $_.StopReason -in @('UNCONFIRMED','GENERATION_ERROR_DEFERRED')}).Count -eq 0)
             UpdatedUtc=[datetime]::UtcNow.ToString('o')}
@@ -150,7 +150,7 @@ function Invoke-AdaptivePerformanceCampaign {
         }
         if (!$candidate) {break}
         $callback={param($c,$p) Invoke-AdaptiveCheckpointedProbe $campaignEvidenceStore $c $p $campaignMeasureService}
-        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap -EnableVerifiedDraft:$EnableVerifiedDraft
+        $qualification=Invoke-AdaptiveModelQualification $candidate $Hardware.LogicalCpus -GpuAvailable:$Hardware.GpuAvailable -Measure $callback -EnableVerifiedMMap:$EnableVerifiedMMap -EnableVerifiedDraft:$EnableVerifiedDraft -ScreenOnly:$ScreenOnly
         $candidate.Status=$qualification.Status
         $candidate.QualityEligible=$qualification.QualityEligible
         $candidate.MaximumQualifiedContext=$qualification.MaximumQualifiedContext

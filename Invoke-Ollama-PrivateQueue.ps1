@@ -73,7 +73,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     })
     $sources+=@([ordered]@{Name='queue-entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $sources+=@([ordered]@{Name='license-references';Hash=(Get-AdaptiveLicenseReferenceIdentity)})
-    $identity=[ordered]@{Schema=1;Protocol='3.8';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
+    $identity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder='SCREEN_THEN_FULL_V1';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
         ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q8_0','q4_0');EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
         OllamaVersion='0.40.21';SelectionPolicy=if($catalog.SelectionPolicy){$catalog.SelectionPolicy}else{'LEGACY_UNFILTERED'}
@@ -106,6 +106,14 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if ($old.Count -ne 1) {throw 'QUEUE: missing candidate on resume.'}
             $node.EverAttempted=($old[0].EverAttempted -eq $true -or $old[0].AttemptedThisRun -eq $true -or @($old[0].Profiles).Count -gt 0)
+            Assert-AdaptiveUniqueCacheEvidence @($old[0].ScreeningProfiles) -Scope 'screening resume'
+            foreach($profile in @($old[0].ScreeningProfiles)){
+                $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
+                if($data.EvaluationStage -cne 'SCREENING_2K'){throw 'QUEUE: wrong screening stage on resume.'}
+                if($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
+                    @($data.Qualifications).Count -eq 1 -and $data.Qualifications[0].Screen.Context -eq 2048 -and
+                    $data.Qualifications[0].Screen.AllProbesConfirmed -eq $true){$node.ScreeningProfiles+=@($profile)}
+            }
             Assert-AdaptiveUniqueCacheEvidence @($old[0].Profiles) -Scope 'resume'
             foreach($profile in @($old[0].Profiles)){
                 $data=Get-AdaptivePrivateQueueProfileEvidence $root $profile $node.Digest $queueId
@@ -147,7 +155,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $save={
         param($queueRows)
         $rows=@(foreach($row in $queueRows){$record=[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
-            SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles)
+            SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles);ScreeningProfiles=@($row.ScreeningProfiles)
             Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;SelectionDecision=$row.SelectionDecision;LicensePolicy=$row.Review.LicensePolicy;LicensePolicySha256=$row.Review.LicensePolicySha256;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=if(@($row.Profiles).Count){Get-AdaptivePrivateQueueComparison $root $row $queueId}else{$null}}
             if($row.EverAttempted){$record.EverAttempted=$true}
             if($row.BranchPrune){$record.BranchPrune=$row.BranchPrune;$record.BranchPruneSha256=$row.BranchPruneSha256}
@@ -232,8 +240,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         @{Status='READY'}
     }
     $run={
-        param($queueNode,$cache,$until)
-        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate
+        param($queueNode,$cache,$until,[bool]$screenOnly=$false)
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate -ScreenOnly:$screenOnly
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
         $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Save-AdaptivePrivateQueueProfileSnapshot $out.Store.Directory)}
         $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest $queueId
@@ -271,13 +279,14 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             Save-AdaptivePrivateBranchAttempt $root $historyScope $node.Digest $queueId
         }
     }
-    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning -BeforeAttempt $beforeAttempt -PreferredInitialDeveloper 'Alibaba / Qwen'
+    Invoke-AdaptivePrivateQueue $nodes $deadline $prepare $run $save $evaluate $reject -RunQuality $runQuality -ResolveConditional $resolveQ5 -FamilyHistory $queueFamilyHistory -ApplyBranchPruning $applyBranchPruning -BeforeAttempt $beforeAttempt -PreferredInitialDeveloper 'Alibaba / Qwen' -ScreenFirst
     if ($Discover -and $inputs){$null=Set-AdaptiveAutomaticBatchAdvance $root $inputs $nodes}
     $attemptedCount=@($nodes|Where-Object Attempted).Count
-    $profileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count}
+    $profileCount=0;$screenProfileCount=0;foreach($node in $nodes){$profileCount+=@($node.Profiles).Count;$screenProfileCount+=@($node.ScreeningProfiles).Count}
+    Write-Host "[SUMMARY] Screening profiles: $screenProfileCount; full/rejection profile references: $profileCount"
     Write-Host ("[{0:HH:mm:ss}] [SUMMARY] Discovered: {1} | Initially admitted: {2} | Attempted this run: {3} | Recorded profiles (including resumed): {4}" -f (Get-Date),$nodes.Count,$initialAdmitted,$attemptedCount,$profileCount)
-    if (!$initialAdmitted -and !$profileCount){Write-Warning '[SUMMARY] NO_CANDIDATE_ADMITTED: no inference was scheduled. Inspect review and metadata statuses.'}
-    elseif (!$profileCount){Write-Warning '[SUMMARY] NO_COMPLETED_PROFILE: no complete profile receipt; inspect probe checkpoints and deferral reasons.'}
+    if (!$initialAdmitted -and !$profileCount -and !$screenProfileCount){Write-Warning '[SUMMARY] NO_CANDIDATE_ADMITTED: no inference was scheduled. Inspect review and metadata statuses.'}
+    elseif (!$profileCount){Write-Warning '[SUMMARY] NO_FULL_PROFILE: screening or deferred receipts only; inspect probe checkpoints.'}
     foreach($statusGroup in @($nodes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){Write-Host ("[SUMMARY] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
     Write-Host "Reviewed private queue results: $summaryPath"
     $statusCounts=[ordered]@{}
@@ -285,7 +294,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         if ([string]::IsNullOrWhiteSpace([string]$row.Status)){throw 'QUEUE: empty status in final summary.'}
         $statusCounts[[string]$row.Status]=1+[int]$statusCounts[[string]$row.Status]
     }
-    Write-AdaptiveOperationalEvent 'SESSION_FINISHED' @{Queue=$queueId;Discovered=$nodes.Count;Attempted=$attemptedCount;Profiles=$profileCount;StatusCounts=$statusCounts}
+    Write-AdaptiveOperationalEvent 'SESSION_FINISHED' @{Queue=$queueId;Discovered=$nodes.Count;Attempted=$attemptedCount;Profiles=$profileCount;ScreeningProfiles=$screenProfileCount;StatusCounts=$statusCounts}
 } catch {
     $queueError=$_
     # Do not mask the original or compound cleanup exception if logging fails.

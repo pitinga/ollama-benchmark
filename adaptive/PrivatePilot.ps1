@@ -7,9 +7,9 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
-        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate)
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate,[switch]$ScreenOnly)
     $privatePilotSession=$null
-    $privatePilotSessionState=@{Session=$null;Restarts=0}
+    $privatePilotSessionState=@{Session=$null;Restarts=0;GenerationRetries=0}
     $privatePilotError=$null
     $allowed=@('Q4_K_M','Q3_K_M','Q2_K')
     $q5Authorization=$null
@@ -117,11 +117,21 @@ function Invoke-AdaptivePrivatePilotLocked {
                 Start-AdaptiveOwnedServer $root $digest $ProtectedModelsDirectory $OllamaExecutable $deadline -Cache $Cache -Port $Port -ExternalDraftPair $externalPair
             }
             $measurement=Invoke-AdaptiveRestartablePrivateProbe $privatePilotSessionState $root $deadline $privatePilotMeasureOnce $privatePilotRestart
+            # A recoverable generation deferral is returned only after exact
+            # idle, RAM recovery and journal clearance. Retry that same
+            # configuration once per profile, not a different cache or score.
+            $measurement=Invoke-AdaptiveGenerationRetry $measurement $privatePilotSessionState $candidate $probe $deadline {
+                Assert-AdaptiveNoOutstandingOwnership $root
+                Assert-AdaptiveOwnedServer $privatePilotSessionState.Session
+            } {
+                $privatePilotCacheEvidence.Verified=$false
+                Invoke-AdaptiveRestartablePrivateProbe $privatePilotSessionState $root $deadline $privatePilotMeasureOnce $privatePilotRestart
+            }
             if ($measurement.Status -ceq 'OK' -and $measurement.EffectiveProfile.Status -ceq 'VERIFIED') {$privatePilotCacheEvidence.Verified=$true}
             elseif ($measurement.Status -ceq 'PROFILE_UNVERIFIED') {$privatePilotCacheEvidence.Verified=$false}
             $measurement
         }
-        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft
+        $performance=Invoke-AdaptivePerformanceCampaign $catalog $privatePilotStore $privatePilotHardware $deadline $measure -SessionStartUtc $started -ExportSanitized:$ExportSanitized -EnableVerifiedMMap -PrivateQ5Authorization $q5Authorization -EnableVerifiedDraft -ScreenOnly:$ScreenOnly
     } catch {
         $privatePilotError=$_
         throw

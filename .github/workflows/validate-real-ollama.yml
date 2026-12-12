@@ -31,7 +31,7 @@ concurrency:
 jobs:
   real-cpu-smoke:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,8 +164,11 @@ jobs:
           $queues=@(Get-ChildItem (Join-Path $root 'private-queues') -Recurse -Filter queue-summary.json -File)
           if ($queues.Count -ne 1){throw 'E2E: expected one actual queue receipt.'}
           $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
-          $profiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
-          if (!$profiles.Count){throw 'E2E: zero recorded profiles.'}
+          $fullProfiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
+          $screenProfiles=@($queue.Candidates|ForEach-Object {$_.ScreeningProfiles})
+          $seenRefs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $profiles=@(foreach($ref in @($fullProfiles)+@($screenProfiles)){if($seenRefs.Add("$($ref.Campaign)/$($ref.SummarySha256)")){$ref}})
+          if (!$profiles.Count -or !$screenProfiles.Count){throw 'E2E: zero recorded screening profiles.'}
           $queueIdentity=Get-Content -LiteralPath (Join-Path $queues[0].DirectoryName 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
           if($queueIdentity.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'E2E: automatic strict selection not enforced.'}
           foreach($row in @($queue.Candidates|Where-Object {$_.AttemptedThisRun -or @($_.Profiles).Count})){
@@ -174,9 +177,11 @@ jobs:
           $cpuMemory=[Collections.Generic.List[object]]::new()
           $validSamples=0
           $validByManifest=@{}
+          $seenCampaigns=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
           foreach($profile in $profiles){
             $summary=Join-Path $root "$($profile.Campaign)/performance-summary-$($profile.SummarySha256).json"
             if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
+            if(!$seenCampaigns.Add($profile.Campaign)){continue}
             foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
               $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
               if ($record.Measurement.EffectiveProfile.Status -cne 'VERIFIED'){continue}
@@ -202,8 +207,8 @@ jobs:
           }
           if (!$validSamples){throw 'E2E: zero valid measured samples.'}
           $measuredModels=@(foreach($row in $queue.Candidates){
-            if($row.Digest -and $validByManifest[$row.Digest] -gt 0 -and @($row.Profiles).Count){
-              [ordered]@{Name=$row.Name;Digest=$row.Digest;Developer=$row.SelectionDecision.ActualDeveloper;Confidence=$row.SelectionDecision.Confidence;Status=$row.Status;Profiles=@($row.Profiles).Count;ValidSamples=$validByManifest[$row.Digest]}
+            if($row.Digest -and $validByManifest[$row.Digest] -gt 0 -and (@($row.Profiles).Count -or @($row.ScreeningProfiles).Count)){
+              [ordered]@{Name=$row.Name;Digest=$row.Digest;Developer=$row.SelectionDecision.ActualDeveloper;Confidence=$row.SelectionDecision.Confidence;Status=$row.Status;Profiles=@($row.Profiles).Count;ScreeningProfiles=@($row.ScreeningProfiles).Count;ValidSamples=$validByManifest[$row.Digest]}
             }
           })
           $qwenMeasured=@($measuredModels|Where-Object {$_.Developer -ceq 'Alibaba / Qwen' -and $_.Confidence -cin @('PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION','FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT')})
@@ -219,7 +224,7 @@ jobs:
           }
           $logged=$events[-1].Fields
           if ($logged.Queue -cne $queue.Queue -or $logged.Discovered -ne @($queue.Candidates).Count -or
-              $logged.Attempted -ne @($queue.Candidates|Where-Object AttemptedThisRun -eq $true).Count -or $logged.Profiles -ne $profiles.Count){
+              $logged.Attempted -ne @($queue.Candidates|Where-Object AttemptedThisRun -eq $true).Count -or $logged.Profiles -ne $fullProfiles.Count -or $logged.ScreeningProfiles -ne $screenProfiles.Count){
             throw 'E2E: durable log aggregate disagrees with queue receipt.'
           }
           $expectedCounts=@{}
@@ -240,7 +245,19 @@ jobs:
           })
           if (!$usedPorts.Count){throw 'E2E: no owned server receipts.'}
           if (@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object {$_.LocalPort -in $usedPorts}).Count){throw 'E2E: private listener survived.'}
-          [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;BudgetMinutes=$budgetMinutes;ActualElapsedSeconds=[math]::Round($campaignTimer.Elapsed.TotalSeconds,3);Profiles=$profiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
+          [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;BudgetMinutes=$budgetMinutes;ActualElapsedSeconds=[math]::Round($campaignTimer.Elapsed.TotalSeconds,3);Profiles=$fullProfiles.Count;ScreeningProfiles=$screenProfiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
+      - name: Reproduce Qwen 0.5B Q4 cache context transition on the same runner
+        if: always() && env.PORTABLE_RUNTIME != ''
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
+          $state=Join-Path $dir 'ollama-benchmark-adaptive/state'
+          & $pwsh -NoProfile -NonInteractive -File tests/Adaptive.QwenCache.Repro.Tests.ps1 -RepositoryRoot $env:PORTABLE_RUNTIME -StateParent $state -OllamaExecutable $ollama
+          if($LASTEXITCODE){throw 'QWEN_4K: reproduction gate failed; inspect the separate diagnostic receipt.'}
       - name: Capture portable store diagnostics even on failure
         if: always()
         shell: pwsh
@@ -264,6 +281,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-phase4.json
             ${{ runner.temp }}/portable-operational.jsonl
             ${{ runner.temp }}/portable-cpu-memory.json
+            ${{ runner.temp }}/qwen-q4-4096-reproduction.json
             ${{ runner.temp }}/portable-model-evidence.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json

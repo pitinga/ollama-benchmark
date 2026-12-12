@@ -122,7 +122,7 @@ function Invoke-AdaptiveModelQualification {
         [Parameter(Mandatory)]$Candidate,
         [Parameter(Mandatory)][int]$LogicalCpus,
         [Parameter(Mandatory)][scriptblock]$Measure,
-        [switch]$GpuAvailable,[switch]$EnableVerifiedMMap,[switch]$EnableVerifiedDraft
+        [switch]$GpuAvailable,[switch]$EnableVerifiedMMap,[switch]$EnableVerifiedDraft,[switch]$ScreenOnly
     )
     $policy=Get-AdaptivePolicy
     $maxContext=[int]$Candidate.MaxContext
@@ -274,6 +274,10 @@ function Invoke-AdaptiveModelQualification {
         }
         $previous=$best
         if (@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count){$result.StopReason='TIME_DEFERRED';break}
+        if($ScreenOnly -and $ctx -eq 2048){
+            $result.StopReason='SCREENING_COMPLETE'
+            break
+        }
     }
     $result.Probes=@($all.ToArray()|ForEach-Object {$_.Probe})
     $result.Measurements=@($all.ToArray()|ForEach-Object {$_.Measurement})

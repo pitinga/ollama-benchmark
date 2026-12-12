@@ -457,3 +457,46 @@ foreach($candidate in @($unknownSource,$invalidSource,$missingSpecialty,$blocked
     Assert-Equal ($selectedNodes|Where-Object Name -ceq $candidate.Name).Status 'SELECTION_REVIEW_REQUIRED' 'unknown or invalid source retained outside queue'
 }
 Assert-Equal (@(Get-AdaptiveApprovedDevelopers).Count) 15 'exact approved organizations'
+
+# All eligible ordinary models screen before full qualification.
+$stageNodes=New-AdaptivePrivateQueue $catalog $review
+$script:stageEvents=[Collections.Generic.List[string]]::new()
+$stagePrepare={param($node,$until);@{Status='READY'}}
+$stageRun={param($node,$cache,$until,[bool]$screen=$false)
+    $phase=if($screen){'screen'}else{'full'}
+    $script:stageEvents.Add("$phase|$($node.Name)|$cache")
+    @{Status='PERFORMANCE_RECORDED';Profile=@{Cache=$cache;Phase=$phase}}
+}
+$stageEval={param($node)
+    Assert-Equal @($node.Profiles).Count 2 'stage requires both caches'
+    if($node.Profiles[0].Phase -ceq 'screen'){
+        if($node.Name -ceq 'one:2b'){return 'CONFIRMED_REJECTED'}
+        return 'SCREENING_ONLY'
+    }
+    'PERFORMANCE_RECORDED'
+}
+$stagePrune={param($rows)
+    if(@($rows|Where-Object {$_.Name -ceq 'one:2b' -and $_.Status -ceq 'CONFIRMED_REJECTED'}).Count){
+        $desc=$rows|Where-Object Name -ceq 'one:4b'
+        Assert-Equal $desc.EverAttempted $false 'descendant never attempted before pruning'
+        $desc.Status='SKIPPED_ANCESTOR_BELOW_FLOOR'
+    }
+}
+Invoke-AdaptivePrivateQueue $stageNodes ([datetime]::UtcNow.AddMinutes(5)) $stagePrepare $stageRun $save $stageEval {param($n,$d)} -ScreenFirst -ApplyBranchPruning $stagePrune
+Assert-Equal ($script:stageEvents -join ',') 'screen|one:2b|q8_0,screen|one:2b|q4_0,screen|two:3b|q8_0,screen|two:3b|q4_0,full|two:3b|q8_0,full|two:3b|q4_0' 'screen before full and prune before download'
+Assert-Equal ($stageNodes|Where-Object Name -ceq 'one:4b').EverAttempted $false 'pruned descendant untouched'
+$stageGood=$stageNodes|Where-Object Name -ceq 'two:3b'
+Assert-Equal $stageGood.ScreeningProfiles.Count 2 'screen evidence separate'
+Assert-Equal $stageGood.Profiles.Count 2 'full evidence separate'
+Assert-Equal $stageGood.Profiles[0].Phase 'full' 'screen not promoted to full'
+$script:stageEvents.Clear()
+$stageNodes=New-AdaptivePrivateQueue $catalog $review
+$stageFailure={param($node,$cache,$until,[bool]$screen=$false)
+    if($screen -and $node.Name -ceq 'one:2b' -and $cache -ceq 'q4_0'){return @{Status='GENERATION_ERROR_DEFERRED'}}
+    & $stageRun $node $cache $until $screen
+}
+$stageSuccessEval={param($node);if($node.Profiles[0].Phase -ceq 'screen'){'SCREENING_ONLY'}else{'PERFORMANCE_RECORDED'}}
+Invoke-AdaptivePrivateQueue $stageNodes ([datetime]::UtcNow.AddMinutes(5)) $stagePrepare $stageFailure $save $stageSuccessEval {param($n,$d)} -ScreenFirst
+Assert-Equal ($stageNodes|Where-Object Name -ceq 'one:2b').Status 'GENERATION_ERROR_DEFERRED' 'screen error remains retryable'
+Assert-Equal ($stageNodes|Where-Object Name -ceq 'one:4b').Status 'PERFORMANCE_RECORDED' 'screen error does not prune or block later candidate'
+Write-Host 'Two-stage private queue controls passed.'

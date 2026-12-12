@@ -176,7 +176,8 @@ function New-AdaptiveReport {
         $range=[ordered]@{LowerSec=[math]::Round($pending*($times|Measure-Object -Minimum).Minimum);UpperSec=[math]::Round($pending*($times|Measure-Object -Maximum).Maximum);MeasuredCandidates=$times.Count}
     }
     [ordered]@{Protocol='3.8';Campaign=if($Sanitized){$null}else{$Performance.Campaign};Sanitized=[bool]$Sanitized
-        Coverage=$Performance.Coverage;TraversalFinished=$Performance.TraversalFinished;PerformanceCompleted=$Performance.Completed
+        Coverage=$Performance.Coverage;EvaluationStage=if($Performance.EvaluationStage){$Performance.EvaluationStage}else{'FULL'}
+        TraversalFinished=$Performance.TraversalFinished;ScreeningCompleted=($Performance.EvaluationStage -ceq 'SCREENING_2K' -and $Performance.Completed -eq $true);PerformanceCompleted=($Performance.EvaluationStage -cne 'SCREENING_2K' -and $Performance.Completed -eq $true)
         GlobalCoverageComplete=$false;StatusCounts=[ordered]@{Total=$rows.Count;Measured=@($rows|Where-Object {@($_.Rungs|Where-Object {$null -ne $_.GenerationTokSec}).Count -gt 0}).Count
             Qualified=@($rows|Where-Object QualityEligible).Count;PendingQueue=$pending;Blocked=$blocked}
         Timing=[ordered]@{SessionElapsedSec=if($SessionStartUtc -ne [datetime]::MinValue){[math]::Round([math]::Max(0,([datetime]::UtcNow-$SessionStartUtc).TotalSeconds),1)}else{$null}
@@ -205,7 +206,7 @@ function Write-AdaptiveCampaignReport {
         $lines=[Collections.Generic.List[string]]::new()
         $lines.Add('# Ollama Benchmark V3.8')
         $lines.Add('')
-        $lines.Add("Coverage: $($report.Coverage). Queue traversal: $($report.TraversalFinished). Performance complete: $($report.PerformanceCompleted). Global catalog completeness is not asserted.")
+        $lines.Add("Coverage: $($report.Coverage). Stage: $($report.EvaluationStage). Stage traversal: $($report.TraversalFinished). Screening complete: $($report.ScreeningCompleted). Full performance complete: $($report.PerformanceCompleted). Global catalog completeness is not asserted.")
         $lines.Add("Candidates: $($report.StatusCounts.Total); measured: $($report.StatusCounts.Measured); 16K quality eligible: $($report.StatusCounts.Qualified); pending: $($report.StatusCounts.PendingQueue); blocked: $($report.StatusCounts.Blocked).")
         $lines.Add("Recorded probe seconds (including reused checkpoints): $(ConvertTo-AdaptiveReportCell $report.Timing.MeasuredProbeElapsedSec). Current session seconds: $(ConvertTo-AdaptiveReportCell $report.Timing.SessionElapsedSec); remaining session seconds: $(ConvertTo-AdaptiveReportCell $report.Timing.SessionRemainingSec).")
         $range=$report.Timing.RemainingPerformanceRange

@@ -223,3 +223,21 @@ Assert-Equal $d.StopReason 'GENERATION_ERROR_DEFERRED' 'stop ladder at server er
 Assert-Equal $d.MaximumQualifiedContext 2048 'preserve earlier complete rung'
 Assert-Equal $d.Prune $false 'no inherited prune from error'
 Assert-Equal @($d.Probes|Where-Object Context -eq 4096).Count 1 'no repeated error tuning'
+
+# Screening is the exact 2K rung of the full qualification, not a new
+# workload or permission to prune after an incomplete endpoint.
+$c=@{Name='example:screen-first';Digest=('a'*64);MaxContext=16384;Blocks=24}
+$screen=Invoke-AdaptiveModelQualification $c 8 -ScreenOnly -Measure {param($candidate,$probe);New-TestMeasurement $probe 20}
+$full=Invoke-AdaptiveModelQualification $c 8 -Measure {param($candidate,$probe);New-TestMeasurement $probe 20}
+Assert-Equal $screen.StopReason 'SCREENING_COMPLETE' 'screen stops before 4K'
+Assert-Equal $screen.MaximumQualifiedContext 2048 'screen context'
+Assert-Equal $screen.QualityEligible $false 'screen cannot qualify for quality'
+Assert-Equal @($screen.Probes|Where-Object Context -ne 2048).Count 0 'no deep probes in screen'
+Assert-Equal (ConvertTo-Json -InputObject @($screen.Probes) -Depth 8 -Compress) (ConvertTo-Json -InputObject @($full.Probes|Where-Object Context -eq 2048) -Depth 8 -Compress) 'full traversal reuses exact 2K probe keys'
+$slow=Invoke-AdaptiveModelQualification $c 8 -ScreenOnly -GpuAvailable -Measure {param($candidate,$probe);New-TestMeasurement $probe 4.9}
+Assert-Equal $slow.Prune $true 'screen keeps confirmed below-floor decision'
+Assert-Equal $slow.Probes.Count 4 'all required endpoints and rescue probes retained'
+$failedScreen=Invoke-AdaptiveModelQualification $c 8 -ScreenOnly -Measure {param($candidate,$probe);@{Id=$probe.Id;Context=$probe.Context;Status='GENERATION_ERROR_DEFERRED';Samples=@();Stable=$false;RetrievalPassed=$false}}
+Assert-Equal $failedScreen.Prune $false 'failed screen is never below-floor evidence'
+Assert-Equal $failedScreen.StopReason 'GENERATION_ERROR_DEFERRED' 'defer not completed screen'
+Write-Host 'Two-stage screening controls passed.'

@@ -22,6 +22,9 @@ function Assert-AdaptiveGenerationEvent {
         $errorKind=switch -Regex ($Event.error){
             '^(?:context canceled|context deadline exceeded)$' {'CANCELLED';break}
             '(?i)out of memory|not enough memory|insufficient memory' {'RESOURCE';break}
+            '(?i)kv[ _-]?cache|cache slot|cache type' {'CACHE';break}
+            '(?i)failed to decode|decode batch|decode error' {'DECODE';break}
+            '(?i)runner.*(?:exit|terminated|crash)|unexpected EOF|connection reset' {'RUNNER';break}
             '(?i)context length|context window|prompt too long' {'CONTEXT';break}
             default {'UNCLASSIFIED'}
         }
@@ -114,7 +117,9 @@ function Invoke-AdaptiveLocalRequest {
         }
         if (!$streaming) {
             $final=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop
-            if ($final -isnot [System.Collections.IDictionary] -or $final.error) {throw 'HTTP_ERROR: invalid response.'}
+            if ($final -isnot [System.Collections.IDictionary]) {throw 'HTTP_ERROR: invalid response.'}
+            if($Path -ceq '/api/generate' -and $final.Contains('error')){Assert-AdaptiveGenerationEvent $final}
+            if($final.error){throw 'HTTP_ERROR: invalid response.'}
         } elseif ($line.ToString().Trim()) {
             if ($null -ne $final) {throw 'HTTP_ERROR: unexpected trailing data.'}
             $part=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop

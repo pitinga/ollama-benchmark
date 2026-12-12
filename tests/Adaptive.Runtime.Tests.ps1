@@ -5,6 +5,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../adaptive/Qualification.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Transport.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Runtime.ps1')
+. (Join-Path $PSScriptRoot '../adaptive/Checkpoint.ps1')
 . (Join-Path $PSScriptRoot '../adaptive/Heuristic.ps1')
 $script:Checks=0
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected, got $Actual"};$script:Checks++}
@@ -284,3 +285,34 @@ catch{$accountingFailed=$_.Exception.Message -ceq 'PROFILE: GPU accounting chang
 Assert-Equal $accountingFailed $true 'changed auto accounting fails closed'
 Assert-Equal $script:loaded $false 'accounting failure unloads owned runner'
 Write-Host 'CPU AMX reconciliation controls passed.'
+
+# Reproduce the known deferral shape without claiming the missing raw
+# Ollama message. The second measurement must be independent and exact.
+$p=New-AdaptiveProbe 'context-4096' 0 4 4096
+$first=@{Id=$p.Id;Context=4096;Status='GENERATION_ERROR_DEFERRED';Reason=('GENERATION_EVENT_ERROR: UNCLASSIFIED status=0 sha256='+('a'*64));GenerationDiagnostic=@{IdleVerified=$true;Phase='PERFORMANCE';EffectiveCache='q4_0'};Samples=@()}
+$state=@{GenerationRetries=0}
+$script:retryCalls=0;$script:idleCalls=0
+$again={ $script:retryCalls++;@{Id=$p.Id;Context=4096;Status='OK';Samples=@(@{Status='OK';Rate=25})} }
+$recovered=Invoke-AdaptiveGenerationRetry $first $state $c $p ([datetime]::UtcNow.AddMinutes(10)) {$script:idleCalls++} $again {8GB}
+Assert-Equal $recovered.Status 'OK' 'recover exact deferred configuration'
+Assert-Equal $recovered.GenerationRetry.Attempts 2 'bounded recovery receipt'
+Assert-Equal $recovered.GenerationRetry.FirstReason $first.Reason 'preserve original diagnosis'
+Assert-Equal $script:idleCalls 1 'must verify idle before retry'
+Assert-Equal $script:retryCalls 1 'one retry only'
+$null=Invoke-AdaptiveGenerationRetry $first $state $c $p ([datetime]::UtcNow.AddMinutes(10)) {} $again {8GB}
+Assert-Equal $script:retryCalls 1 'retry budget exhausted'
+$state.GenerationRetries=0
+$first.GenerationDiagnostic.IdleVerified=$false
+$null=Invoke-AdaptiveGenerationRetry $first $state $c $p ([datetime]::UtcNow.AddMinutes(10)) {throw 'must not retry unresolved ownership'} $again {8GB}
+Assert-Equal $script:retryCalls 1 'no retry without proven idle'
+$first.GenerationDiagnostic.IdleVerified=$true
+$null=Invoke-AdaptiveGenerationRetry $first $state $c $p ([datetime]::UtcNow.AddSeconds(100)) {} $again {8GB}
+Assert-Equal $script:retryCalls 1 'no retry near deadline'
+$persist=Invoke-AdaptiveGenerationRetry $first $state $c $p ([datetime]::UtcNow.AddMinutes(10)) {} {$first} {8GB}
+Assert-Equal $persist.Status 'GENERATION_ERROR_DEFERRED' 'persistent generation error stays deferred'
+Assert-Equal $persist.GenerationRetry.FinalReason $first.Reason 'persistent failure retained'
+try{Assert-AdaptiveGenerationEvent @{error='failed to decode batch'}}catch{$typed=$_.Exception.Message}
+Assert-Equal ($typed -cmatch '^GENERATION_EVENT_ERROR: DECODE status=0 sha256=[a-f0-9]{64}$') $true 'safe decode classification'
+try{Assert-AdaptiveGenerationEvent @{error='invalid kv cache type'}}catch{$typed=$_.Exception.Message}
+Assert-Equal ($typed -cmatch '^GENERATION_EVENT_ERROR: CACHE status=0 sha256=[a-f0-9]{64}$') $true 'safe cache classification'
+Write-Host 'Bounded generation recovery controls passed.'

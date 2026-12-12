@@ -89,7 +89,7 @@ function New-AdaptivePrivateQueue {
         }
         if($status -cin @('PENDING','WAITING_Q4_EVIDENCE') -and !$digests.Add($digest)){$status='DUPLICATE_DIGEST'}
         $rows.Add([ordered]@{Name=$item.Name;Family=$item.Family;Tag=$item.Tag;Digest=$digest;ParametersB=$item.ParametersB
-            Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@()
+            Quantization=$item.Quantization;SizeBytes=$item.SizeBytes;Status=$status;InitialStatus=$status;Profiles=@();ScreeningProfiles=@();FullAttempted=$false
             Candidate=$item;Review=$review;SelectionDecision=$selection;ReviewStatus=$reviewOutcomes[[string]$item.Name];Attempted=$false;EverAttempted=$false;Quality=$null;StorageStatus=$null})
     }
     # Unknown review digests cannot silently authorize a future catalog.
@@ -154,10 +154,16 @@ function Get-AdaptivePrivateQueueOutcome {
     Assert-AdaptiveUniqueCacheEvidence $profiles
     $evidence=@(foreach($profile in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity})
     if ($profiles.Count -ne 2) {return 'PROFILE_PENDING'}
+    $screening=@($evidence|Where-Object {$_.EvaluationStage -ceq 'SCREENING_2K'})
+    if($screening.Count -and $screening.Count -ne 2){throw 'QUEUE: mixed screening/full profile evidence.'}
     # Never label a model rejected on a single cache profile.
     $rejections=@(foreach($data in $evidence){Get-AdaptivePrivatePilotRejection $data $Node.Digest})
     if ($rejections.Count -eq 2) {return 'CONFIRMED_REJECTED'}
     if (@($evidence|Where-Object {$_.Completed -ne $true -or $_.TraversalFinished -ne $true}).Count) {return 'PERFORMANCE_DEFERRED'}
+    if($screening.Count){
+        if(@($screening|Where-Object {@($_.Qualifications).Count -ne 1 -or $_.Qualifications[0].Screen.Context -ne 2048 -or $_.Qualifications[0].Screen.AllProbesConfirmed -ne $true -or @($_.Qualifications[0].Probes|Where-Object Context -ne 2048).Count}).Count){return 'PERFORMANCE_DEFERRED'}
+        return 'SCREENING_ONLY'
+    }
     if (@($evidence|ForEach-Object {$_.Qualifications}|Where-Object {$_.QualityEligible -eq $true}).Count) {return 'QUALITY_PENDING'}
     # Full performance alone is not full quality/comparison completion.
     'PERFORMANCE_RECORDED'
@@ -397,12 +403,68 @@ function Invoke-AdaptivePrivateQueue {
         [Parameter(Mandatory)][scriptblock]$Prepare,[Parameter(Mandatory)][scriptblock]$RunProfile,
         [Parameter(Mandatory)][scriptblock]$Save,[Parameter(Mandatory)][scriptblock]$Evaluate,
         [Parameter(Mandatory)][scriptblock]$Reject,[scriptblock]$RunQuality,[scriptblock]$ResolveConditional,
-        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning,[scriptblock]$BeforeAttempt,[string]$PreferredInitialDeveloper)
+        [Collections.Generic.List[string]]$FamilyHistory=[Collections.Generic.List[string]]::new(),[scriptblock]$ApplyBranchPruning,[scriptblock]$BeforeAttempt,[string]$PreferredInitialDeveloper,[switch]$ScreenFirst)
     # One attempt per candidate per invocation; resource deferrals remain
     # retryable on a later run. No global family pruning on tag metadata.
     if($ApplyBranchPruning){$null=& $ApplyBranchPruning $Nodes}
     & $Save $Nodes
-    # Resume quality of previously qualified candidates without re-running
+    # Stage A: traverse eligible ordinary weights at 2K before any deep
+    # context tuning or quality. Keep screening receipts separate from
+    # full-profile evidence; only real two-cache rejections may prune.
+    if($ScreenFirst){
+        $screenVisited=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        while($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)){
+            $screenCandidates=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and $_.Quantization -cne 'Q5_K_M' -and !$screenVisited.Contains($_.Digest)})
+            $screenNode=Get-AdaptiveNextCandidate $screenCandidates $FamilyHistory.ToArray() -PreferredInitialDeveloper $PreferredInitialDeveloper
+            if(!$screenNode){break}
+            $null=$screenVisited.Add($screenNode.Digest)
+            if(@($screenNode.ScreeningProfiles).Count -lt 2){
+                if($BeforeAttempt){$null=& $BeforeAttempt $screenNode}
+                $screenNode.Attempted=$true;$screenNode.EverAttempted=$true
+                $null=$FamilyHistory.Remove([string]$screenNode.Family);$FamilyHistory.Add([string]$screenNode.Family)
+                Write-Host "[SCREENING] $($screenNode.Name) | context 2048 | dual cache"
+                Write-AdaptiveOperationalEvent 'SCREENING_STARTED' @{Digest=$screenNode.Digest}
+                & $Save $Nodes
+                $prepared=& $Prepare $screenNode $DeadlineUtc
+                if($prepared.Status -cne 'READY'){$screenNode.Status=$prepared.Status;& $Save $Nodes;continue}
+                foreach($cache in @('q8_0','q4_0')){
+                    if($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)){break}
+                    if(@($screenNode.ScreeningProfiles|Where-Object {$_.Cache -ceq $cache}).Count){continue}
+                    Write-AdaptiveOperationalEvent 'SCREENING_PROFILE_STARTED' @{Digest=$screenNode.Digest;Cache=$cache}
+                    $out=& $RunProfile $screenNode $cache $DeadlineUtc $true
+                    Write-AdaptiveOperationalEvent 'SCREENING_PROFILE_FINISHED' @{Digest=$screenNode.Digest;Cache=$cache;Status=$out.Status;Campaign=$out.Profile.Campaign;SummarySha256=$out.Profile.SummarySha256}
+                    if($out.Status -cne 'PERFORMANCE_RECORDED'){$screenNode.Status=$out.Status;break}
+                    if($out.Profile.Cache -cne $cache){throw 'QUEUE: screening cache mismatch.'}
+                    $next=@($screenNode.ScreeningProfiles)+@($out.Profile)
+                    Assert-AdaptiveUniqueCacheEvidence $next
+                    $screenNode.ScreeningProfiles=$next
+                    & $Save $Nodes
+                }
+            }
+            if($screenNode.Status -ceq 'PENDING'){
+                if(@($screenNode.ScreeningProfiles).Count -eq 2){
+                    $fullProfiles=$screenNode.Profiles
+                    try{
+                        $screenNode.Profiles=$screenNode.ScreeningProfiles
+                        $screenOutcome=& $Evaluate $screenNode
+                    }finally{$screenNode.Profiles=$fullProfiles}
+                    if($screenOutcome -ceq 'CONFIRMED_REJECTED'){
+                        $screenNode.Profiles=$screenNode.ScreeningProfiles
+                        $screenNode.Status='CONFIRMED_REJECTED'
+                        & $Save $Nodes
+                        if($ApplyBranchPruning){$null=& $ApplyBranchPruning $Nodes;& $Save $Nodes}
+                        & $Reject $screenNode $DeadlineUtc
+                    }elseif($screenOutcome -cne 'SCREENING_ONLY'){$screenNode.Status='PERFORMANCE_DEFERRED'}
+                }else{$screenNode.Status='PROFILE_PENDING'}
+            }
+            Write-Host "[SCREENING] $($screenNode.Name): $($screenNode.Status) | cache receipts $(@($screenNode.ScreeningProfiles).Count)"
+            Write-AdaptiveOperationalEvent 'SCREENING_FINISHED' @{Digest=$screenNode.Digest;Status=$screenNode.Status;Profiles=@($screenNode.ScreeningProfiles).Count}
+            & $Save $Nodes
+        }
+        # No deep traversal ahead of still-unvisited admitted candidates.
+        if(@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and $_.Quantization -cne 'Q5_K_M' -and !$screenVisited.Contains($_.Digest)}).Count){return}
+    }
+    # Stage B: resume quality of previously qualified candidates without re-running
     # their complete performance traversal.
     if ($RunQuality) {
         foreach($qualityNode in @($Nodes|Where-Object {$_.Status -ceq 'QUALITY_PENDING'})) {
@@ -413,16 +475,16 @@ function Invoke-AdaptivePrivateQueue {
         }
     }
     while($DeadlineUtc -gt [datetime]::UtcNow.AddSeconds(90)) {
-        $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
+        $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and $(if($ScreenFirst){!$_.FullAttempted -and ($_.Quantization -ceq 'Q5_K_M' -or @($_.ScreeningProfiles).Count -eq 2)}else{!$_.Attempted})})
         $ordinary=@($eligible|Where-Object {$_.Quantization -ine 'Q5_K_M'})
         if (!$ordinary.Count -and $ResolveConditional){
             $null=& $ResolveConditional $Nodes
-            $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and !$_.Attempted})
+            $eligible=@($Nodes|Where-Object {$_.Status -ceq 'PENDING' -and $(if($ScreenFirst){!$_.FullAttempted -and ($_.Quantization -ceq 'Q5_K_M' -or @($_.ScreeningProfiles).Count -eq 2)}else{!$_.Attempted})})
         }
         $node=Get-AdaptiveNextCandidate $(if($ordinary.Count){$ordinary}else{$eligible}) $FamilyHistory.ToArray() -PreferredInitialDeveloper $PreferredInitialDeveloper
         if (!$node) {break}
         if($BeforeAttempt){$null=& $BeforeAttempt $node}
-        $node.Attempted=$true;$node.EverAttempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
+        $node.Attempted=$true;$node.FullAttempted=$true;$node.EverAttempted=$true;$null=$FamilyHistory.Remove([string]$node.Family);$FamilyHistory.Add([string]$node.Family)
         Write-Host ("[{0:HH:mm:ss}] [MODEL] {1} | {2} | {3:N1} MiB | preparing verified private store" -f (Get-Date),$node.Name,$node.Quantization,($node.SizeBytes/1MB))
         & $Save $Nodes
         Write-AdaptiveOperationalEvent 'MODEL_STARTED' @{Digest=$node.Digest;RemainingSeconds=[math]::Max(0,[math]::Floor(($DeadlineUtc-[datetime]::UtcNow).TotalSeconds));SizeBytes=$node.SizeBytes}

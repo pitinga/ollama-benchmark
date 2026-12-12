@@ -144,7 +144,7 @@ function Invoke-AdaptiveRuntimeProbe {
     $samples=[Collections.Generic.List[object]]::new()
     $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
     $profileCursor=$null;$effectiveProfile=$null;$initialEffectiveGpuBytes=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
-    $generationRequestActive=$false
+    $generationRequestActive=$false;$generationPhase='LOAD';$generationSample=0
     try {
         & $reserve
         if ($ProfileStart) {$profileCursor=& $ProfileStart $Candidate $Probe}
@@ -207,6 +207,7 @@ function Invoke-AdaptiveRuntimeProbe {
             $payload.raw=$true
             $payload.stream=$true
             $wallBudget=Get-AdaptiveGenerationWallBudget $Probe.OutputTarget
+            $generationPhase='PERFORMANCE';$generationSample=$i+1
             $generationRequestActive=$true
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard $wallBudget
             $generationRequestActive=$false
@@ -290,6 +291,7 @@ function Invoke-AdaptiveRuntimeProbe {
             $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce -Retrieval
             $payload.raw=$false
             $payload.options=Get-AdaptiveRuntimeOptions $Probe 96
+            $generationPhase='RETRIEVAL';$generationSample=0
             $generationRequestActive=$true
             $r=& $Request '/api/generate' $payload $timeout $DeadlineUtc $guard
             $generationRequestActive=$false
@@ -312,7 +314,7 @@ function Invoke-AdaptiveRuntimeProbe {
         # Only actual generation requests may isolate an ordinary model failure.
         # Inventory/identity/protocol errors and ambiguous cleanup remain fatal.
         $generationDeferred=($owned -and !$ReviewCase -and $generationRequestActive -and (
-            $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|UNCLASSIFIED) status=(0|400|408|422|429|500|502|503|504) sha256=[a-f0-9]{64}$' -or
+            $failure.Exception.Message -cmatch '^GENERATION_EVENT_ERROR: (CANCELLED|RESOURCE|CONTEXT|CACHE|DECODE|RUNNER|UNCLASSIFIED) status=(0|400|408|422|429|500|502|503|504) sha256=[a-f0-9]{64}$' -or
             $failure.Exception.Message -cmatch '^HTTP_ERROR: (400|422|429|500|502|503|504) from /api/generate$' -or
             $failure.Exception.Message -ceq 'HTTP_TIMEOUT: bounded request timed out.'))
         $timeDeferred=($owned -and !$ReviewCase -and $failure.Exception.Message -cin @('TIME_BUDGET: no request time remaining.','TIME_BUDGET: campaign deadline reached.') -and [datetime]::UtcNow -ge $DeadlineUtc)
@@ -352,6 +354,7 @@ function Invoke-AdaptiveRuntimeProbe {
         Write-Warning "[PROBE] $($Probe.Id): $($failure.Exception.Message); verified idle, deferring configuration."
         # No incomplete probe counts as qualification or reusable checkpoint.
         return [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$deferredStatus;Reason=$failure.Exception.Message
+            GenerationDiagnostic=[ordered]@{Phase=$generationPhase;Sample=$generationSample;Context=$Probe.Context;Batch=$Probe.Batch;Gpu=$Probe.Gpu;Threads=$Probe.Threads;EffectiveCache=$effectiveProfile.EffectiveKvCache;PriorValidSamples=@($samples|Where-Object Status -ceq 'OK').Count;IdleVerified=$true}
             Samples=@();Stable=$false;RetrievalPassed=$false;MinFreeRamBytes=$stats.Minimum;EffectiveProfile=$effectiveProfile
             RuntimeBytes=$allocation.size;RuntimeReportedGpuBytes=$allocation.size_vram;RuntimeGpuBytes=if($allocation){Get-AdaptiveEffectiveGpuBytes $allocation $Probe $effectiveProfile}else{$null}}
     }
@@ -374,4 +377,27 @@ function Invoke-AdaptiveRuntimeProbe {
     [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
         Admission=$admission;MemoryObservation=$memoryObservation;MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
         LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$effectiveGpuBytes;RuntimeReportedGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
+}
+
+
+# Only retry a classified generation deferral returned by the production
+# runtime after confirmed cleanup. Never retry time/resource/ownership
+# failures, change cache, or merge the failed attempt's sample data.
+function Invoke-AdaptiveGenerationRetry {
+    param($First,$State,$Candidate,$Probe,[datetime]$Deadline,[scriptblock]$AssertIdle,[scriptblock]$MeasureAgain,[scriptblock]$ReadFreeBytes={Get-AdaptivePhysicalFreeBytes})
+    if($First.Status -cne 'GENERATION_ERROR_DEFERRED' -or $First.GenerationDiagnostic.IdleVerified -ne $true -or
+        $First.Reason -cnotmatch '^GENERATION_EVENT_ERROR: (CONTEXT|CACHE|DECODE|RUNNER|UNCLASSIFIED) status=(0|400|422|500|502|503|504) sha256=[a-f0-9]{64}$' -or
+        [int]$State.GenerationRetries -ge 1 -or $Deadline -le [datetime]::UtcNow.AddSeconds(180) -or
+        [long](& $ReadFreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){return $First}
+    $null=& $AssertIdle
+    $State.GenerationRetries=1
+    Write-AdaptiveOperationalEvent 'GENERATION_RETRY_STARTED' @{Digest=$Candidate.Digest;Probe=$Probe.Id;Reason=$First.Reason;Diagnostic=$First.GenerationDiagnostic}
+    $second=& $MeasureAgain
+    if(!$second -or $second.Id -cne $Probe.Id -or $second.Context -ne $Probe.Context){throw 'RECOVERY: retry measurement identity changed.'}
+    $result=[ordered]@{}
+    if($second -is [Collections.IDictionary]){foreach($key in $second.Keys){$result[$key]=$second[$key]}}
+    else{foreach($property in $second.PSObject.Properties){$result[$property.Name]=$property.Value}}
+    $result.GenerationRetry=[ordered]@{Attempts=2;FirstReason=$First.Reason;FirstDiagnostic=$First.GenerationDiagnostic;FinalStatus=$second.Status;FinalReason=if($second.Status -eq 'GENERATION_ERROR_DEFERRED'){$second.Reason}else{$null}}
+    Write-AdaptiveOperationalEvent 'GENERATION_RETRY_FINISHED' @{Digest=$Candidate.Digest;Probe=$Probe.Id;Status=$second.Status;Retry=$result.GenerationRetry}
+    $result
 }
