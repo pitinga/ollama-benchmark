@@ -29,6 +29,10 @@ try {
     Assert-Equal ($events.Event -join ',') 'PROBE_STARTED,PROBE_FINISHED,PROBE_REUSED' 'durable start finish and reuse records'
     Assert-Equal $events[1].Fields.Key $events[2].Fields.Key 'same checkpoint identity logged'
     Assert-Equal $events[1].Fields.SampleCount 1 'sample count recorded'
+    # Capture the exact original checkpoint key before changing the probe.
+    $originalKey=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptiveProbeCheckpointIdentity $store $c $p))
+    Assert-Equal $originalKey $events[1].Fields.Key 'original checkpoint identity'
+    $originalPath=Join-Path (Join-Path $store.Directory 'probes') "$originalKey.json"
     $script:AdaptiveOperationLogPath=$null
     Assert-Equal $two.Samples[0].Rate 10 'checkpoint evidence'
     Assert-Equal ($null -ne $two.ElapsedSec) $true 'elapsed time preserved'
@@ -45,10 +49,24 @@ try {
     # probe is not cached as terminal. Both stay on the same campaign.
     $p.Threads=1
     $script:retryCalls=0
-    $retry={param($candidate,$probe);$script:retryCalls++;@{Id=$probe.Id;Context=$probe.Context;Status=if($script:retryCalls -eq 1){'TIME_DEFERRED'}else{'OK'};Samples=@()}}
+    $retry={
+        param($candidate,$probe)
+        $script:retryCalls++
+        if($script:retryCalls -eq 1){return @{Id=$probe.Id;Context=$probe.Context;Status='TIME_DEFERRED';Samples=@()}}
+        @{Id=$probe.Id;Context=$probe.Context;Status='OK';Samples=@(@{Status='OK';Rate=12})}
+    }
+    $retryKey=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptiveProbeCheckpointIdentity $store $c $p))
+    $retryPath=Join-Path (Join-Path $store.Directory 'probes') "$retryKey.json"
+    Assert-Equal ($retryKey -ne $originalKey) $true 'retry uses independent checkpoint'
     Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Status 'TIME_DEFERRED' 'first attempt deferred'
-    Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Status 'OK' 'deferred probe retried'
-    Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Status 'OK' 'completed retry reused'
+    Assert-Equal (Test-Path -LiteralPath $retryPath -PathType Leaf) $false 'timeout is not persisted as terminal evidence'
+    $completedRetry=Invoke-AdaptiveCheckpointedProbe $store $c $p $retry
+    Assert-Equal $completedRetry.Status 'OK' 'deferred probe retried'
+    Assert-Equal (Test-Path -LiteralPath $retryPath -PathType Leaf) $true 'successful retry persisted'
+    Assert-Equal $completedRetry.Samples[0].Rate 12 'retry contains a measurement'
+    $reusedRetry=Invoke-AdaptiveCheckpointedProbe $store $c $p $retry
+    Assert-Equal $reusedRetry.Status 'OK' 'completed retry reused'
+    Assert-Equal $reusedRetry.Samples[0].Rate 12 'retry measurement reused'
     Assert-Equal $script:retryCalls 2 'one retry only'
     Set-AdaptiveOwnershipJournal $store 'OWNED_INTENT' $c $p
     Assert-Throws {New-AdaptiveCampaignStore $root $identity} 'unfinished journal blocks resume'
@@ -59,11 +77,29 @@ try {
     Assert-Throws {Assert-AdaptiveNoOutstandingOwnership $root} 'functional Docker intent blocks different campaign'
     Write-AdaptiveAtomicBytes $functional (Get-AdaptiveJsonBytes @{Campaign=$store.IdentityHash;State='CLEARED'}) -Replace
     Assert-AdaptiveNoOutstandingOwnership $root
-    $file=Get-ChildItem (Join-Path $store.Directory 'probes') -Filter '*.json'|Select-Object -First 1
-    $record=Get-Content $file.FullName -Raw|ConvertFrom-Json -AsHashtable
+    # Never select an arbitrary checkpoint. Prove the original receipt is
+    # intact and reusable, then alter only its recorded rate.
+    $record=ConvertFrom-AdaptiveJson (Get-Content -LiteralPath $originalPath -Raw)
+    Assert-Equal $record.Key $originalKey 'tamper target is original checkpoint'
+    Assert-Equal (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Identity)) $originalKey 'original receipt identity intact'
+    Assert-Equal $record.Identity.Probe.Threads 8 'original probe settings'
+    Assert-Equal @($record.Measurement.Samples).Count 1 'tamper target contains one sample'
+    Assert-Equal $record.Measurement.Samples[0].Rate 10 'original measurement before tamper'
+    Assert-Equal (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record.Measurement)) $record.MeasurementSha256 'original receipt hash intact'
+    $callsBeforeTamper=$script:calls
+    $validReplay=Invoke-AdaptiveCheckpointedProbe $store $c $record.Identity.Probe $measure
+    Assert-Equal $validReplay.Samples[0].Rate 10 'original receipt replays before tampering'
+    Assert-Equal $script:calls $callsBeforeTamper 'original replay does not measure again'
     $record.Measurement.Samples[0].Rate=99
-    Write-AdaptiveAtomicBytes $file.FullName (Get-AdaptiveJsonBytes $record) -Replace
-    Assert-Throws {Invoke-AdaptiveCheckpointedProbe $store $c $record.Identity.Probe $measure} 'tampered measurement blocks resume'
+    Write-AdaptiveAtomicBytes $originalPath (Get-AdaptiveJsonBytes $record) -Replace
+    $tamperedHash=(Get-FileHash -LiteralPath $originalPath -Algorithm SHA256).Hash
+    $tamperError=$null
+    try{Invoke-AdaptiveCheckpointedProbe $store $c $record.Identity.Probe $measure|Out-Null}catch{$tamperError=$_.Exception.Message}
+    Assert-Equal $tamperError 'CHECKPOINT: integrity or identity mismatch; preserve evidence.' 'tampered measurement blocks resume for integrity reason'
+    Assert-Equal $script:calls $callsBeforeTamper 'tamper does not trigger remeasurement'
+    Assert-Equal (Get-FileHash -LiteralPath $originalPath -Algorithm SHA256).Hash $tamperedHash 'tampered evidence preserved'
+    Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Samples[0].Rate 12 'independent retry remains reusable'
+    Assert-Equal $script:retryCalls 2 'independent retry not repeated'
     $identity.OllamaVersion='different'
     Assert-Equal ((New-AdaptiveCampaignStore $root $identity).IdentityHash -ne $store.IdentityHash) $true 'version changes campaign identity'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
