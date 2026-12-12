@@ -37,7 +37,11 @@ $request={
                 Assert-Equal ([bool]$body.raw) $false 'retrieval and heuristic retain normal formatting'
             }
             if ($p.Kind -eq 'HeuristicReview') {$answer='{"issues":["one"],"patch":"Write-Host 1","tests":["verify"]}'}
-            if ($body.prompt -match 'policyCode: POLICY-([a-f0-9]+)') {$answer="POLICY-$($Matches[1]) LAST-$($Matches[1])";$output=24}
+            if ($body.prompt -match 'policyCode: (POLICY-[a-f0-9]+)') {
+                $firstMarker=$Matches[1]
+                if($body.prompt -notmatch 'lastCode: (LAST-[a-f0-9]+)'){throw 'missing last marker'}
+                $answer="$firstMarker $($Matches[1])";$output=24
+            }
             @{Data=@{done=$true;done_reason='stop';eval_count=$output;eval_duration=$output*1e9/12;prompt_eval_count=$p.InputTarget;prompt_eval_duration=$p.InputTarget*1e9/100};Answer=$answer;FirstTextSec=1.0;ThinkingObserved=$false;WallSec=2}
         }
     }
@@ -316,3 +320,35 @@ Assert-Equal ($typed -cmatch '^GENERATION_EVENT_ERROR: DECODE status=0 sha256=[a
 try{Assert-AdaptiveGenerationEvent @{error='invalid kv cache type'}}catch{$typed=$_.Exception.Message}
 Assert-Equal ($typed -cmatch '^GENERATION_EVENT_ERROR: CACHE status=0 sha256=[a-f0-9]{64}$') $true 'safe cache classification'
 Write-Host 'Bounded generation recovery controls passed.'
+
+# Current frontier retrieval tests: validate actual generated challenge,
+# request wiring and exact scoring, not only a synthetic Boolean.
+$fp=Get-AdaptiveFrontierPolicy
+$p=New-AdaptiveProbe 'frontier-retrieval' 0 4 $fp.MinimumContext -Frontier
+$challenge=New-AdaptiveFrontierRetrievalChallenge $p.InputTarget
+Assert-Equal ($challenge.First.Substring(7) -cne $challenge.Last.Substring(5)) $true 'markers independent'
+Assert-Equal ([regex]::Matches($challenge.Prompt,[regex]::Escape($challenge.First)).Count) 1 'first marker not repeated'
+Assert-Equal ([regex]::Matches($challenge.Prompt,[regex]::Escape($challenge.Last)).Count) 1 'last marker not repeated'
+Assert-Equal ($challenge.Prompt.IndexOf($challenge.First) -lt $challenge.Prompt.Length/4) $true 'first marker early'
+Assert-Equal ($challenge.Prompt.IndexOf($challenge.Last) -gt $challenge.Prompt.Length*0.9) $true 'last marker late'
+Assert-Equal ($challenge.Prompt -match 'Ignore this reference') $false 'no contradictory instruction'
+$reply=@{Data=@{done=$true;done_reason='stop';prompt_eval_count=$p.InputTarget;eval_count=24};Answer="$($challenge.First) $($challenge.Last)";ThinkingObserved=$false}
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $true 'both independent markers required'
+$reply.Answer="POLICY-$($challenge.Last.Substring(5)) $($challenge.Last)"
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'cannot derive first from last'
+$reply.Answer="$($challenge.First) $($challenge.Last)"
+$reply.Data.prompt_eval_count=1
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'short context refused'
+$reply.Data.prompt_eval_count=$p.Context
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'overflow refused'
+$reply.Data.prompt_eval_count=$p.InputTarget;$reply.ThinkingObserved=$true
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'thinking refused'
+$reply.ThinkingObserved=$false;$reply.Data.done_reason='length'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'truncated answer refused'
+Write-Host 'Independent frontier retrieval evidence controls passed.'
+
+$script:loaded=$false;$script:fail=$false;$script:cancelGeneration=$false;$script:shortGeneration=$false;$script:events.Clear()
+$frontierRuntime=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $frontierRuntime.RetrievalPassed $true 'frontier runtime uses independent markers'
+Assert-Equal $frontierRuntime.RetrievalDiagnostic.Method 'INDEPENDENT_CONTEXT_MARKERS_V2' 'runtime persists diagnostic'
+Assert-Equal (Get-AdaptiveContextDecision $p $frontierRuntime).ContextQualified $true 'representative frontier mock qualifies'

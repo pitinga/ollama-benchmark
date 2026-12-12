@@ -43,8 +43,9 @@ function Get-AdaptiveFrontierQueueVariants {
             foreach($v in $members){$byDigest[$v.Digest].Status='FRONTIER_PAIR_AMBIGUOUS'}
             continue
         }
-        [ordered]@{Key=$key;Variants=$members;Preferred=(@($members|Where-Object {$_.Preferred -and $_.Quantization -ceq $fp.InitialWeight}).Count -gt 0)
-            HasQ2=(@($members|Where-Object Quantization -ceq $fp.InitialWeight).Count -gt 0)}
+        [ordered]@{Key=$key;Variants=$members;Attempted=(@($members|Where-Object {$byDigest[$_.Digest].EverAttempted}).Count -gt 0);Preferred=(@($members|Where-Object {$_.Preferred -and $_.Quantization -ceq $fp.InitialWeight}).Count -gt 0)
+            HasQ2=(@($members|Where-Object Quantization -ceq $fp.InitialWeight).Count -gt 0)
+            MinimumInitialParametersB=($members|Where-Object Quantization -ceq $fp.InitialWeight|Measure-Object ParametersB -Minimum).Minimum}
     }
 }
 function Get-AdaptiveFrontierReceipt {
@@ -62,7 +63,7 @@ function Get-AdaptiveFrontierReceipt {
     [ordered]@{Digest=$Variant.Digest;Cache=$Reference.Cache;EvidenceSha256=$Reference.SummarySha256
         Qualification=$data.Qualifications[0];Decision=$decision;Reference=$Reference
         Terminal=($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
-            $decision.StatusMinimum -cin @('PASS','BELOW_FLOOR') -and
+            $decision.StatusMinimum -cin @('PASS','BELOW_FLOOR','NOT_QUALIFIED') -and
             ($Phase -ceq 'A' -or $decision.StatusTarget -cin @('PASS','BELOW_FLOOR','NOT_ELIGIBLE','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')))}
 }
 function Get-AdaptiveFrontierFamilyRanking {
@@ -90,7 +91,7 @@ function Invoke-AdaptiveFrontierQueue {
         [scriptblock]$PrepareProfile,[scriptblock]$ExecuteProfile,[scriptblock]$PersistQueue,[scriptblock]$ExecuteQuality,
         [scriptblock]$ResolveQ5)
     $frontierQueuePolicy=Get-AdaptiveFrontierPolicy
-    $frontierBranches=@(Get-AdaptiveFrontierQueueVariants $Nodes|Sort-Object @{Expression={$_.HasQ2};Descending=$true},@{Expression={$_.Preferred};Descending=$true},@{Expression={$_.Key}})
+    $frontierBranches=@(Get-AdaptiveFrontierQueueVariants $Nodes|Sort-Object @{Expression={$_.HasQ2};Descending=$true},@{Expression={$_.Preferred};Descending=$true},@{Expression={$_.Attempted}},@{Expression={$_.MinimumInitialParametersB}},@{Expression={$_.Key}})
     $frontierStates=[ordered]@{};$frontierQuality=[Collections.Generic.List[object]]::new();$byDigest=@{}
     foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){$byDigest[$n.Digest]=$n}
     $flushFrontier={
@@ -134,13 +135,14 @@ function Invoke-AdaptiveFrontierQueue {
                     if($row.Status -ceq 'PRUNED_COMPARABLE_DESCENDANT' -and !$n.EverAttempted){$n.Status='FRONTIER_PRUNED_DESCENDANT'}
                     elseif($row.Status -ceq 'MISSING_Q2_K' -and !$n.EverAttempted){$n.Status='FRONTIER_MISSING_Q2_K'}
                     elseif($row.Status -ceq 'BELOW_FLOOR' -and $v.Digest -ceq $row.Digest){$n.Status='FRONTIER_BELOW_FLOOR'}
+                    elseif($row.Status -ceq 'NOT_QUALIFIED' -and $v.Digest -ceq $row.Digest){$n.Status='FRONTIER_CONTEXT_NOT_QUALIFIED'}
                 }
             }
             & $flushFrontier
         }
         $attempted=@($frontierBranch.Variants|Where-Object {$byDigest[$_.Digest].EverAttempted}|ForEach-Object Digest)
         $state=Invoke-AdaptiveFrontierSearch $frontierBranch.Variants $measureFrontier $DeadlineUtc -Save $saveFrontier -PreviouslyAttemptedDigests $attempted
-        if($state.Phase -cne 'C'){continue}
+        if($state.Phase -cne 'C' -or !$state.Finalists.Count){continue}
         foreach($finalist in $state.Finalists){
             $n=$byDigest[$finalist.Digest]
             $ref=@($n.Profiles|Where-Object {$_.Cache -ceq $finalist.Cache -and $_.SummarySha256 -ceq $finalist.Receipt})

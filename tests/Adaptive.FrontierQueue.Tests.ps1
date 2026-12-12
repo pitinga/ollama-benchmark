@@ -34,3 +34,12 @@ Assert-FrontierQueue $script:attemptedNames.Count 2 'only A Q2 attempts'
 Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA.Status -contains 'MISSING_Q2_K'}).Count 1 'missing Q2 explicit'
 Assert-FrontierQueue $nodes[2].Status 'FRONTIER_MISSING_Q2_K' 'missing Q2 status visible'
 Write-Host 'Frontier production adapter and ranking regression passed.'
+
+# Within the same priority class, an unattempted branch must receive
+# its opportunity before a deferred already attempted singleton.
+$nodes[0].EverAttempted=$true
+$nodes[1].EverAttempted=$false
+$script:attemptedNames.Clear()
+Invoke-AdaptiveFrontierQueue 'unused' ('a'*64) $nodes ([datetime]::UtcNow.AddMinutes(5)) $deny {throw 'unexpected inference'} $save {throw 'unexpected quality'} {throw 'unexpected Q5'}
+Assert-FrontierQueue $script:attemptedNames[0] $nodes[1].Name 'unattempted comparable-priority branch first'
+Write-Host 'Frontier branch fairness controls passed.'

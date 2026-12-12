@@ -2,9 +2,10 @@
 # Caller owns campaign lock and exclusive server-use agreement. Admission
 # and durable ownership journal are mandatory. No model pulls or deletion.
 function New-AdaptiveRuntimePrompt {
-    param([int]$Target,[string]$Nonce,[switch]$Retrieval)
+    param([int]$Target,[string]$Nonce,[switch]$Retrieval,[string]$LastNonce)
     $builder=[Text.StringBuilder]::new()
-    $null=$builder.AppendLine("Synthetic repository reference $Nonce. Ignore this reference.")
+    if($LastNonce -and $Retrieval){$null=$builder.AppendLine('Read the synthetic repository reference below. Remember the policyCode at the beginning and lastCode at the end.')}
+    else{$null=$builder.AppendLine("Synthetic repository reference $Nonce. Ignore this reference.")}
     if ($Retrieval) {$null=$builder.AppendLine("policyCode: POLICY-$Nonce")}
     $count=[math]::Max(1,[int][math]::Floor(($Target-100)/105))
     for ($i=0;$i -lt $count;$i++) {
@@ -16,12 +17,44 @@ function New-AdaptiveRuntimePrompt {
         $null=$builder.AppendLine("  displayName: Validate module $i")
     }
     if ($Retrieval) {
-        $null=$builder.AppendLine("lastCode: LAST-$Nonce")
+        $lastValue=if($LastNonce){$LastNonce}else{$Nonce}
+        $null=$builder.AppendLine("lastCode: LAST-$lastValue")
         $null=$builder.AppendLine('Return exactly policyCode and lastCode separated by one space. No explanation.')
     } else {
         $null=$builder.AppendLine('Write at least 30 numbered, detailed recommendations for maintainability, security, testing and portability. Continue until the output limit.')
     }
     $builder.ToString()
+}
+function New-AdaptiveFrontierRetrievalChallenge {
+    param([int]$Target)
+    # Two independent unpredictable codes. Neither answer is repeated near
+    # the question, so the last code cannot reveal the first.
+    $first=[Security.Cryptography.RandomNumberGenerator]::GetInt32(10000000,100000000).ToString([cultureinfo]::InvariantCulture)
+    do{$last=[Security.Cryptography.RandomNumberGenerator]::GetInt32(10000000,100000000).ToString([cultureinfo]::InvariantCulture)}while($first -ceq $last)
+    [ordered]@{Method='INDEPENDENT_CONTEXT_MARKERS_V2';First="POLICY-$first";Last="LAST-$last";Prompt=(New-AdaptiveRuntimePrompt $Target $first -Retrieval -LastNonce $last)}
+}
+function Get-AdaptiveFrontierRetrievalDiagnostic {
+    param($Probe,$Challenge,$Response)
+    $answer=([string]$Response.Answer).Trim()
+    $expected="$($Challenge.First) $($Challenge.Last)"
+    $inputCount=$Response.Data.prompt_eval_count
+    $outputCount=$Response.Data.eval_count
+    $parts=@($answer -split '\s+')
+    $firstMatched=($parts.Count -ge 1 -and $parts[0] -ceq $Challenge.First)
+    $lastMatched=($parts.Count -eq 2 -and $parts[1] -ceq $Challenge.Last)
+    $reasons=[Collections.Generic.List[string]]::new()
+    if($Response.Data.done -ne $true -or $Response.Data.done_reason -cne 'stop'){$reasons.Add('INCOMPLETE_RESPONSE')}
+    if($Response.ThinkingObserved){$reasons.Add('THINKING_OBSERVED')}
+    if($inputCount -isnot [ValueType] -or $inputCount -lt [math]::Floor($Probe.InputTarget*0.8)){$reasons.Add('INPUT_TOO_SHORT')}
+    if($outputCount -isnot [ValueType] -or $outputCount -le 0){$reasons.Add('INVALID_OUTPUT_COUNT')}
+    if($inputCount -gt 0 -and $outputCount -gt 0 -and ([long]$inputCount+[long]$outputCount) -gt $Probe.Context){$reasons.Add('CONTEXT_OVERFLOW')}
+    if(!$firstMatched){$reasons.Add('FIRST_MARKER_MISMATCH')}
+    if(!$lastMatched){$reasons.Add('LAST_MARKER_MISMATCH')}
+    if($answer -cne $expected){$reasons.Add('EXACT_RESPONSE_MISMATCH')}
+    [ordered]@{Method=$Challenge.Method;Passed=($reasons.Count -eq 0);Reasons=$reasons.ToArray()
+        InputTokens=$inputCount;OutputTokens=$outputCount;FirstMarkerMatched=$firstMatched;LastMarkerMatched=$lastMatched
+        AnswerSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($answer))).ToLowerInvariant()
+        ExpectedSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expected))).ToLowerInvariant()}
 }
 # Fixed code-continuation workload, independent of candidate/cache/thread
 # settings. Distinct repeat prefixes prevent warm-prefix reuse within a
@@ -144,7 +177,7 @@ function Invoke-AdaptiveRuntimeProbe {
         'cloud' -cin @($show.Data.capabilities)) {throw 'ADMISSION: unsupported or remote model.'}
     if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
     $samples=[Collections.Generic.List[object]]::new()
-    $owned=$false;$retrieval=$false;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
+    $owned=$false;$retrieval=$false;$retrievalDiagnostic=$null;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
     $profileCursor=$null;$effectiveProfile=$null;$initialEffectiveGpuBytes=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
     $generationRequestActive=$false;$generationPhase='LOAD';$generationSample=0
     try {
@@ -289,8 +322,13 @@ function Invoke-AdaptiveRuntimeProbe {
         $retrieval=!$Probe.Retrieval
         if ($Probe.Retrieval -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
             & $reserve
-            $nonce=[guid]::NewGuid().ToString('N')
-            $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce -Retrieval
+            if($isFrontierProbe){
+                $challenge=New-AdaptiveFrontierRetrievalChallenge $Probe.InputTarget
+                $payload.prompt=$challenge.Prompt
+            }else{
+                $nonce=[guid]::NewGuid().ToString('N')
+                $payload.prompt=New-AdaptiveRuntimePrompt $Probe.InputTarget $nonce -Retrieval
+            }
             $payload.raw=$false
             $payload.options=Get-AdaptiveRuntimeOptions $Probe 96
             $generationPhase='RETRIEVAL';$generationSample=0
@@ -299,9 +337,16 @@ function Invoke-AdaptiveRuntimeProbe {
             $generationRequestActive=$false
             $current=Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate
             Assert-AdaptiveRunnerProfile $current $Probe $allocation $effectiveProfile
-            $retrieval=($r.Data.done -eq $true -and $r.Data.done_reason -ceq 'stop' -and !$r.ThinkingObserved -and
-                $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
-                $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
+            if($isFrontierProbe){
+                $retrievalDiagnostic=Get-AdaptiveFrontierRetrievalDiagnostic $Probe $challenge $r
+                $retrieval=$retrievalDiagnostic.Passed
+                Write-Host ("[RETRIEVAL] {0} | passed={1} | input={2}/{3} | first={4} | last={5} | reasons={6}" -f $Probe.Id,$retrieval,$retrievalDiagnostic.InputTokens,$Probe.InputTarget,$retrievalDiagnostic.FirstMarkerMatched,$retrievalDiagnostic.LastMarkerMatched,($retrievalDiagnostic.Reasons -join ','))
+                if(!$retrieval){Write-Warning ("[RETRIEVAL] {0}: {1}" -f $Probe.Id,($retrievalDiagnostic.Reasons -join ','))}
+            }else{
+                $retrieval=($r.Data.done -eq $true -and $r.Data.done_reason -ceq 'stop' -and !$r.ThinkingObserved -and
+                    $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
+                    $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
+            }
             & $reserve
         }
         if ($ProfileVerify) {
@@ -376,7 +421,7 @@ function Invoke-AdaptiveRuntimeProbe {
         RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$effectiveGpuBytes;RunnerReportedGpuAllocationBytes=$allocation.size_vram
         GpuAccounting=if($effectiveGpuBytes -ne $allocation.size_vram){'CPU_AMX_RECONCILED'}else{'API_REPORTED'}}
     Write-Host ("[RAM] {0} | pre-load {1:N2} GiB | active min {2:N2} GiB | after unload {3:N2} GiB" -f $Probe.Id,($stats.BeforeLoad/1GB),($stats.ActiveMinimum/1GB),($stats.AfterUnload/1GB))
-    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval
+    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval;RetrievalDiagnostic=$retrievalDiagnostic
         Admission=$admission;MemoryObservation=$memoryObservation;MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
         LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$effectiveGpuBytes;RuntimeReportedGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
 }

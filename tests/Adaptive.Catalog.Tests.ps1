@@ -442,3 +442,45 @@ $temporary.ConfigDigest='b'*64;$temporary.SelectionEvidence.ActualDeveloper='Met
 $temporary.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $temporary.SelectionEvidence)
 Assert-Equal (Get-AdaptiveModelSelectionDecision $temporary).Status 'SELECTION_REVIEW_REQUIRED' 'forged developer rejected even with recomputed hash'
 Write-Host 'V3.8 temporary name controls passed.'
+
+# Regression for the real automatic publisher batch (not the separate
+# source inventory): a discovered Q2 tag schedules its official repository
+# first even if publisher listings omit it. Missing metadata is not trust.
+$hintCatalog=@{Candidates=@(
+    @{Name='qwen2.5:0.5b-instruct-q2_K';Family='qwen2.5';Tag='0.5b-instruct-q2_K';Status='REMOTE_REVIEW_REQUIRED';SizeBytes=340MB;Digest=('a'*64);ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=340MB})},
+    @{Name='qwen2.5-coder:0.5b-instruct-q2_K';Family='qwen2.5-coder';Tag='0.5b-instruct-q2_K';Status='REMOTE_REVIEW_REQUIRED';SizeBytes=341MB;Digest=('c'*64);ModelWeightDescriptors=@(@{Digest=('d'*64);Bytes=341MB})}
+);FamilySourceHints=@{}}
+$hintFetcher={param($repo,$kind,$revision,$until)
+    if($kind -ceq 'listing'){return ,([Text.Encoding]::UTF8.GetBytes('[]'))}
+    throw 'no source bytes for fixture'
+}
+$hintBatch=Get-AdaptivePublisherSourceBatch $hintCatalog ([datetime]::UtcNow.AddMinutes(1)) -MaximumRepositories 4 -Fetcher $hintFetcher
+Assert-Equal ($hintBatch.RequestedRepositories -join ',') 'Qwen/Qwen2.5-0.5B-Instruct-GGUF,Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF' 'actual publisher batch queries targeted repos'
+$hintSelection=Set-AdaptiveAutomaticReviewedSelection $hintCatalog ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $hintFetcher -EnablePublisherDiscovery
+Assert-Equal @($hintSelection.Candidates|Where-Object SelectionStatus -ceq 'SELECTION_CANDIDATE').Count 0 'targeted names alone cannot authorize'
+Write-Host 'Targeted publisher batch and strict provenance regression passed.'
+
+# A targeted repository can have been requantized by its publisher.
+# Current weights differ by far more than the old size heuristic; only
+# a matching historical LFS digest and size may authorize the candidate.
+$targetRepo='Qwen/Qwen2.5-0.5B-Instruct-GGUF'
+$targetBase='Qwen/Qwen2.5-0.5B-Instruct'
+[byte[]]$targetCurrentMeta=Get-AdaptiveJsonBytes @{id=$targetRepo;sha=$fixtureRevision;author='Qwen';pipeline_tag='text-generation';private=$false
+    cardData=@{base_model=$targetBase;base_model_relation='quantized'}
+    siblings=@(@{rfilename='model-Q2_K.gguf';size=415MB;lfs=@{sha256=('e'*64);size=415MB}})}
+[byte[]]$targetOldMeta=Get-AdaptiveJsonBytes @{id=$targetRepo;sha=$olderRevision;author='Qwen';pipeline_tag='text-generation';private=$false
+    cardData=@{base_model=$targetBase;base_model_relation='quantized'}
+    siblings=@(@{rfilename='model-Q2_K.gguf';size=340MB;lfs=@{sha256=('b'*64);size=340MB}})}
+$targetHistoryFetcher={param($repo,$kind,$revision,$until)
+    if($kind -ceq 'listing'){return ,([Text.Encoding]::UTF8.GetBytes('[]'))}
+    if($repo -cne $targetRepo){throw 'fixture only serves exact targeted repository'}
+    if($kind -ceq 'history'){return ,(Get-AdaptiveJsonBytes @(@{id=$fixtureRevision},@{id=$olderRevision}))}
+    if($kind -ceq 'metadata'){if($revision -ceq $olderRevision){return ,$targetOldMeta};return ,$targetCurrentMeta}
+    return ,$qwenCard
+}
+$targetOnly=@{Candidates=@($hintCatalog.Candidates[0]);FamilySourceHints=@{}}
+$targetSelected=Set-AdaptiveAutomaticReviewedSelection $targetOnly ([datetime]::UtcNow.AddMinutes(1)) -Claims @() -Fetcher $targetHistoryFetcher -EnablePublisherDiscovery -EnableHistoricalSources
+Assert-Equal $targetSelected.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE' 'exact historical target survives large size difference'
+Assert-Equal $targetSelected.Candidates[0].SelectionEvidence.SourceCommit $olderRevision 'target historical revision pinned'
+Assert-AdaptiveRuleSourceCatalogEvidence $targetSelected
+Write-Host 'Targeted historical requantization controls passed.'

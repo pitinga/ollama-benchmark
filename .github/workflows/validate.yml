@@ -180,13 +180,19 @@ jobs:
         run: |
           & pwsh -NoProfile -File tests/Adaptive.AutoInputs.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Automatic input tests failed' }
-      - name: Static analysis (errors are blocking)
+      - name: Static analysis (errors blocking, warnings reported)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -RequiredVersion 1.24.0
-          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error)
-          if ($findings.Count) { $findings | Format-Table -AutoSize | Out-String | Write-Host; throw 'PSScriptAnalyzer errors' }
+          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error,Warning)
+          $warnings=@($findings|Where-Object Severity -eq 'Warning')
+          $errors=@($findings|Where-Object Severity -eq 'Error')
+          Write-Host "PSScriptAnalyzer: $($errors.Count) errors; $($warnings.Count) warnings."
+          foreach($group in @($warnings|Group-Object RuleName|Sort-Object Count -Descending)){Write-Host ("WARNING: {0}: {1}" -f $group.Name,$group.Count)}
+          $findings|Select-Object Severity,RuleName,ScriptName,Line,Message|ConvertTo-Json -AsArray -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'powershell-static-analysis.json')
+          if($warnings.Count){$warnings|Select-Object -First 60 RuleName,ScriptName,Line,Message|Format-Table -Wrap|Out-String -Width 220|Write-Host}
+          if ($errors.Count) { $errors | Format-Table -AutoSize | Out-String | Write-Host; throw 'PSScriptAnalyzer errors' }
       - name: Verify exact target PowerShell 7.6.10 (LTS)
         shell: pwsh
         run: |
@@ -328,3 +334,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version automatic input tests failed' }
           & $exe -NoProfile -File tests/Package.Prerequisites.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version package prerequisite tests failed' }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: powershell-static-analysis
+          path: ${{ runner.temp }}/powershell-static-analysis.json
+          if-no-files-found: ignore
+          retention-days: 7

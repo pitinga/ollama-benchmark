@@ -487,7 +487,7 @@ function Get-AdaptiveAutomaticRemoteCatalog {
     # Reserve a bounded slice of the existing metadata budget for reviewed
     # source evidence. Unknowns stay visible but cannot enter GGUF review.
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
-    $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(40.0,[math]::Max(0.0,$remaining/4)))
+    $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(120.0,[math]::Max(0.0,$remaining/2)))
     $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory -PreferDocumentedDefaults
     Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry -EnableHistoricalSources
 }

@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/validate-real-ollama.yml'
       - 'tests/Adaptive.RealOllama.Tests.ps1'
+      - 'tests/Adaptive.RealSource.Tests.ps1'
+      - 'tests/Adaptive.Catalog.Tests.ps1'
+      - 'tests/Adaptive.Runtime.Tests.ps1'
       # The focused preflight is an input of this workflow as well.
       - 'tests/Adaptive.Qualification.Tests.ps1'
       - 'tests/Adaptive.Frontier.Tests.ps1'
@@ -37,22 +40,42 @@ concurrency:
   group: real-ollama-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  source-admission:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Focused deterministic regressions before external requests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=(Get-Command pwsh -ErrorAction Stop).Source
+          foreach($test in @('Adaptive.Catalog.Tests.ps1','Adaptive.Runtime.Tests.ps1','Adaptive.Qualification.Tests.ps1','Adaptive.Frontier.Tests.ps1','Adaptive.FrontierQueue.Tests.ps1','Adaptive.PolicyCentralization.Tests.ps1','Adaptive.RemoteCatalog.Tests.ps1','Adaptive.Checkpoint.Tests.ps1','Adaptive.AutoReview.Tests.ps1')){
+            & $exe -NoProfile -NonInteractive -File (Join-Path $PWD "tests/$test")
+            if($LASTEXITCODE -ne 0){throw "Preflight failed: $test"}
+          }
+      - name: Verify real Qwen source and minimum-context admission before costly inference
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -NonInteractive -File tests/Adaptive.RealSource.Tests.ps1
+          if($LASTEXITCODE -ne 0){throw 'CAT-09 admission preflight failed; no expensive inference started.'}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: qwen-source-admission-receipt
+          path: ${{ runner.temp }}/qwen-source-admission.json
+          if-no-files-found: ignore
+          retention-days: 7
   real-cpu-smoke:
+    needs: source-admission
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Focused policy and scheduling preflight
-        shell: pwsh
-        run: |
-          $ErrorActionPreference='Stop'
-          $exe=(Get-Command pwsh -ErrorAction Stop).Source
-          foreach($test in @('Adaptive.Qualification.Tests.ps1','Adaptive.Frontier.Tests.ps1','Adaptive.FrontierQueue.Tests.ps1','Adaptive.PolicyCentralization.Tests.ps1','Adaptive.RemoteCatalog.Tests.ps1','Adaptive.Checkpoint.Tests.ps1','Adaptive.AutoReview.Tests.ps1')){
-            & $exe -NoProfile -NonInteractive -File (Join-Path $PWD "tests/$test")
-            if($LASTEXITCODE -ne 0){throw "Preflight failed: $test"}
-          }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
@@ -187,7 +210,7 @@ jobs:
           } finally {$campaignTimer.Stop();$env:PATH=$savedPath;$foreign.Stop()}
           $queues=@(Get-ChildItem (Join-Path $root 'private-queues') -Recurse -Filter queue-summary.json -File)
           if ($queues.Count -ne 1){throw 'E2E: expected one actual queue receipt.'}
-          . (Join-Path $PWD 'adaptive/Policy.ps1')
+          foreach($module in @('Policy','Qualification','Advanced')){. (Join-Path $PWD "adaptive/$module.ps1")}
           $frontierPolicy=Get-AdaptiveFrontierPolicy
           $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
           $qwenRows=@($queue.Candidates|Where-Object {$_.Family -match '^qwen(?:[0-9.]+)?(?:-.*)?$'})
@@ -209,6 +232,7 @@ jobs:
             if($row.SelectionDecision.Status -cne 'SELECTION_CANDIDATE'){throw 'E2E: attempted model without verified selection receipt.'}
           }
           $cpuMemory=[Collections.Generic.List[object]]::new()
+          $probeEvidence=[Collections.Generic.List[object]]::new()
           $validSamples=0
           $validByManifest=@{}
           $seenCampaigns=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -218,6 +242,18 @@ jobs:
             $profileSummary=Get-Content -LiteralPath $summary -Raw|ConvertFrom-Json -AsHashtable
             $probes=@($profileSummary.Qualifications|ForEach-Object {$_.Probes})
             if($profileSummary.PolicySha256 -cne $frontierPolicy.PolicySha256 -or $profileSummary.EvaluationStage -cnotin @($frontierPolicy.PhaseA,$frontierPolicy.PhaseB) -or @($probes|Where-Object Context -notin $frontierPolicy.Contexts).Count -or ($profileSummary.EvaluationStage -ceq $frontierPolicy.PhaseA -and @($probes|Where-Object Context -ne $frontierPolicy.MinimumContext).Count)){throw 'E2E: invalid frontier context.'}
+            foreach($qualification in @($profileSummary.Qualifications)){
+              foreach($m in @($qualification.Measurements)){
+                $matching=@($qualification.Probes|Where-Object Id -ceq $m.Id)
+                if($matching.Count -ne 1){throw 'E2E: ambiguous probe identity in receipt.'}
+                $decision=Get-AdaptiveContextDecision $matching[0] $m
+                $probeEvidence.Add([ordered]@{Campaign=$profile.Campaign;ManifestDigest=$qualification.Digest;Stage=$profileSummary.EvaluationStage;StopReason=$qualification.StopReason
+                  Probe=$m.Id;Context=$m.Context;Status=$m.Status;Stable=$m.Stable;RetrievalPassed=$m.RetrievalPassed;RetrievalDiagnostic=$m.RetrievalDiagnostic
+                  GenerationDiagnostic=$m.GenerationDiagnostic;EffectiveStatus=$m.EffectiveProfile.Status;EffectiveCache=$m.EffectiveProfile.EffectiveKvCache;FlashAttention=$m.EffectiveProfile.FlashAttention
+                  RateEvidenceValid=$decision.RateEvidenceValid;ContextQualified=$decision.ContextQualified;MinimumRate=$decision.MinimumRate;Samples=@($m.Samples)})
+              }
+            }
+            $probeEvidence.ToArray()|ConvertTo-Json -AsArray -Depth 16|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-probe-evidence.json')
             if(!$seenCampaigns.Add($profile.Campaign)){continue}
             $campaignIdentity=Get-Content -LiteralPath (Join-Path $root "$($profile.Campaign)/identity.json") -Raw|ConvertFrom-Json -AsHashtable
             if($campaignIdentity.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: campaign policy mismatch.'}
@@ -312,6 +348,7 @@ jobs:
             ${{ runner.temp }}/portable-cpu-memory.json
             ${{ runner.temp }}/portable-model-evidence.json
             ${{ runner.temp }}/portable-qwen-admission.json
+            ${{ runner.temp }}/portable-probe-evidence.json
             ${{ runner.temp }}/portable-e2e-receipt.json
             ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn

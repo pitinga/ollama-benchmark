@@ -148,8 +148,14 @@ function Invoke-AdaptiveFrontierSearch {
         if($profile){$state.Profiles+=@($profile)}
         if($status -ceq 'PASS'){$survivors.Add($size)}
         elseif($status -ceq 'BELOW_FLOOR'){$cut=@{Digest=$variant.Digest;Receipt=$profile.Receipt}}
-        else{$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
+        elseif($status -cne 'NOT_QUALIFIED'){$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
         $null=& $Save $state
+    }
+    if(!$survivors.Count){
+        $state.StopReason=if($state.Unresolved.Count){'PHASE_A_UNRESOLVED'}else{'NO_QUALIFIED_SIZE'}
+        $state.Completed=($state.Unresolved.Count -eq 0)
+        $null=& $Save $state
+        return $state
     }
     $state.Phase='B';$null=& $Save $state
     foreach($size in @($survivors.ToArray()|Sort-Object @{Expression={$_.ParametersB};Descending=$true})){
@@ -169,6 +175,7 @@ function Invoke-AdaptiveFrontierSearch {
                 $null=& $Save $state
                 if(!$profile.Terminal){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:INCOMPLETE_RECEIPT");continue}
                 if($profile.Decision.StatusMinimum -ceq 'BELOW_FLOOR'){break}
+                if($profile.Decision.StatusMinimum -ceq 'NOT_QUALIFIED'){continue}
                 if($profile.Decision.StatusMinimum -cne 'PASS'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MINIMUM_CONTEXT_UNCONFIRMED");continue}
                 if($profile.Decision.StatusTarget -eq 'UNCONFIRMED'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:TARGET_CONTEXT_UNCONFIRMED")}
                 if($cache -ceq $p.TargetCache -and $weight -ceq $p.TargetWeight -and $profile.Decision.StatusTarget -ceq 'PASS'){
@@ -182,7 +189,8 @@ function Invoke-AdaptiveFrontierSearch {
     $state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles)
     # The caller's isolated functional evaluator consumes this plan once per
     # configuration at the largest qualified context. No synthetic score.
-    $state.Phase='C';$state.StopReason=if($state.MaximumAchieved){'MAXIMUM_TARGET_ACHIEVED'}else{'FRONTIER_SEARCH_EXHAUSTED'}
+    $state.Phase=if($state.Finalists.Count){'C'}else{'B'}
+    $state.StopReason=if($state.MaximumAchieved){'MAXIMUM_TARGET_ACHIEVED'}elseif(!$state.Finalists.Count){'NO_QUALIFIED_FINALIST'}else{'FRONTIER_SEARCH_EXHAUSTED'}
     $state.Completed=($state.Unresolved.Count -eq 0)
     $null=& $Save $state
     $state

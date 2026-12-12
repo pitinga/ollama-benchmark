@@ -203,16 +203,6 @@ function Get-AdaptiveUpstreamSourceInventory {
     if($CatalogSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'SOURCE: invalid catalog identity.'}
     $index=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $gitHub=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    # Exact official repository queries are bounded scheduling hints only.
-    # Normal publisher, card, digest and byte-count verification still apply.
-    foreach($candidate in @($Catalog.Candidates|Where-Object {$_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $_.Family -cin @('qwen2.5','qwen2.5-coder')}|Sort-Object @{Expression={$_.SizeBytes}},Name)){
-        if($candidate.Tag -match '^(?<size>0\.5|1\.5|3|7|14|32|72)b-instruct-q[0-9][a-z0-9_]*$'){
-            $size=$Matches.size
-            $coder=if($candidate.Family -ceq 'qwen2.5-coder'){'-Coder'}else{''}
-            $repo=('Qwen/Qwen2.5{0}-{1}B-Instruct-GGUF' -f $coder,$size)
-            if($seen.Add($repo)){$byPublisher['Qwen'].Add($repo)}
-        }
-    }
     foreach($family in @($Catalog.FamilySourceHints.Keys|Sort-Object -CaseSensitive)){
         if($family -cnotmatch '^[a-z0-9][a-z0-9._-]*$'){throw 'SOURCE: invalid catalog family.'}
         foreach($link in @(Get-OfficialLibrarySourceLinks @($Catalog.FamilySourceHints[$family].Links))){
@@ -321,6 +311,20 @@ function Get-AdaptivePublisherListing {
     }catch{$row.ErrorType=$_.Exception.GetType().FullName;$row.ErrorSha256=Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))}
     $row
 }
+# A name can suggest where to look, never prove authorship or weight identity.
+function Get-AdaptiveQwenSourceHints {
+    param($Catalog)
+    $seenHints=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($candidate in @($Catalog.Candidates|Where-Object {$_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $_.Family -cin @('qwen2','qwen2.5','qwen2.5-coder')}|Sort-Object @{Expression={$_.SizeBytes}},Name)){
+        if($candidate.Tag -cmatch '^(?<size>0\.5|1\.5|3|7|14|32|72)b-instruct-q[0-9][a-zA-Z0-9_]*$'){
+            $size=$Matches.size
+            $release=if($candidate.Family -ceq 'qwen2'){'2'}else{'2.5'}
+            $coder=if($candidate.Family -ceq 'qwen2.5-coder'){'-Coder'}else{''}
+            $repo=('Qwen/Qwen{0}{1}-{2}B-Instruct-GGUF' -f $release,$coder,$size)
+            if($seenHints.Add($repo)){$repo}
+        }
+    }
+}
 function Get-AdaptivePublisherSourceBatch {
     param($Catalog,[datetime]$Deadline,[ValidateRange(1,64)][int]$MaximumRepositories=16,
         [ValidateRange(1,64)][int]$ThrottleLimit=16,
@@ -356,6 +360,9 @@ function Get-AdaptivePublisherSourceBatch {
     }else{@(foreach($publisher in $publishers){Get-AdaptivePublisherListing $publisher $Deadline $Fetcher -EnablePagination:$EnablePagination -PreviousPage $priorPages[$publisher]})}
     $byPublisher=[ordered]@{};foreach($publisher in $publishers){$byPublisher[$publisher]=[Collections.Generic.List[string]]::new()}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($repo in @(Get-AdaptiveQwenSourceHints $Catalog)){
+        if($seen.Add($repo)){$byPublisher['Qwen'].Add($repo)}
+    }
     foreach($family in @($Catalog.FamilySourceHints.Keys|Sort-Object -CaseSensitive)){
         foreach($link in @(Get-OfficialLibrarySourceLinks @($Catalog.FamilySourceHints[$family].Links))){
             if($link -cnotmatch '^https://huggingface\.co/(?<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)'){continue}
@@ -599,23 +606,38 @@ function Get-AdaptiveHistoricalQwenSources {
         $w=@($row.ModelWeightDescriptors)
         if($w.Count -eq 1 -and $w[0].Digest -cmatch '^[a-f0-9]{64}$' -and $w[0].Bytes -gt 0){$w[0]}
     })
+    $targeted=@(Get-AdaptiveQwenSourceHints $Catalog)
     $plan=@(foreach($source in $SourceRows){
         if($source.Repository -cnotmatch '^Qwen/' -or !@($source.GgufFiles).Count){continue}
+        $isTargeted=($source.Repository -cin $targeted)
         $rule=Get-AdaptiveFirstPartyCardRule $source
-        if($rule.Status -cne 'FIRST_PARTY_CARD_RULE_VERIFIED' -or
-            ('GENERAL' -cnotin $rule.Specialties -and 'CODING' -cnotin $rule.Specialties)){continue}
+        if(!$isTargeted -and ($rule.Status -cne 'FIRST_PARTY_CARD_RULE_VERIFIED' -or
+            ('GENERAL' -cnotin $rule.Specialties -and 'CODING' -cnotin $rule.Specialties))){continue}
         $best=[long]::MaxValue;$exact=$false
+        $sourceWeights=if($source.Repository -cin $targeted){
+            @(foreach($candidate in $Catalog.Candidates){
+                if($candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or $candidate.DraftConfig){continue}
+                $hints=@(Get-AdaptiveQwenSourceHints @{Candidates=@($candidate)})
+                if($source.Repository -cin $hints){$candidate.ModelWeightDescriptors|Where-Object {$_.Digest -cmatch '^[a-f0-9]{64}$' -and $_.Bytes -gt 0}}
+            })
+        }else{$weights}
+        if(!$sourceWeights.Count){continue}
+        $matchedWeightKeys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach($file in $source.GgufFiles){
-            foreach($weight in $weights){
-                if($file.Digest -ceq $weight.Digest -and $file.Bytes -eq $weight.Bytes){$exact=$true;continue}
+            foreach($weight in $sourceWeights){
+                if($file.Digest -ceq $weight.Digest -and $file.Bytes -eq $weight.Bytes){$null=$matchedWeightKeys.Add("$($weight.Digest)/$($weight.Bytes)");continue}
                 $delta=[math]::Abs([long]$file.Bytes-[long]$weight.Bytes)
                 if($delta -lt $best){$best=$delta}
             }
         }
-        if(!$exact -and $best -le 1MB){[ordered]@{Source=$source;Delta=$best;Repository=$source.Repository}}
+        $exact=if($isTargeted){@($sourceWeights|Where-Object {!$matchedWeightKeys.Contains("$($_.Digest)/$($_.Bytes)")}).Count -eq 0}else{$matchedWeightKeys.Count -gt 0}
+        # Exact targeted repositories can have been requantized upstream;
+        # a current byte-size mismatch is not a reason to skip their history.
+        # Historical observations still require exact digest AND size.
+        if(!$exact -and ($isTargeted -or $best -le 1MB)){[ordered]@{Source=$source;Delta=$best;Repository=$source.Repository;Targeted=$isTargeted}}
     })
     $receipts=[Collections.Generic.List[object]]::new();$kept=[Collections.Generic.List[object]]::new()
-    $requested=@($plan|Sort-Object Delta,Repository|Select-Object -First 4)
+    $requested=@($plan|Sort-Object @{Expression={$_.Targeted};Descending=$true},Delta,Repository|Select-Object -First 4)
     foreach($item in $requested){
         if($Deadline -le [datetime]::UtcNow.AddSeconds(2)){break}
         $source=$item.Source

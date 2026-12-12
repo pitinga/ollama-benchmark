@@ -72,6 +72,22 @@ Assert-Equal $partialResult.PhaseA[0].Status 'UNCONFIRMED' 'partial A receipt ca
 Assert-Equal $partialResult.MaximumAchieved $false 'partial B receipt cannot stop search'
 Assert-Equal $partialResult.Finalists.Count 0 'partial B receipt cannot authorize functional evaluation'
 Assert-Equal $partialResult.Completed $false 'partial receipts require resume'
+# A completed retrieval failure is not a speed cut and must not be
+# reported as entering functional phase with no eligible configuration.
+$script:events.Clear()
+$noRetrieval={param($variant,$cache,$stage,$screen,$deadline)
+    $r=& $service $variant $cache $stage $screen $deadline
+    foreach($m in $r.Qualification.Measurements){$m.RetrievalPassed=$false}
+    foreach($rung in $r.Qualification.ContextResults){$rung.Outcome='NOT_QUALIFIED'}
+    $r.Qualification.Prune=$false
+    $r
+}
+$onlySmall=@($variants|Where-Object {$_.ParametersB -eq 0.5})
+$noRetrievalResult=Invoke-AdaptiveFrontierSearch $onlySmall $noRetrieval ([datetime]::UtcNow.AddMinutes(5))
+Assert-Equal $noRetrievalResult.PhaseA[0].Status 'NOT_QUALIFIED' 'completed retrieval failure distinct from speed cut'
+Assert-Equal $noRetrievalResult.Phase 'A' 'no false phase C'
+Assert-Equal $noRetrievalResult.StopReason 'NO_QUALIFIED_SIZE' 'no survivor explicit'
+Assert-Equal $noRetrievalResult.Finalists.Count 0 'no invalid quality finalist'
 $failed=$false;$variants[-1].BranchVerified=$false
 try{Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5))|Out-Null}catch{$failed=$true}
 Assert-Equal $failed $true 'no unreviewed branch proof'
