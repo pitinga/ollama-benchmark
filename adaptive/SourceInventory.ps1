@@ -730,13 +730,22 @@ function Get-AdaptiveRegistryPublicationDocumentBytes {
 function Get-AdaptiveDocumentedRegistryEvidence {
     param($Catalog,[datetime]$Deadline,
         [scriptblock]$DocumentFetcher={param($doc,$until) Get-AdaptiveRegistryPublicationDocumentBytes $doc $until},
-        [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw})
+        [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw},
+        $PreviousSelection)
+    if($PreviousSelection){Assert-AdaptiveDocumentedRegistryEvidence $PreviousSelection}
+    $previousProof=$PreviousSelection.RegistryPublicationEvidence
     $docs=[Collections.Generic.List[object]]::new();$bindings=[Collections.Generic.List[object]]::new();$receipts=[Collections.Generic.List[object]]::new()
     $issues=[Collections.Generic.List[object]]::new()
     foreach($doc in @(Get-AdaptiveRegistryPublicationDocuments|Sort-Object @{Expression={if($_.Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION'){0}else{1}}})){
-        if($Deadline -le [datetime]::UtcNow){break}
+        $savedDocuments=@($previousProof.Documents|Where-Object Id -ceq $doc.Id)
+        if($savedDocuments.Count -gt 1){throw 'SOURCE: duplicate stored publication document.'}
+        if(!$savedDocuments.Count -and $Deadline -le [datetime]::UtcNow){continue}
         try{
-            [byte[]]$raw=& $DocumentFetcher $doc $Deadline
+            if($savedDocuments.Count){
+                if($savedDocuments[0].BytesBase64.Length -gt 175000 -or $savedDocuments[0].GitBlob -cne $doc.GitBlob){throw 'SOURCE: stored publication identity changed.'}
+                [byte[]]$raw=[Convert]::FromBase64String($savedDocuments[0].BytesBase64)
+                if((Get-AdaptiveSha256 $raw) -cne $savedDocuments[0].Sha256){throw 'SOURCE: stored publication hash changed.'}
+            }else{[byte[]]$raw=& $DocumentFetcher $doc $Deadline}
             $tags=@(Get-AdaptiveDocumentedRegistryTags $doc $raw)
             $sourceSha=Get-AdaptiveSha256 $raw
             $docs.Add([ordered]@{Id=$doc.Id;Sha256=$sourceSha;GitBlob=$doc.GitBlob;BytesBase64=[Convert]::ToBase64String($raw)})
@@ -748,11 +757,16 @@ function Get-AdaptiveDocumentedRegistryEvidence {
                 if($publisherTag -and $publisherTag -cin $tags){[ordered]@{Candidate=$candidate;PublisherTag=$publisherTag}}
             })
             foreach($entry in @($targets|Sort-Object @{Expression={if($_.PublisherTag -and $_.Candidate.Quantization -ceq $initialWeight){0}elseif(!$_.PublisherTag){1}else{2}}},@{Expression={$_.Candidate.SizeBytes}},@{Expression={$_.Candidate.Name}})){
-                if($Deadline -le [datetime]::UtcNow){break}
                 $target=$entry.Candidate;$name=$target.Name
                 if(@($Catalog.Candidates|Where-Object Name -ceq $name).Count -ne 1){continue}
+                $savedBindings=@($previousProof.Bindings|Where-Object {$_.DocumentId -ceq $doc.Id -and $_.DocumentedTag -ceq $name -and $_.ManifestDigest -ceq $target.Digest -and [string]$_.PublisherTag -ceq [string]$entry.PublisherTag})
+                if($savedBindings.Count -gt 1){throw 'SOURCE: duplicate stored registry binding.'}
+                if(!$savedBindings.Count -and $Deadline -le [datetime]::UtcNow){continue}
                 try{
-                    $live=& $ManifestFetcher $target.Family $target.Tag $Deadline
+                    if($savedBindings.Count){
+                        if($savedBindings[0].RawManifestBase64.Length -gt 88000){throw 'SOURCE: stored manifest exceeds byte bound.'}
+                        $live=@{RawBytes=[Convert]::FromBase64String($savedBindings[0].RawManifestBase64)}
+                    }else{$live=& $ManifestFetcher $target.Family $target.Tag $Deadline}
                     if($live.RawBytes -isnot [byte[]] -or $live.RawBytes.Length -gt 64KB){throw 'SOURCE: missing bounded raw registry manifest.'}
                     $manifest=ConvertFrom-AdaptiveRegistryManifest $live.RawBytes ''
                     if($manifest.Digest -cne $target.Digest -or $manifest.ConfigDigest -cne $target.ConfigDigest){throw 'SOURCE: documented tag changed since catalog observation.'}
@@ -915,17 +929,11 @@ function Set-AdaptiveAutomaticReviewedSelection {
     }
     $publication=$null
     if($EnableDocumentedRegistry){
-        # Resume only from the immutable same-inventory prior selection
-        # already validated by the caller; recheck raw evidence locally.
-        if($PreviousSelection.RegistryPublicationEvidence -and @($PreviousSelection.RegistryPublicationEvidence.Documents).Count -eq @(Get-AdaptiveRegistryPublicationDocuments).Count -and @($PreviousSelection.RegistryPublicationEvidence.Bindings|Where-Object PublisherTag).Count){
-            Assert-AdaptiveDocumentedRegistryEvidence $PreviousSelection
-            $publication=@{}+$PreviousSelection.RegistryPublicationEvidence
-            $publication.Receipts=@($PreviousSelection.Candidates|Where-Object {$_.SelectionEvidence.Method -ceq 'PUBLISHER_DOCUMENTED_REGISTRY_V1'}|ForEach-Object SelectionEvidence)
-        }else{
-            $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
-            $docDeadline=[datetime]::UtcNow.AddSeconds([math]::Max(0,[math]::Min(25,$remaining/2)))
-            $publication=Get-AdaptiveDocumentedRegistryEvidence $Catalog $docDeadline
-        }
+        # Replay only matching immutable raw bindings; new or changed tags
+        # receive their own bounded review instead of inheriting a prior receipt.
+        $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
+        $docDeadline=[datetime]::UtcNow.AddSeconds([math]::Max(0,[math]::Min(25,$remaining/2)))
+        $publication=Get-AdaptiveDocumentedRegistryEvidence $Catalog $docDeadline -PreviousSelection $PreviousSelection
     }
     if($EnablePublisherDiscovery){
         $batch=if($PSBoundParameters.ContainsKey('Fetcher')){

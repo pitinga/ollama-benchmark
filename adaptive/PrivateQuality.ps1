@@ -234,8 +234,8 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         if (!$receipt) {return @{Status='HEURISTIC_RESUMABLE';FunctionalComplete=$false}}
         $receipt.FunctionalAdmission=$functionalAdmission
         if($retrievalReceipt){$receipt.Retrieval=$retrievalReceipt}
-        if ($receipt.Status -ceq 'HEURISTIC_COMPLETED' -and !$TaskBundle) {
-            $receipt.Functional=@{Status='FUNCTIONAL_DEFERRED_NO_SANDBOX';Complete=$false}
+        if ($receipt.Status -ceq 'HEURISTIC_COMPLETED' -and (!$TaskBundle -or ![IO.File]::Exists($TaskBundle))) {
+            $receipt.Functional=@{Status=if(!$TaskBundle){'FUNCTIONAL_DEFERRED_NO_SANDBOX'}else{'FUNCTIONAL_TASK_BUNDLE_REQUIRED'};Complete=$false}
             $receipt.FunctionalComplete=$false
         } elseif ($receipt.Status -ceq 'HEURISTIC_COMPLETED') {
             $receipt.Functional=Invoke-AdaptivePrivateFunctionalChild $Python $RepositoryRoot $TaskBundle $plan $functionalAdmission $catalog.Candidates[0] $plan.Replay.Probe $DeadlineUtc $privateQualityRequest $qualityAdmit $qualityJournal $qualityProfileStart $qualityProfileVerify ('thinking' -cin @($session.Show.capabilities))
