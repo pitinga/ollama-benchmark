@@ -6,6 +6,14 @@ on:
     paths:
       - '.github/workflows/validate-real-ollama.yml'
       - 'tests/Adaptive.RealOllama.Tests.ps1'
+      # The focused preflight is an input of this workflow as well.
+      - 'tests/Adaptive.Qualification.Tests.ps1'
+      - 'tests/Adaptive.Frontier.Tests.ps1'
+      - 'tests/Adaptive.FrontierQueue.Tests.ps1'
+      - 'tests/Adaptive.PolicyCentralization.Tests.ps1'
+      - 'tests/Adaptive.RemoteCatalog.Tests.ps1'
+      - 'tests/Adaptive.Checkpoint.Tests.ps1'
+      - 'tests/Adaptive.AutoReview.Tests.ps1'
       - 'tests/PowerShell.RuntimeCompatibility.Tests.ps1'
       - 'tests/Package.Prerequisites.Tests.ps1'
       # Cover all files included by packaging/build.py, not a hand-maintained

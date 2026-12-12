@@ -16,6 +16,15 @@ foreach($relative in @('adaptive/Frontier.ps1','adaptive/Qualification.ps1','ada
     },$true))
     if($magic.Count){throw "Literal context in active consumer $relative : $($magic.Extent.Text -join ',')"}
 }
+# A named fixture with explicit inputs avoids PowerShell's dynamically
+# scoped Measure parameter shadowing a callback variable of the same name.
+function New-CentralPolicyTestMeasurement {
+    param($Probe,[double]$Rate)
+    $fixtureCache=(Get-AdaptiveFrontierPolicy).InitialCache
+    @{Id=$Probe.Id;Context=$Probe.Context;Status='OK';Stable=$true;RetrievalPassed=$true
+      EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$fixtureCache;FlashAttention=$true};MedianTtftSec=9999
+      Samples=@(1..$Probe.Repeats|ForEach-Object {@{Status='OK';InputTokens=$Probe.InputTarget;OutputTokens=$Probe.OutputTarget;DoneReason='length';Rate=$Rate}})}
+}
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ("frontier-policy-"+[guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory -Path $tmp
 try{
@@ -30,25 +39,23 @@ try{
     $p=Get-AdaptiveFrontierPolicy
     if($p.PolicySha256 -ceq $default.PolicySha256 -or ($p.Contexts -join ',') -cne '16384,32768'){throw 'Alternate configuration not independently identified.'}
     $variant=@{Name='fixture:1b';Digest=('a'*64);MaxContext=65536;Blocks=24;BranchKey='fixture';BranchVerified=$true;SizeKey='1';ParametersB=1;Quantization='Q2_K'}
-    $measure={param($model,$probe)
-        @{Id=$probe.Id;Context=$probe.Context;Status='OK';Stable=$true;RetrievalPassed=$true
-          EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache='q4_0';FlashAttention=$true};MedianTtftSec=9999
-          Samples=@(1..2|ForEach-Object {@{Status='OK';InputTokens=$probe.InputTarget;OutputTokens=$probe.OutputTarget;DoneReason='length';Rate=12}})}
-    }
-    $a=Invoke-AdaptiveModelQualification $variant 4 $measure -Frontier -ScreenOnly
+    $passingPolicyFixture={param($model,$probe) New-CentralPolicyTestMeasurement -Probe $probe -Rate 12}
+    $a=Invoke-AdaptiveModelQualification $variant 4 -Measure $passingPolicyFixture -Frontier -ScreenOnly
     if(($a.ContextResults.Context -join ',') -cne '16384' -or $a.QualityEligible){throw 'Phase A ignored alternate minimum.'}
-    $b=Invoke-AdaptiveModelQualification $variant 4 $measure -Frontier
+    $b=Invoke-AdaptiveModelQualification $variant 4 -Measure $passingPolicyFixture -Frontier
     if(($b.ContextResults.Context -join ',') -cne '16384,32768' -or $b.QualityContext -ne 32768 -or $b.PolicySha256 -cne $p.PolicySha256){throw 'Phase B ignored alternate policy.'}
     $d=Get-AdaptiveFrontierProfileDecision $variant 'q4_0' $b
     if($d.StatusMinimum -cne 'PASS' -or $d.StatusTarget -cne 'PASS' -or $d.LargestQualifiedContext -ne 32768){throw 'Alternate policy evidence rejected.'}
     if(!(Get-AdaptiveFunctionalAdmission $b '0.40.21')){throw 'Alternate phase C admission rejected.'}
-    $low={param($model,$probe)
-        $m=& $measure $model $probe
-        foreach($sample in $m.Samples){$sample.Rate=10.5}
-        $m
+    $belowFloorPolicyFixture={param($model,$probe) New-CentralPolicyTestMeasurement -Probe $probe -Rate 10.5}
+    $rejected=Invoke-AdaptiveModelQualification $variant 4 -Measure $belowFloorPolicyFixture -Frontier
+    if(!$rejected.Prune -or @($rejected.ContextResults).Count -ne 1 -or
+        $rejected.ContextResults[0].Context -ne $p.MinimumContext -or
+        $rejected.ContextResults[0].Outcome -cne 'BELOW_PERFORMANCE_FLOOR' -or
+        !$rejected.ContextResults[0].AllProbesConfirmed -or $rejected.QualityEligible -or
+        !$rejected.Measurements.Count -or @($rejected.Measurements|ForEach-Object {$_.Samples}|Where-Object {$_.Rate -ne 10.5}).Count){
+        throw 'Configured speed floor not enforced by verified below-floor samples.'
     }
-    $rejected=Invoke-AdaptiveModelQualification $variant 4 $low -Frontier
-    if(!$rejected.Prune -or @($rejected.ContextResults).Count -ne 1){throw 'Configured speed floor not enforced.'}
     # The same reviewed GGUF geometry must be estimated at the configured
     # actual context, not at its immutable historical metadata baseline.
     $geometry=@{Architecture='qwen2';SizeBytes=1GB;Blocks=24;KvHeads=4;KeyLength=128;ValueLength=128}
