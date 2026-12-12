@@ -191,6 +191,21 @@ function Get-AdaptiveRemoteGgufGeometry {
     [ordered]@{Architecture=$arch;ContextBufferBytes=$estimate.Bytes;PrefixSha256=(Get-AdaptiveSha256 $Prefix)
         PrefixBytes=$Prefix.Length;MetadataBytes=$info['_metadata_bytes'];EstimateMethod=$estimate.Method;Comparison=$comparison;MemoryGeometry=$row;MaximumContext=$ctx}
 }
+# The immutable legacy review contains GGUF memory geometry and a 2K
+# metadata estimate, not a measured 2K inference. Recompute the same
+# conservative estimate at the actual frontier context. Never scale the
+# entire buffer or substitute a runtime-only estimate for reviewed geometry.
+function Get-AdaptiveReviewedContextBufferEstimate {
+    param($Review,[ValidateSet(8192,65536)][int]$Context)
+    if($Review.Method -cne 'BOUNDED_AUTO_REVIEW_V1' -or $Review.GeometryVerified -ne $true -or
+        $Review.Context -ne 2048 -or !$Review.Geometry.MemoryGeometry -or
+        $Review.Geometry.MaximumContext -lt $Context -or
+        $Review.Geometry.ContextBufferBytes -ne $Review.ContextBufferBytes){return}
+    $baseline=Get-AdaptiveContextBufferEstimate $Review.Geometry.MemoryGeometry $Review.Context
+    if(!$baseline -or $baseline.Bytes -ne $Review.ContextBufferBytes -or
+        $baseline.Method -cne $Review.Geometry.EstimateMethod){return}
+    Get-AdaptiveContextBufferEstimate $Review.Geometry.MemoryGeometry $Context
+}
 function Get-AdaptiveExternalDraftPreflight {
     param($Candidate,$Manifest,[byte[]]$TargetPrefix,[byte[]]$DraftPrefix,[long]$TotalRamBytes)
     $out=[ordered]@{Status='EXTERNAL_DRAFT_METADATA_REQUIRED';CanStage=$false;CanExecute=$false}

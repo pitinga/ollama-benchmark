@@ -168,6 +168,14 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             return @{Status='WAITING_Q4_EVIDENCE'}
         }
         if (!(& $offline $null)) {throw 'QUEUE: offline proof required before preparation.'}
+        # Screen at the actual minimum context before allocating a download.
+        # Retain the immutable 2K metadata baseline for existing staging
+        # receipts, but do not use it as the 8K admission decision.
+        $frontierMinimum=(Get-AdaptiveFrontierPolicy).MinimumContext
+        if($queueNode.Review.Geometry.MaximumContext -and $queueNode.Review.Geometry.MaximumContext -lt $frontierMinimum){return @{Status='UNSUPPORTED_CONTEXT'}}
+        $reviewedMinimum=Get-AdaptiveReviewedContextBufferEstimate $queueNode.Review $frontierMinimum
+        if(!$reviewedMinimum){return @{Status='REMOTE_GEOMETRY_REVIEW_REQUIRED'}}
+        if($queueNode.SizeBytes+$reviewedMinimum.Bytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $hardware.RamBytes){return @{Status='HARDWARE_INELIGIBLE'}}
         $stageDir=Join-Path $root "download-staging/$($queueNode.Digest)"
         $promotionPath=Join-Path $stageDir 'promotion.json'
         if ([IO.File]::Exists($promotionPath)) {

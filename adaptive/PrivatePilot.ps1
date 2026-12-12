@@ -60,8 +60,10 @@ function Invoke-AdaptivePrivatePilotLocked {
         if ($QueueIdentity) {
             if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedQuantization -cnotin $allowed -or
                 $catalog.Candidates[0].Quantization -ine $ExpectedQuantization) {throw 'CATALOG: runtime quantization differs from reviewed candidate.'}
-            $actualEstimate=Get-AdaptiveContextBufferEstimate $catalog.Candidates[0] 2048
-            if (!$actualEstimate -or $ReviewedContextBufferBytes -lt $actualEstimate.Bytes) {
+            $reviewContext=if($Frontier){8192}else{2048}
+            $actualEstimate=Get-AdaptiveContextBufferEstimate $catalog.Candidates[0] $reviewContext
+            $reviewedEstimate=if($Frontier){Get-AdaptiveReviewedContextBufferEstimate $AutomaticReview $reviewContext}else{@{Bytes=$ReviewedContextBufferBytes}}
+            if (!$actualEstimate -or !$reviewedEstimate -or $reviewedEstimate.Bytes -lt $actualEstimate.Bytes) {
                 return @{Status='REMOTE_GEOMETRY_REVIEW_REQUIRED';ManifestDigest=$digest}
             }
         }
@@ -89,6 +91,11 @@ function Invoke-AdaptivePrivatePilotLocked {
         $privatePilotCacheEvidence=@{Verified=$false}
         $admit={
             param($candidate,$probe)
+            if($Frontier -and $QueueIdentity){
+                $reviewedProbeEstimate=Get-AdaptiveReviewedContextBufferEstimate $AutomaticReview $probe.Context
+                $localProbeEstimate=Get-AdaptiveContextBufferEstimate $candidate $probe.Context
+                if(!$reviewedProbeEstimate -or !$localProbeEstimate -or $localProbeEstimate.Bytes -gt $reviewedProbeEstimate.Bytes){return @{Status='METADATA_REQUIRED'}}
+            }
             $estimate=if($privatePilotCacheEvidence.Verified) {
                 Get-AdaptiveContextBufferEstimate $candidate $probe.Context -EffectiveKvCache $Cache -VerifiedFlashAttention
             }else{Get-AdaptiveContextBufferEstimate $candidate $probe.Context}

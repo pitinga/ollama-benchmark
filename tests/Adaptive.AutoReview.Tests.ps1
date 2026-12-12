@@ -70,6 +70,18 @@ $review=New-AdaptiveAutomaticReviews $catalog ('c'*64) ([datetime]::UtcNow.AddMi
 Assert-Equal $review.Reviews.Count 1 'auto review produced'
 Assert-Equal $review.Reviews[0].GeometryVerified $true 'bounded geometry accepted'
 Assert-Equal $review.Reviews[0].ModelBlobDigest ('b'*64) 'pinned layer'
+# Regression: the original receipt is a metadata baseline, not the 8K bound.
+$review8k=Get-AdaptiveReviewedContextBufferEstimate $review.Reviews[0] 8192
+Assert-Equal ($review8k.Bytes -gt $review.Reviews[0].ContextBufferBytes) $true '8K exceeds 2K metadata baseline'
+Assert-Equal $review8k.Bytes (Get-AdaptiveContextBufferEstimate $geometry.MemoryGeometry 8192).Bytes '8K independently recomputed'
+Assert-Equal ($null -eq (Get-AdaptiveReviewedContextBufferEstimate $review.Reviews[0] 65536)) $true '64K beyond reviewed native limit refused'
+$changedReview=ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $review.Reviews[0] -Depth 32) -AsHashtable
+$changedReview.Geometry.MemoryGeometry.Blocks++
+Assert-Equal ($null -eq (Get-AdaptiveReviewedContextBufferEstimate $changedReview 8192)) $true 'geometry inconsistent with baseline refused'
+$longReview=ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $review.Reviews[0] -Depth 32) -AsHashtable
+$longReview.Geometry.MaximumContext=65536
+Assert-Equal (Get-AdaptiveReviewedContextBufferEstimate $longReview 65536).Bytes (Get-AdaptiveContextBufferEstimate $geometry.MemoryGeometry 65536).Bytes '64K independently recomputed when supported'
+
 $selectionCatalog=@{SelectionPolicy='REVIEWED_SOURCE_V1';Candidates=@($candidate);LicenseTexts=$catalog.LicenseTexts}
 $selectionBlocked=New-AdaptiveAutomaticReviews $selectionCatalog ('c'*64) ([datetime]::UtcNow.AddMinutes(1)) 16GB -ManifestFetcher {throw 'unexpected manifest'} -PrefixFetcher {throw 'unexpected prefix'}
 Assert-Equal $selectionBlocked.Outcomes[0].Status 'SELECTION_REVIEW_REQUIRED' 'unknown source before expensive review'

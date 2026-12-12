@@ -296,7 +296,8 @@ try {
     $failureProbe=New-AdaptiveProbe 'real-ci-http-failure' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
     $failureAdmit={param($c,$p)
         $estimate=Get-AdaptiveContextBufferEstimate $c $p.Context
-        if (!$estimate -or $estimate.Bytes -gt $siblingReview.ContextBufferBytes){throw 'REAL_CI: failure fixture geometry differs from review.'}
+        $reviewedEstimate=Get-AdaptiveReviewedContextBufferEstimate $siblingReview $p.Context
+        if (!$estimate -or !$reviewedEstimate -or $estimate.Bytes -gt $reviewedEstimate.Bytes){throw 'REAL_CI: failure fixture geometry differs from review at requested context.'}
         $available=@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes)
             ModelDiskFreeBytes=(Get-AdaptiveDiskBytes $root);ReportDiskFreeBytes=(Get-AdaptiveDiskBytes $root)
             SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
@@ -382,9 +383,10 @@ try {
     $local=$installed.Candidates[0]
     Write-Host 'REAL_CI: installed catalog acquired; validating geometry.'
     if ($installed.Candidates.Count -ne 1 -or $local.Digest -cne $manifest.Digest -or $local.Quantization -cne 'Q2_K'){throw 'REAL_CI: installed identity mismatch.'}
-    $estimate=Get-AdaptiveContextBufferEstimate $local 2048
-    if (!$estimate -or $estimate.Bytes -gt $review.ContextBufferBytes){throw 'REAL_CI: runtime geometry differs from review.'}
     $probe=New-AdaptiveProbe 'real-ci-cpu-8k' 0 ([math]::Min(4,$hardware.LogicalCpus)) 8192 64
+    $estimate=Get-AdaptiveContextBufferEstimate $local $probe.Context
+    $reviewedEstimate=Get-AdaptiveReviewedContextBufferEstimate $review $probe.Context
+    if (!$estimate -or !$reviewedEstimate -or $estimate.Bytes -gt $reviewedEstimate.Bytes){throw 'REAL_CI: runtime geometry differs from review at requested context.'}
     $source=@(Get-ChildItem (Join-Path $repository 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
         [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}})
     $source+=@([ordered]@{Name='real-ci';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
@@ -395,7 +397,8 @@ try {
     $store=New-AdaptiveCampaignStore $root $identity
     $admit={param($c,$p)
         $buffer=Get-AdaptiveContextBufferEstimate $c $p.Context
-        if (!$buffer){return @{Status='METADATA_REQUIRED'}}
+        $reviewedBuffer=Get-AdaptiveReviewedContextBufferEstimate $review $p.Context
+        if (!$buffer -or !$reviewedBuffer -or $buffer.Bytes -gt $reviewedBuffer.Bytes){return @{Status='METADATA_REQUIRED'}}
         $observed=[ordered]@{TotalRamBytes=$hardware.RamBytes;AvailableRamBytes=(Get-AdaptivePhysicalFreeBytes)
             ModelDiskFreeBytes=(Get-AdaptiveDiskBytes $root);ReportDiskFreeBytes=(Get-AdaptiveDiskBytes $root)
             SharedDiskVolume=$true;DedicatedVerified=$false;DedicatedShared=$true}
