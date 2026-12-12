@@ -249,7 +249,9 @@ $fa=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -Measure {para
 Assert-Equal ($fa.ContextResults.Context -join ',') '8192' 'Phase A 8K only'
 Assert-Equal $fa.MaximumQualifiedContext 8192 'Phase A exact minimum threshold'
 Assert-Equal $fa.QualityEligible $false 'Phase A not functional admission'
-Assert-Equal $fa.Methodology 'FRONTIER_8K_64K_V1' 'new policy identity'
+$fp=Get-AdaptiveFrontierPolicy
+Assert-Equal $fa.Methodology $fp.Methodology 'new policy identity'
+Assert-Equal $fa.PolicySha256 $fp.PolicySha256 'exact configuration identity'
 $fb=Invoke-AdaptiveModelQualification $fc 8 -Frontier -Measure {param($candidate,$probe);New-TestMeasurement $probe 12}
 Assert-Equal ($fb.ContextResults.Context -join ',') '8192,65536' 'Phase B only two contexts'
 Assert-Equal $fb.QualityContext 65536 'largest verified quality context'
@@ -276,3 +278,21 @@ $after=Get-AdaptiveMarginalObservation $rowA $rowB 'threads'
 Assert-Equal $before.Stagnant $after.Stagnant 'TTFT is informational only'
 Assert-Equal $before.Stagnant $true 'identical rate RAM prompt throughput stagnant despite TTFT'
 Write-Host '8K/64K qualification and TTFT controls passed.'
+
+# Verified early Phase A pass, with full representative evidence.
+$fastScreen=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -GpuAvailable -Measure {
+    param($candidate,$probe)
+    $m=New-TestMeasurement $probe 12
+    $m.EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=(Get-AdaptiveFrontierPolicy).InitialCache;FlashAttention=$true}
+    $m
+}
+Assert-Equal $fastScreen.Probes.Count 1 'verified early A pass'
+Assert-Equal $fastScreen.StopReason 'SCREENING_COMPLETE' 'verified pass terminal'
+Assert-Equal $fastScreen.QualityEligible $false 'no early quality admission'
+$unverifiedScreen=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -GpuAvailable -Measure {
+    param($candidate,$probe)
+    $m=New-TestMeasurement $probe 12
+    $m.EffectiveProfile=@{Status='UNVERIFIED';EffectiveKvCache=(Get-AdaptiveFrontierPolicy).InitialCache;FlashAttention=$true}
+    $m
+}
+Assert-Equal ($unverifiedScreen.Probes.Count -gt 1) $true 'no early stop on unverified cache'

@@ -41,6 +41,15 @@ try {
     $null=Invoke-AdaptiveCheckpointedProbe $store $c $p $defer
     $null=Invoke-AdaptiveCheckpointedProbe $store $c $p $defer
     Assert-Equal $script:calls 4 'deferred work never terminal checkpoint'
+    # A completed minimum-context probe is reused; a timed-out tuning
+    # probe is not cached as terminal. Both stay on the same campaign.
+    $p.Threads=1
+    $script:retryCalls=0
+    $retry={param($candidate,$probe);$script:retryCalls++;@{Id=$probe.Id;Context=$probe.Context;Status=if($script:retryCalls -eq 1){'TIME_DEFERRED'}else{'OK'};Samples=@()}}
+    Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Status 'TIME_DEFERRED' 'first attempt deferred'
+    Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Status 'OK' 'deferred probe retried'
+    Assert-Equal (Invoke-AdaptiveCheckpointedProbe $store $c $p $retry).Status 'OK' 'completed retry reused'
+    Assert-Equal $script:retryCalls 2 'one retry only'
     Set-AdaptiveOwnershipJournal $store 'OWNED_INTENT' $c $p
     Assert-Throws {New-AdaptiveCampaignStore $root $identity} 'unfinished journal blocks resume'
     Set-AdaptiveOwnershipJournal $store 'CLEARED' $c $p

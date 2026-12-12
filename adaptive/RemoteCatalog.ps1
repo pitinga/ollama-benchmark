@@ -443,9 +443,14 @@ function Get-AdaptiveDiscoveryPriority {
     param($Item,$BootstrapReview,[Collections.Generic.HashSet[string]]$PriorAttempts,[switch]$PreferDocumentedDefaults)
     $unattempted=(!$PriorAttempts -or !$PriorAttempts.Contains([string]$Item.Name))
     if ($BootstrapReview -and $Item.Name -ceq $BootstrapReview.Name -and $unattempted){return -1.0}
-    if($PreferDocumentedDefaults -and $unattempted -and $Item.Family -cin @('qwen2.5','qwen3') -and $Item.Tag -match '(?i)-instruct-q2_k$'){
-        $hint=Get-AdaptiveParameterBillions $Item.Tag
-        if($hint -gt 0){return (-0.95+[math]::Min(0.04,[double]$hint/2000.0))}
+    # Extract a standalone size token. This is scheduling, not provenance.
+    if($PreferDocumentedDefaults -and $unattempted -and $Item.Family -match '^qwen(?:[0-9.]+)?(?:-.*)?$'){
+        $initialWeight=[regex]::Escape((Get-AdaptiveFrontierPolicy).InitialWeight)
+        $variant=[regex]::Match([string]$Item.Tag,"(?i)^(?<size>[0-9]+(?:\.[0-9]+)?[mb])(?:-a[0-9.]+b)?(?:-instruct)?-$initialWeight$")
+        if($variant.Success){
+            $hint=Get-AdaptiveParameterBillions $variant.Groups['size'].Value
+            if($hint -gt 0){return (-1.1+[math]::Min(0.09,[double]$hint/2000.0))}
+        }
     }
     # Scheduling hint only: prioritize observed size-only tags in the two
     # already reviewed publisher-documentation families. Their default
@@ -484,7 +489,7 @@ function Get-AdaptiveAutomaticRemoteCatalog {
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
     $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(40.0,[math]::Max(0.0,$remaining/4)))
     $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory -PreferDocumentedDefaults
-    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry
+    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry -EnableHistoricalSources
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,

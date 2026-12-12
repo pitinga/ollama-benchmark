@@ -158,12 +158,17 @@ function Invoke-AdaptiveModelQualification {
         $rows=[System.Collections.Generic.List[object]]::new()
         $seen=[System.Collections.Generic.HashSet[string]]::new()
         $seeds=if ($ctx -eq $firstContext) {$initial}else{@($previous.Probe)}
+        # Phase A requires one verified repeated pass. Full Phase B retains
+        # the applicable optimization alternatives; a cut still requires
+        # exhausting the bounded search with valid low evidence.
+        $screenWinner=$null
         foreach ($seed in $seeds) {
             $id=if($ctx -eq $firstContext){$seed.Id}else{"context-$ctx"}
             $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap $draftBaseline $externalDraft -Frontier:$Frontier
             $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
+            if($Frontier -and $ScreenOnly -and $row.Decision.ContextQualified -and $row.Measurement.EffectiveProfile.Status -ceq 'VERIFIED' -and $row.Measurement.EffectiveProfile.EffectiveKvCache -ceq $fp.InitialCache -and $row.Measurement.EffectiveProfile.FlashAttention -eq $true){$screenWinner=$row;break}
             if ($row.Measurement.Status -ceq 'GENERATION_ERROR_DEFERRED'){break}
             if ($probe.Gpu -eq -1 -and $row.Decision.RateEvidenceValid -and $null -ne $row.Measurement.RuntimeGpuBytes -and
                 $row.Measurement.RuntimeGpuBytes -eq 0){$GpuAvailable=$false}
@@ -178,6 +183,7 @@ function Invoke-AdaptiveModelQualification {
         $levers=@('threads-auto','gpu-hybrid-mid','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')
         if ($EnableVerifiedMMap) {$levers=@('threads-auto','gpu-hybrid-mid','mmap-toggle','threads-alternate','gpu-auto','gpu-cpu','gpu-hybrid-high','batch-256','batch-512')}
         foreach ($lever in $levers) {
+            if($screenWinner){break}
             if (@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count){break}
             if (!$GpuAvailable -and $lever -in @('gpu-hybrid-mid','gpu-hybrid-high','gpu-auto')){continue}
             $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
@@ -221,6 +227,7 @@ function Invoke-AdaptiveModelQualification {
             $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline $externalDraft -Frontier:$Frontier
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
+            if($Frontier -and $ScreenOnly -and $row.Decision.ContextQualified -and $row.Measurement.EffectiveProfile.Status -ceq 'VERIFIED' -and $row.Measurement.EffectiveProfile.EffectiveKvCache -ceq $fp.InitialCache -and $row.Measurement.EffectiveProfile.FlashAttention -eq $true){$screenWinner=$row;break}
             if ($probe.Gpu -gt 0 -and $row.Measurement.Reason -ceq 'PLACEMENT_NOT_HONORED'){$GpuAvailable=$false}
             $observation=Get-AdaptiveMarginalObservation $best $row $group
             if ($null -ne $observation) {
@@ -232,7 +239,7 @@ function Invoke-AdaptiveModelQualification {
         # Keep the original tuning budget (three slots reserved for MTP).
         # Reset to explicit 0 at the next rung; re-evaluate independently.
         $speculative=[Collections.Generic.List[object]]::new()
-        if ($EnableVerifiedDraft -and !@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count) {
+        if (!$screenWinner -and $EnableVerifiedDraft -and !@($rows|Where-Object {$_.Measurement.Status -cin @('TIME_DEFERRED','GENERATION_ERROR_DEFERRED')}).Count) {
             $reference=Select-AdaptiveResourceAwareBest $rows.ToArray()
             if (!$rungDraftCapable) {$skipped.Add(@{Lever='draft';Reason=if($externalDraft){'DRAFT_CONTEXT_LIMIT'}else{'NO_VERIFIED_EMBEDDED_MTP'};Reference=$reference.Probe.Id})}
             elseif (!$reference.Decision.RateEvidenceValid -or $reference.Decision.MaximumRate -lt $floor){
@@ -253,7 +260,7 @@ function Invoke-AdaptiveModelQualification {
                 }
             }
         }
-        $best=Select-AdaptiveResourceAwareBest $rows.ToArray()
+        $best=if($screenWinner){$screenWinner}else{Select-AdaptiveResourceAwareBest $rows.ToArray()}
         $validRows=@($rows|Where-Object {$_.Decision.RateEvidenceValid})
         $highest=if($validRows.Count){($validRows|ForEach-Object {$_.Decision.MaximumRate}|Measure-Object -Maximum).Maximum}else{$null}
         $confirmedLow=($validRows.Count -eq $rows.Count -and $null -ne $highest -and $highest -lt $floor)

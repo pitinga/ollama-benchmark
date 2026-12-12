@@ -66,7 +66,7 @@ function Get-AdaptiveFrontierFinalists {
     # Never infer programming quality from size, precision, context or TTFT.
     $policy=Get-AdaptiveFrontierPolicy
     $best=@{}
-    foreach($profile in @($Profiles|Where-Object {$_.Phase -ceq 'B'})){
+    foreach($profile in @($Profiles|Where-Object {$_.Phase -ceq 'B' -and $_.Terminal -ne $false})){
         foreach($rung in @($profile.Decision.Rungs|Where-Object {$_.Status -ceq 'PASS'})){
             $variant=$profile.Variant
             $key="$($variant.BranchKey)|$($variant.SizeKey)|$($profile.Cache)|$($rung.Context)"
@@ -124,7 +124,7 @@ function Invoke-AdaptiveFrontierSearch {
         if(@($receipt).Count -ne 1 -or $receipt.Digest -cne $variant.Digest -or $receipt.Cache -cne $cache -or
             $receipt.EvidenceSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'FRONTIER: invalid profile receipt binding.'}
         $decision=Get-AdaptiveFrontierProfileDecision $variant $cache $receipt.Qualification -ScreenOnly:$screen
-        [ordered]@{Variant=$variant;Cache=$cache;Phase=$stage;Decision=$decision;Receipt=$receipt.EvidenceSha256}
+        [ordered]@{Variant=$variant;Cache=$cache;Phase=$stage;Decision=$decision;Receipt=$receipt.EvidenceSha256;Terminal=($receipt.Terminal -ne $false)}
     }
     $survivors=[Collections.Generic.List[object]]::new()
     $cut=$null
@@ -143,7 +143,7 @@ function Invoke-AdaptiveFrontierSearch {
         }
         if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){$state.StopReason='TIME_BUDGET';$null=& $Save $state;return $state}
         $profile=& $getProfile $variant $p.InitialCache 'A' $true
-        $status=if($profile){$profile.Decision.StatusMinimum}else{'UNCONFIRMED'}
+        $status=if($profile -and $profile.Terminal){$profile.Decision.StatusMinimum}else{'UNCONFIRMED'}
         $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Digest=$variant.Digest;Status=$status;Receipt=$profile.Receipt})
         if($profile){$state.Profiles+=@($profile)}
         if($status -ceq 'PASS'){$survivors.Add($size)}
@@ -167,6 +167,7 @@ function Invoke-AdaptiveFrontierSearch {
                 $state.Profiles+=@($profile)
                 $state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles)
                 $null=& $Save $state
+                if(!$profile.Terminal){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:INCOMPLETE_RECEIPT");continue}
                 if($profile.Decision.StatusMinimum -ceq 'BELOW_FLOOR'){break}
                 if($profile.Decision.StatusMinimum -cne 'PASS'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MINIMUM_CONTEXT_UNCONFIRMED");continue}
                 if($profile.Decision.StatusTarget -eq 'UNCONFIRMED'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:TARGET_CONTEXT_UNCONFIRMED")}

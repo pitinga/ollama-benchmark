@@ -413,7 +413,8 @@ function New-AdaptiveAutomaticReviews {
     for($i=0;$i -lt $max;$i++){foreach($family in $families){if($i -lt $groups[$family].Count){$ordered.Add($groups[$family][$i])}}}
     $guard={if ($Deadline -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes+64MB){throw 'REVIEW: resource or time budget.'}}
     $reviewSeed=Get-AdaptiveKnownBootstrapReview
-    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={if($_.SelectionEvidence.Method -cne 'OWNER_APPROVED_NAME_REGEX_V38'){0}elseif($_.Family -match '^(gemma3|codegemma)$'){1}else{2}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
+    $initialWeight=(Get-AdaptiveFrontierPolicy).InitialWeight
+    $reviewOrder=@($ordered|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED'|Sort-Object @{Expression={if($_.Quantization -ceq $initialWeight -and $_.SelectionEvidence.ActualDeveloper -ceq 'Alibaba / Qwen' -and $_.SelectionEvidence.Method -cin @('PUBLISHER_DOCUMENTED_REGISTRY_V1','RULE_VERIFIED_FIRST_PARTY_SOURCE_V1')){-1}elseif($_.Name -ceq $reviewSeed.Name -and $_.Digest -ceq $reviewSeed.ManifestDigest){0}else{1}}},@{Expression={if($_.SelectionEvidence.Method -cne 'OWNER_APPROVED_NAME_REGEX_V38'){0}elseif($_.Family -match '^(gemma3|codegemma)$'){1}else{2}}},@{Expression={$_.SizeBytes}},@{Expression={$_.Name}})
     foreach($item in $reviewOrder){
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1} | {2:N1} MiB | {3}" -f (Get-Date),$item.Name,($item.SizeBytes/1MB),$item.Quantization)
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED';WeightQuantization=$item.Quantization

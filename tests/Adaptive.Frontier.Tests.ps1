@@ -61,6 +61,17 @@ $invalid={param($variant,$cache,$stage,$screen,$deadline)
 $invalidResult=Invoke-AdaptiveFrontierSearch $variants $invalid ([datetime]::UtcNow.AddMinutes(5))
 Assert-Equal $invalidResult.PhaseA[3].Status 'UNCONFIRMED' 'invalid effective cache not cut'
 Assert-Equal $invalidResult.PhaseA[4].Status 'BELOW_FLOOR' 'later node evaluated independently'
+$script:events.Clear()
+$partial={param($variant,$cache,$stage,$screen,$deadline)
+    $r=& $service $variant $cache $stage $screen $deadline
+    if(($stage -eq 'A' -and $variant.ParametersB -eq 0.5) -or $stage -eq 'B'){$r.Terminal=$false}
+    $r
+}
+$partialResult=Invoke-AdaptiveFrontierSearch $variants $partial ([datetime]::UtcNow.AddMinutes(5))
+Assert-Equal $partialResult.PhaseA[0].Status 'UNCONFIRMED' 'partial A receipt cannot advance'
+Assert-Equal $partialResult.MaximumAchieved $false 'partial B receipt cannot stop search'
+Assert-Equal $partialResult.Finalists.Count 0 'partial B receipt cannot authorize functional evaluation'
+Assert-Equal $partialResult.Completed $false 'partial receipts require resume'
 $failed=$false;$variants[-1].BranchVerified=$false
 try{Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5))|Out-Null}catch{$failed=$true}
 Assert-Equal $failed $true 'no unreviewed branch proof'

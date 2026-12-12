@@ -203,6 +203,16 @@ function Get-AdaptiveUpstreamSourceInventory {
     if($CatalogSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'SOURCE: invalid catalog identity.'}
     $index=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $gitHub=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # Exact official repository queries are bounded scheduling hints only.
+    # Normal publisher, card, digest and byte-count verification still apply.
+    foreach($candidate in @($Catalog.Candidates|Where-Object {$_.Status -ceq 'REMOTE_REVIEW_REQUIRED' -and $_.Family -cin @('qwen2.5','qwen2.5-coder')}|Sort-Object @{Expression={$_.SizeBytes}},Name)){
+        if($candidate.Tag -match '^(?<size>0\.5|1\.5|3|7|14|32|72)b-instruct-q[0-9][a-z0-9_]*$'){
+            $size=$Matches.size
+            $coder=if($candidate.Family -ceq 'qwen2.5-coder'){'-Coder'}else{''}
+            $repo=('Qwen/Qwen2.5{0}-{1}B-Instruct-GGUF' -f $coder,$size)
+            if($seen.Add($repo)){$byPublisher['Qwen'].Add($repo)}
+        }
+    }
     foreach($family in @($Catalog.FamilySourceHints.Keys|Sort-Object -CaseSensitive)){
         if($family -cnotmatch '^[a-z0-9][a-z0-9._-]*$'){throw 'SOURCE: invalid catalog family.'}
         foreach($link in @(Get-OfficialLibrarySourceLinks @($Catalog.FamilySourceHints[$family].Links))){

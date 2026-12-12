@@ -43,7 +43,7 @@ function Get-AdaptiveFrontierQueueVariants {
             foreach($v in $members){$byDigest[$v.Digest].Status='FRONTIER_PAIR_AMBIGUOUS'}
             continue
         }
-        [ordered]@{Key=$key;Variants=$members;Preferred=(@($members|Where-Object Preferred).Count -gt 0)
+        [ordered]@{Key=$key;Variants=$members;Preferred=(@($members|Where-Object {$_.Preferred -and $_.Quantization -ceq $fp.InitialWeight}).Count -gt 0)
             HasQ2=(@($members|Where-Object Quantization -ceq $fp.InitialWeight).Count -gt 0)}
     }
 }

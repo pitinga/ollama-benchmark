@@ -443,3 +443,13 @@ Assert-Equal ((Get-AdaptiveDiscoveryPriority $qdefault $seed $prior -PreferDocum
 Assert-Equal ((Get-AdaptiveDiscoveryPriority $qdefault $seed $prior) -gt (Get-AdaptiveDiscoveryPriority $qbase $seed $prior)) $true 'ordinary collection order unchanged'
 $null=$prior.Add($qdefault.Name)
 Assert-Equal ((Get-AdaptiveDiscoveryPriority $qdefault $seed $prior -PreferDocumentedDefaults) -gt (Get-AdaptiveDiscoveryPriority $qbase $seed $prior -PreferDocumentedDefaults)) $true 'previous attempts not reprioritized'
+
+$q2=@{Name='qwen2.5:0.5b-instruct-q2_K';Family='qwen2.5';Tag='0.5b-instruct-q2_K'}
+$q3=@{Name='qwen3:0.6b-q2_K';Family='qwen3';Tag='0.6b-q2_K'}
+$q4=@{Name='qwen4:35b-a3b-q2_K';Family='qwen4';Tag='35b-a3b-q2_K'}
+$prior.Clear()
+foreach($row in @($q2,$q3,$q4)){
+    Assert-Equal ((Get-AdaptiveDiscoveryPriority $row $seed $prior -PreferDocumentedDefaults) -lt (Get-AdaptiveDiscoveryPriority $qdefault $seed $prior -PreferDocumentedDefaults)) $true 'initial weight precedes default alias'
+    $null=$prior.Add($row.Name)
+    Assert-Equal ((Get-AdaptiveDiscoveryPriority $row $seed $prior -PreferDocumentedDefaults) -gt (Get-AdaptiveDiscoveryPriority $qdefault $seed $prior -PreferDocumentedDefaults)) $true 'previous attempts remain deferred'
+}
