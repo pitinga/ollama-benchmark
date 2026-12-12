@@ -6,12 +6,15 @@ function Get-AdaptiveFunctionalAdmission {
     param([Parameter(Mandatory)]$Qualification,[Parameter(Mandatory)][string]$OllamaVersion)
     if ($Qualification.QualityEligible -ne $true -or $Qualification.Prune -ne $false -or
         [string]::IsNullOrWhiteSpace($OllamaVersion)) {return}
-    $frontier=($Qualification.Methodology -ceq 'FRONTIER_8K_64K_V1')
+    $fp=Get-AdaptiveFrontierPolicy
+    $frontier=($Qualification.Methodology -ceq $fp.Methodology)
+    if($Qualification.Methodology -and !$frontier){return}
     if($frontier){
-        if($Qualification.QualityContext -notin @(8192,65536) -or
-            $Qualification.QualityContext -ne $Qualification.MaximumQualifiedContext){return}
-        if($Qualification.QualityContext -eq 8192 -and @($Qualification.ContextResults|Where-Object {$_.Context -eq 65536 -and $_.Outcome -ceq 'QUALIFIED'}).Count){return}
-        $expected=if($Qualification.QualityContext -eq 65536){'8192,65536'}else{'8192'}
+        if($Qualification.PolicySha256 -cne $fp.PolicySha256 -or $Qualification.QualityContext -notin $fp.Contexts -or
+            $Qualification.QualitySettings.PolicySha256 -cne $fp.PolicySha256 -or $Qualification.QualityContext -ne $Qualification.MaximumQualifiedContext){return}
+        if($Qualification.QualityContext -eq $fp.MinimumContext -and @($Qualification.ContextResults|Where-Object {$_.Context -eq $fp.TargetContext -and $_.Outcome -ceq 'QUALIFIED'}).Count){return}
+        $expected=(@($fp.Contexts|Where-Object {$_ -le $Qualification.QualityContext}) -join ',')
+        if((@($Qualification.ContextResults).Context -join ',') -cnotin @(([string]$fp.MinimumContext),($fp.Contexts -join ','))){throw 'Invalid frontier context sequence.'}
         $rungs=@($Qualification.ContextResults|Where-Object {$_.Context -le $Qualification.QualityContext})
         if(($rungs.Context -join ',') -cne $expected -or $Qualification.QualitySettings.Context -ne $Qualification.QualityContext){throw 'Missing frontier qualification.'}
     }else{

@@ -1,0 +1,21 @@
+{
+  "MinimumContext": 8192,
+  "TargetContext": 65536,
+  "MinimumTokensPerSecond": 10,
+  "KvCaches": [
+    "q4_0",
+    "q8_0"
+  ],
+  "WeightQuantizations": [
+    "Q2_K",
+    "Q3_K_M",
+    "Q4_K_M",
+    "Q5_K_M"
+  ],
+  "DesiredWeight": "Q4_K_M",
+  "TuningAlternatives": 8,
+  "TtftDecisionEnabled": false,
+  "PromptFraction": 0.65,
+  "OutputTokens": 192,
+  "Repeats": 2
+}

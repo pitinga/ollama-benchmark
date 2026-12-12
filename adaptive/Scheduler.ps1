@@ -2,9 +2,9 @@
 # Deterministic decision helpers: scheduler integration and actual measurements
 # must provide complete, profile-bound configuration evidence.
 function Get-AdaptiveInitialConfigurations {
-    param([Parameter(Mandatory)][int]$LogicalCpus,[Parameter(Mandatory)][int]$MaxContext,[switch]$GpuAvailable)
-    if ($LogicalCpus -lt 1 -or $MaxContext -lt 2048) { return }
-    $ctx = 2048
+    param([Parameter(Mandatory)][int]$LogicalCpus,[Parameter(Mandatory)][int]$MaxContext,[switch]$GpuAvailable,[int]$InitialContext=(Get-AdaptivePolicy).ContextSteps[0])
+    if ($LogicalCpus -lt 1 -or $MaxContext -lt $InitialContext) { return }
+    $ctx = $InitialContext
     # CPU 8 / auto GPU 6 are capped starting priors, not universal optima.
     if ($GpuAvailable) {
         [pscustomobject]@{Id='auto-gpu';Gpu=-1;Threads=[math]::Min(6,$LogicalCpus);Context=$ctx;Batch=0}

@@ -3,15 +3,18 @@
 # enforce exact digest/options, resource admission, deadline, ownership,
 # checkpoints and cancellation. No generated code executes in this module.
 function New-AdaptiveProbe {
-    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null,$DraftNumPredict=$null,$ExternalDraft=$null)
-    $screen=($Context -eq 2048)
+    param([string]$Id,[int]$Gpu,[int]$Threads,[int]$Context,[int]$Batch=0,$UseMMap=$null,$DraftNumPredict=$null,$ExternalDraft=$null,[switch]$Frontier)
+    $fp=if($Frontier){Get-AdaptiveFrontierPolicy}
+    if($Frontier -and $Context -notin $fp.Contexts){throw 'POLICY: unexpected frontier probe context.'}
+    $screen=(!$Frontier -and $Context -eq (Get-AdaptivePolicy).LegacyReviewContext)
     $probe=[ordered]@{
         Id=$Id;Gpu=$Gpu;Threads=$Threads;Context=$Context;Batch=$Batch
         Kind=if($screen){'Screen'}else{'Context'}
-        InputTarget=if($screen){512}else{[int][math]::Floor($Context*0.65)}
-        OutputTarget=if($screen){64}else{192}
-        Repeats=2;Retrieval=(!$screen);Thinking=$false
+        InputTarget=if($Frontier){[int][math]::Floor($Context*$fp.PromptFraction)}elseif($screen){512}else{[int][math]::Floor($Context*0.65)}
+        OutputTarget=if($Frontier){$fp.OutputTokens}elseif($screen){64}else{192}
+        Repeats=if($Frontier){$fp.Repeats}else{2};Retrieval=(!$screen);Thinking=$false
     }
+    if($Frontier){$probe.PolicySha256=$fp.PolicySha256}
     if ($null -ne $UseMMap) {
         if ($UseMMap -isnot [bool]) {throw 'PROFILE: invalid mmap probe option.'}
         $probe.UseMMap=$UseMMap
@@ -30,6 +33,9 @@ function New-AdaptiveProbe {
 }
 function Get-AdaptiveContextDecision {
     param([Parameter(Mandatory)]$Probe,[Parameter(Mandatory)]$Measurement)
+    $isFrontierProbe=[bool]$Probe.PolicySha256
+    if($isFrontierProbe -and $Probe.PolicySha256 -cne (Get-AdaptiveFrontierPolicy).PolicySha256){throw 'POLICY: probe identity mismatch.'}
+    $decisionPolicy=Get-AdaptivePolicy -Frontier:$isFrontierProbe
     $samples=@($Measurement.Samples)
     $valid=$Measurement.Status -ceq 'OK' -and $Measurement.Id -ceq $Probe.Id -and
         $Measurement.Context -eq $Probe.Context -and $Measurement.Stable -eq $true -and $samples.Count -ge $Probe.Repeats
@@ -49,10 +55,10 @@ function Get-AdaptiveContextDecision {
         }
     }
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
-    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context
+    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context -Frontier:$isFrontierProbe
     $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
     $d.ContextEvidenceValid=[bool]($d.RateEvidenceValid -and $retrieval)
-    $d.ContextQualified=[bool]($d.ContextEvidenceValid -and $d.MinimumRate -ge (Get-AdaptivePolicy).QualityMinTokensPerSecond)
+    $d.ContextQualified=[bool]($d.ContextEvidenceValid -and $d.MinimumRate -ge $decisionPolicy.QualityMinTokensPerSecond)
     $d.QualityEligible=[bool]($d.QualityEligible -and $d.ContextQualified)
     if (!$d.RateEvidenceValid) {$d.Prune=$false;$d.Status='UNCONFIRMED'}
     $d
@@ -74,7 +80,7 @@ function Get-AdaptiveRungBest {
 }
 function Get-AdaptiveMarginalObservation {
     param($Baseline,$Trial,[string]$LeverGroup)
-    $policy=Get-AdaptivePolicy
+    $policy=Get-AdaptivePolicy -Frontier:([bool]$Baseline.Probe.PolicySha256)
     if (!$Baseline.Decision.ContextQualified -or !$Trial.Decision.ContextEvidenceValid -or
         $Baseline.Decision.MinimumRate -lt ($policy.QualityMinTokensPerSecond*(1+$policy.MarginalGainFraction)) -or
         $Baseline.Probe.Context -ne $Trial.Probe.Context) {return $null}
@@ -109,7 +115,7 @@ function Select-AdaptiveResourceAwareBest {
     param([object[]]$Rows)
     $best=Get-AdaptiveRungBest $Rows
     if (!$best.Decision.ContextQualified) {return $best}
-    $policy=Get-AdaptivePolicy
+    $policy=Get-AdaptivePolicy -Frontier:([bool]$best.Probe.PolicySha256)
     $equivalent=@($Rows|Where-Object {$_.Decision.ContextQualified -and
         $_.Decision.MinimumRate -ge $best.Decision.MinimumRate*(1-$policy.MarginalGainFraction)})
     if (@($equivalent|Where-Object {$null -eq $_.Measurement.MinFreeRamBytes -or $_.Measurement.MinFreeRamBytes -lt 0}).Count) {return $best}
@@ -123,17 +129,18 @@ function Invoke-AdaptiveModelQualification {
         [Parameter(Mandatory)][scriptblock]$Measure,
         [switch]$GpuAvailable,[switch]$EnableVerifiedMMap,[switch]$EnableVerifiedDraft,[switch]$ScreenOnly,[switch]$Frontier
     )
-    $policy=Get-AdaptivePolicy
-    $firstContext=if($Frontier){8192}else{2048}
-    $contexts=if($Frontier){@(8192,65536)}else{$policy.ContextSteps}
-    $floor=if($Frontier){10.0}else{$policy.PruneBelowTokensPerSecond}
-    $qualityMinimum=if($Frontier){8192}else{$policy.FunctionalMinContext}
+    $policy=Get-AdaptivePolicy -Frontier:$Frontier
+    $fp=if($Frontier){Get-AdaptiveFrontierPolicy}
+    $firstContext=if($Frontier){$fp.MinimumContext}else{$policy.ContextSteps[0]}
+    $contexts=if($Frontier){$fp.Contexts}else{$policy.ContextSteps}
+    $floor=if($Frontier){$fp.MinimumRate}else{$policy.PruneBelowTokensPerSecond}
+    $qualityMinimum=if($Frontier){$fp.MinimumContext}else{$policy.FunctionalMinContext}
     $maxContext=[int]$Candidate.MaxContext
-    $initial=@(Get-AdaptiveInitialConfigurations $LogicalCpus $maxContext -GpuAvailable:$GpuAvailable)
+    $initial=@(Get-AdaptiveInitialConfigurations $LogicalCpus $maxContext -GpuAvailable:$GpuAvailable -InitialContext $firstContext)
     if($Frontier -and $maxContext -lt $firstContext){$initial=@()}
     $all=[System.Collections.Generic.List[object]]::new()
-    $result=[ordered]@{Name=$Candidate.Name;Digest=$Candidate.Digest;Status='UNSUPPORTED_PROFILE';StopReason=if($Frontier){'NO_SUPPORTED_8K_CONTEXT'}else{'NO_SUPPORTED_2K_CONTEXT'};Prune=$false;MinimumRate=$null;MaximumRate=$null;QualityEligible=$false;QualityContext=$null;QualitySettings=$null;MaximumQualifiedContext=$null;Screen=$null;ContextResults=@();Probes=@();Measurements=@()}
-    if($Frontier){$result.Methodology='FRONTIER_8K_64K_V1'}
+    $result=[ordered]@{Name=$Candidate.Name;Digest=$Candidate.Digest;Status='UNSUPPORTED_PROFILE';StopReason=if($Frontier){'NO_SUPPORTED_MINIMUM_CONTEXT'}else{'NO_SUPPORTED_2K_CONTEXT'};Prune=$false;MinimumRate=$null;MaximumRate=$null;QualityEligible=$false;QualityContext=$null;QualitySettings=$null;MaximumQualifiedContext=$null;Screen=$null;ContextResults=@();Probes=@();Measurements=@()}
+    if($Frontier){$result.Methodology=$fp.Methodology;$result.PolicySha256=$fp.PolicySha256}
     if (!$initial.Count) {return $result}
     $previous=$null
     $draftBaseline=if($EnableVerifiedDraft){0}else{$null}
@@ -153,7 +160,7 @@ function Invoke-AdaptiveModelQualification {
         $seeds=if ($ctx -eq $firstContext) {$initial}else{@($previous.Probe)}
         foreach ($seed in $seeds) {
             $id=if($ctx -eq $firstContext){$seed.Id}else{"context-$ctx"}
-            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap $draftBaseline $externalDraft
+            $probe=New-AdaptiveProbe $id $seed.Gpu $seed.Threads $ctx $seed.Batch $seed.UseMMap $draftBaseline $externalDraft -Frontier:$Frontier
             $null=$seen.Add("$($probe.Gpu)/$($probe.Threads)/$($probe.Batch)/$($probe.UseMMap)")
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
@@ -211,7 +218,7 @@ function Invoke-AdaptiveModelQualification {
             }
             if (!$seen.Add("$g/$threads/$batch/$mmap")) {continue}
             $attempts++
-            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline $externalDraft
+            $probe=New-AdaptiveProbe "tune-$ctx-$lever" $g $threads $ctx $batch $mmap $draftBaseline $externalDraft -Frontier:$Frontier
             $row=Invoke-AdaptiveRungProbe $Candidate $probe $Measure
             $rows.Add($row);$all.Add($row)
             if ($probe.Gpu -gt 0 -and $row.Measurement.Reason -ceq 'PLACEMENT_NOT_HONORED'){$GpuAvailable=$false}
@@ -233,7 +240,7 @@ function Invoke-AdaptiveModelQualification {
             } else {
                 foreach($draftCount in @(2,4,8)){
                     if ($attempts -ge $policy.RungTuningMaxAlternatives){break}
-                    $draftProbe=New-AdaptiveProbe "draft-$ctx-$draftCount" $reference.Probe.Gpu $reference.Probe.Threads $ctx $reference.Probe.Batch $reference.Probe.UseMMap $draftCount $externalDraft
+                    $draftProbe=New-AdaptiveProbe "draft-$ctx-$draftCount" $reference.Probe.Gpu $reference.Probe.Threads $ctx $reference.Probe.Batch $reference.Probe.UseMMap $draftCount $externalDraft -Frontier:$Frontier
                     $attempts++
                     $draftRow=Invoke-AdaptiveRungProbe $Candidate $draftProbe $Measure
                     $rows.Add($draftRow);$all.Add($draftRow)

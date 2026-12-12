@@ -65,3 +65,11 @@ First and last entries in each ordered list define initial and maximum profiles;
 
 ### 4. Acceptance and handoff
 - [ ] Demonstrate by changing ONLY the configuration in an isolated test fixture (not the owner-approved repository defaults) that all current consumers agree. Review complete diff and audit remaining literals with reasons. Verify HANDOFF and methodology. Publish one fast-forward commit to current feature branch after existing CI evidence is reviewed, without duplicate dispatch. No claim of completion before actual test evidence.
+
+## Implementation ledger — 2026-12-12
+
+- Canonical config, PowerShell/Python loader and policy-bound receipts implemented; source and hosted CI wiring prepared. Focused Python loader test passed locally with exact Git blob content (missing-module baseline failed; no behavioral red claimed).
+- Alternate 16K/32K + 11 t/s PowerShell traversal/memory and Python private replay tests added; AST regression guard scoped to current orchestration. Full test execution pending CI.
+- Ruling: use raw JSON bytes SHA-256 rather than a language-dependent normalized serialization; exact packaged file is common to both languages. This deliberately invalidates old checkpoints even if only formatting changes. Legacy method readers remain separate.
+- Ruling: retain 8K minimum/64K maximum supported policy range, two ordered contexts, supported cache/weight prefixes, fixed Q5 safety proof and TTFT false. Historical-only defaults and technical limits are not configurable current methodology values. Existing standalone historical development pilot is not part of portable current A/B/C.
+- Prior real integration failed at four-minute recovery deadline after full valid samples; test-only recovery scenarios now allow eight minutes, no production time change. Prior PowerShell passed. Final acceptance checkboxes remain open pending new SHA actual CI evidence and cross-batch/physical acceptance.

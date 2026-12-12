@@ -3,7 +3,10 @@
 # equivalence. Official remote discovery/enrichment remains a separate stage.
 function Get-AdaptiveInstalledPilotCatalog {
     param([Parameter(Mandatory)][datetime]$DeadlineUtc,
-        [scriptblock]$Request={param($path,$body,$timeout,$deadline) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline})
+        [scriptblock]$Request={param($path,$body,$timeout,$deadline) Invoke-AdaptiveLocalRequest $path $body $timeout $deadline},[switch]$Frontier)
+    $fp=if($Frontier){Get-AdaptiveFrontierPolicy}
+    $minimum=if($Frontier){$fp.MinimumContext}else{(Get-AdaptivePolicy).LegacyReviewContext}
+    $maximum=if($Frontier){$fp.TargetContext}else{(Get-AdaptivePolicy).ContextSteps[-1]}
     $tags=& $Request '/api/tags' $null 30 $DeadlineUtc
     if ($tags.Data.models -isnot [array] -and $tags.Data.models -isnot [System.Collections.IList]) {throw 'CATALOG: invalid installed inventory.'}
     $rows=[Collections.Generic.List[object]]::new()
@@ -31,8 +34,8 @@ function Get-AdaptiveInstalledPilotCatalog {
         $info=$show.model_info
         if ($candidate.Quantization -and $candidate.Quantization -notin (Get-AdaptivePolicy).AllowedWeightQuantizations) {$candidate.Status='EXCLUDED_WEIGHT_QUANTIZATION'}
         elseif ($candidate.TextGeneration -ne $true) {$candidate.Status='UNSUPPORTED_PROFILE'}
-        elseif ($arch -and $info."$arch.context_length" -ge 2048) {
-            $candidate.MaxContext=[int][math]::Min(65536,[double]$info."$arch.context_length")
+        elseif ($arch -and $info."$arch.context_length" -ge $minimum) {
+            $candidate.MaxContext=[int][math]::Min($maximum,[double]$info."$arch.context_length")
             $candidate.Blocks=Get-AdaptiveGeometryInteger $info."$arch.block_count" 1 1024
             if ($candidate.Blocks) {
                 $candidate.KvHeads=Get-AdaptiveLayerDimension $info."$arch.attention.head_count_kv" $candidate.Blocks
@@ -52,7 +55,7 @@ function Get-AdaptiveInstalledPilotCatalog {
                 # Release, tuning, backend and active parameters remain
                 # unknown unless independently verified. No branch pruning.
             }
-            if ($candidate.Quantization -and (Get-AdaptiveContextBufferEstimate $candidate 2048)) {
+            if ($candidate.Quantization -and (Get-AdaptiveContextBufferEstimate $candidate $minimum)) {
                 $candidate.Status=if($candidate.Quantization -ieq 'Q5_K_M'){'WAITING_Q4_EVIDENCE'}else{'PENDING'}
             }
         }
@@ -104,6 +107,11 @@ function Invoke-AdaptivePerformanceCampaign {
     param([Parameter(Mandatory)]$Catalog,[Parameter(Mandatory)]$Store,[Parameter(Mandatory)]$Hardware,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,[Parameter(Mandatory)][scriptblock]$Measure,
         [datetime]$SessionStartUtc=([datetime]::UtcNow),[switch]$ExportSanitized,[switch]$EnableVerifiedMMap,$PrivateQ5Authorization,[switch]$EnableVerifiedDraft,[switch]$ScreenOnly,[switch]$Frontier)
+    $campaignPolicy=if($Frontier){Get-AdaptiveFrontierPolicy}
+    if($Frontier){
+        $campaignIdentity=Read-AdaptiveStageJson (Join-Path $Store.Directory 'identity.json')
+        if($campaignIdentity.Methodology -cne $campaignPolicy.Methodology -or $campaignIdentity.PolicySha256 -cne $campaignPolicy.PolicySha256){throw 'POLICY: campaign configuration identity mismatch.'}
+    }
     $queue=@($Catalog.Candidates|ForEach-Object {
         $copy=[ordered]@{};foreach($key in $_.Keys){$copy[$key]=$_[$key]};$copy
     })
@@ -133,10 +141,11 @@ function Invoke-AdaptivePerformanceCampaign {
     $summaryPath=Join-Path $Store.Directory 'performance-summary.json'
     $save={
         $snapshot=[ordered]@{Protocol='3.8';Campaign=$Store.IdentityHash;Coverage=$Catalog.Coverage
-            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray();EvaluationStage=if($Frontier){if($ScreenOnly){'FRONTIER_A_8K'}else{'FRONTIER_B_8K_64K'}}elseif($ScreenOnly){'SCREENING_2K'}else{'FULL'}
+            Candidates=$queue;Qualifications=$results.ToArray();FamilyHistory=$history.ToArray();EvaluationStage=if($Frontier){if($ScreenOnly){$campaignPolicy.PhaseA}else{$campaignPolicy.PhaseB}}elseif($ScreenOnly){'SCREENING_2K'}else{'FULL'}
             TraversalFinished=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE')}).Count -eq 0)
             Completed=(@($queue|Where-Object {$_.Status -in @('PENDING','WAITING_Q4_EVIDENCE','METADATA_REQUIRED','REMOTE_METADATA_REQUIRED','REMOTE_REVIEW_REQUIRED','UNCONFIRMED','PROFILE_UNVERIFIED','RAM_ADMISSION_DEFERRED','DISK_ADMISSION_DEFERRED') -or $_.DeferredProbes -gt 0 -or $_.StopReason -in @('UNCONFIRMED','GENERATION_ERROR_DEFERRED')}).Count -eq 0)
             UpdatedUtc=[datetime]::UtcNow.ToString('o')}
+        if($Frontier){$snapshot.PolicySha256=$campaignPolicy.PolicySha256}
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes $snapshot) -Replace
         Write-AdaptiveCampaignReport $Store $snapshot $DeadlineUtc $SessionStartUtc -ExportSanitized:$ExportSanitized
     }

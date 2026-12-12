@@ -1,7 +1,7 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$ManifestDigest,[Parameter(Mandatory)][string]$OllamaExecutable,
-    [string]$ProtectedModelsDirectory,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
+    [string]$ProtectedModelsDirectory,[ValidateSet('q8_0','q4_0')][string]$Cache,
     [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12,
     [switch]$ExportSanitized,[switch]$EvictConfirmedRejected)
 $ErrorActionPreference='Stop'
@@ -10,6 +10,9 @@ if (!$IsWindows) {throw 'Private store development pilot requires Windows.'}
 foreach($module in @('Policy','Metadata','RemoteCatalog','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
+$frontierPolicy=Get-AdaptiveFrontierPolicy
+if(!$Cache){$Cache=$frontierPolicy.TargetCache}
+if($Cache -cnotin $frontierPolicy.Caches){throw 'POLICY: manual pilot cache is not selected.'}
 if (!$ProtectedModelsDirectory) {
     $ProtectedModelsDirectory=$env:OLLAMA_MODELS
     if (!$ProtectedModelsDirectory) {$ProtectedModelsDirectory=[Environment]::GetEnvironmentVariable('OLLAMA_MODELS','User')}

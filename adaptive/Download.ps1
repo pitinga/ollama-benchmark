@@ -53,7 +53,7 @@ function New-AdaptiveStagingPlan {
     # obtained and rechecked after installation, before loading.
     $licenses=@($manifest.LicenseDigests|Sort-Object -Unique)
     if (!(Test-AdaptiveLicenseReviewAdmission $digest $licenses $Reviewed) -or
-        $Reviewed.GeometryVerified -ne $true -or $Reviewed.Context -ne 2048 -or
+        $Reviewed.GeometryVerified -ne $true -or $Reviewed.Context -ne $p.LegacyReviewContext -or
         $Reviewed.ContextBufferBytes -ne $ContextBufferBytes -or $ContextBufferBytes -le 0) {return $result}
     if ($Candidate.Quantization -ieq $p.ConditionalWeightQuantization) {
         # Generic review alone cannot authorize Q5. Recompute the exact

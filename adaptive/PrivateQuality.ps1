@@ -3,6 +3,7 @@
 # generated answers and no functional score implied by lexical checks.
 function Get-AdaptivePrivateQualityPlan {
     param([string]$Root,$Node,[string]$QueueIdentity)
+    $fp=Get-AdaptiveFrontierPolicy
     if($Node.FrontierFinalist){
         $winner=$Node.FrontierFinalist
     }else{
@@ -15,12 +16,13 @@ function Get-AdaptivePrivateQualityPlan {
     if ($profile.Count -ne 1) {throw 'QUALITY: ambiguous winning profile.'}
     $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile[0] $Node.Digest $QueueIdentity
     $qualification=$data.Qualifications[0]
-    if($Node.FrontierFinalist -and ($data.EvaluationStage -cne 'FRONTIER_B_8K_64K' -or $qualification.Methodology -cne 'FRONTIER_8K_64K_V1')){throw 'QUALITY: legacy frontier receipt.'}
+    if($Node.FrontierFinalist -and ($data.EvaluationStage -cne $fp.PhaseB -or $data.PolicySha256 -cne $fp.PolicySha256 -or $qualification.Methodology -cne $fp.Methodology -or $qualification.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: legacy frontier receipt.'}
     $directory=Join-Path $Root $winner.Campaign
     $identity=Read-AdaptiveStageJson (Join-Path $directory 'identity.json')
+    if($Node.FrontierFinalist -and ($identity.Methodology -cne $fp.Methodology -or $identity.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: campaign policy mismatch.'}
     if (!(Get-AdaptiveFunctionalAdmission $qualification $identity.OllamaVersion)) {throw 'QUALITY: missing sequential admission.'}
     # Verify every preceding rung, not merely the winning 16K summary.
-    $requiredRungs=if($qualification.Methodology -ceq 'FRONTIER_8K_64K_V1'){@($qualification.ContextResults|Where-Object {$_.Context -le $qualification.QualityContext})}else{@($qualification.ContextResults|Select-Object -First 4)}
+    $requiredRungs=if($qualification.Methodology -ceq $fp.Methodology){@($qualification.ContextResults|Where-Object {$_.Context -le $qualification.QualityContext})}else{@($qualification.ContextResults|Select-Object -First 4)}
     foreach($rung in $requiredRungs) {
         $probe=$rung.BestSettings
         $recorded=@($qualification.Probes|Where-Object {$_.Id -ceq $probe.Id -and $_.Context -eq $probe.Context})
@@ -37,6 +39,7 @@ function Get-AdaptivePrivateQualityPlan {
     $replay=[ordered]@{Schema=1;Protocol='3.8';Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Cache=$winner.Cache
         Campaign=$winner.Campaign;PerformanceSha256=$winner.SummarySha256;Probe=$winner.Probe
         FixtureSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveReviewCases)))}
+    if($Node.FrontierFinalist){$replay.PolicySha256=$fp.PolicySha256}
     [ordered]@{Replay=$replay;ReplaySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replay));Identity=$identity
         Qualification=$qualification;Performance=$data;Directory=$directory}
 }
@@ -139,7 +142,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
             throw 'QUALITY: runtime hardware or binary differs from qualification.'
         }
         $privateQualityRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0) Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
-        $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest
+        $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest -Frontier:([bool]$Node.FrontierFinalist)
         if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
         if (@($catalog.Candidates).Count -eq 1){$catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $session.Version $externalPair}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
@@ -166,7 +169,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
             if ($externalPair){Get-AdaptiveExternalRunnerEvidence $fresh $plan.Replay.Cache $probe $externalPair (Join-Path $session.ModelsDirectory 'blobs')}
             else{Get-AdaptiveRunnerLaunchEvidence $fresh $plan.Replay.Cache -Probe $probe}
         }
-        # Fresh 2K check establishes quantized KV evidence for this launch.
+        # Fresh minimum-context check establishes quantized KV evidence for this launch.
         # No credit from old log files or cached performance checkpoints.
         $revalidation=@($plan.Qualification.ContextResults[0].BestSettings)
         if($plan.Replay.Probe.Context -ne $revalidation[0].Context){$revalidation+=@($plan.Replay.Probe)}

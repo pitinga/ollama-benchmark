@@ -170,15 +170,18 @@ jobs:
           } finally {$campaignTimer.Stop();$env:PATH=$savedPath;$foreign.Stop()}
           $queues=@(Get-ChildItem (Join-Path $root 'private-queues') -Recurse -Filter queue-summary.json -File)
           if ($queues.Count -ne 1){throw 'E2E: expected one actual queue receipt.'}
+          . (Join-Path $PWD 'adaptive/Policy.ps1')
+          $frontierPolicy=Get-AdaptiveFrontierPolicy
           $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
           $fullProfiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
           $screenProfiles=@($queue.Candidates|ForEach-Object {$_.ScreeningProfiles})
           $seenRefs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
           $profiles=@(foreach($ref in @($fullProfiles)+@($screenProfiles)){if($seenRefs.Add("$($ref.Campaign)/$($ref.SummarySha256)")){$ref}})
           if (!$profiles.Count -or !$screenProfiles.Count){throw 'E2E: zero recorded frontier Phase A profiles.'}
-          if($queue.Methodology -cne 'FRONTIER_8K_64K_V1'){throw 'E2E: production queue used legacy methodology.'}
-          if(@($queue.Candidates|Where-Object {@($_.ScreeningProfiles).Count -and $_.Quantization -cne 'Q2_K'}).Count -or @($screenProfiles|Where-Object Cache -cne 'q4_0').Count){throw 'E2E: invalid Phase A cache or weights.'}
+          if($queue.Methodology -cne $frontierPolicy.Methodology -or $queue.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: production queue used legacy methodology.'}
+          if(@($queue.Candidates|Where-Object {@($_.ScreeningProfiles).Count -and $_.Quantization -cne $frontierPolicy.InitialWeight}).Count -or @($screenProfiles|Where-Object Cache -cne $frontierPolicy.InitialCache).Count){throw 'E2E: invalid Phase A cache or weights.'}
           $queueIdentity=Get-Content -LiteralPath (Join-Path $queues[0].DirectoryName 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
+          if($queueIdentity.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: queue identity policy mismatch.'}
           if($queueIdentity.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'E2E: automatic strict selection not enforced.'}
           foreach($row in @($queue.Candidates|Where-Object {$_.AttemptedThisRun -or @($_.Profiles).Count})){
             if($row.SelectionDecision.Status -cne 'SELECTION_CANDIDATE'){throw 'E2E: attempted model without verified selection receipt.'}
@@ -192,11 +195,13 @@ jobs:
             if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
             $profileSummary=Get-Content -LiteralPath $summary -Raw|ConvertFrom-Json -AsHashtable
             $probes=@($profileSummary.Qualifications|ForEach-Object {$_.Probes})
-            if($profileSummary.EvaluationStage -cnotin @('FRONTIER_A_8K','FRONTIER_B_8K_64K') -or @($probes|Where-Object Context -notin @(8192,65536)).Count -or ($profileSummary.EvaluationStage -ceq 'FRONTIER_A_8K' -and @($probes|Where-Object Context -ne 8192).Count)){throw 'E2E: invalid frontier context.'}
+            if($profileSummary.PolicySha256 -cne $frontierPolicy.PolicySha256 -or $profileSummary.EvaluationStage -cnotin @($frontierPolicy.PhaseA,$frontierPolicy.PhaseB) -or @($probes|Where-Object Context -notin $frontierPolicy.Contexts).Count -or ($profileSummary.EvaluationStage -ceq $frontierPolicy.PhaseA -and @($probes|Where-Object Context -ne $frontierPolicy.MinimumContext).Count)){throw 'E2E: invalid frontier context.'}
             if(!$seenCampaigns.Add($profile.Campaign)){continue}
+            $campaignIdentity=Get-Content -LiteralPath (Join-Path $root "$($profile.Campaign)/identity.json") -Raw|ConvertFrom-Json -AsHashtable
+            if($campaignIdentity.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: campaign policy mismatch.'}
             foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
               $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
-              if($record.Identity.Probe.Context -notin @(8192,65536)){throw 'E2E: legacy inference checkpoint in production queue.'}
+              if($record.Identity.Probe.Context -notin $frontierPolicy.Contexts -or ($profileSummary.EvaluationStage -ceq $frontierPolicy.PhaseA -and $record.Identity.Probe.Context -ne $frontierPolicy.MinimumContext)){throw 'E2E: legacy inference checkpoint in production queue.'}
               if ($record.Measurement.EffectiveProfile.Status -cne 'VERIFIED'){continue}
               $observation=$record.Measurement.MemoryObservation
               if ($observation.Method -ceq 'SYSTEM_FREE_RAM_SAMPLED_V1' -and $observation.RunnerGpuAllocationBytes -eq 0 -and
@@ -278,7 +283,7 @@ jobs:
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
             ${{ runner.temp }}/real-ollama-cache-transition.json
             ${{ runner.temp }}/real-ollama-sample-diagnostics.json
-            ${{ runner.temp }}/frontier-real-8k.json
+            ${{ runner.temp }}/frontier-real-minimum.json
             ${{ runner.temp }}/real-ollama-recovery.json
             ${{ runner.temp }}/real-ollama-phase4.json
             ${{ runner.temp }}/portable-operational.jsonl

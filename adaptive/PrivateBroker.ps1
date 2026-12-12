@@ -194,6 +194,7 @@ function Get-AdaptivePrivateFunctionalResult {
         $summary.manifest.source.effective_kv_cache -cne $Plan.Replay.Cache -or $summary.manifest.source.flash_attention -ne $true -or
         (ConvertTo-AdaptiveDigest $summary.manifest.digest) -cne (ConvertTo-AdaptiveDigest $Candidate.Digest) -or
         $summary.manifest.model -cne $Candidate.Name -or $summary.manifest.protocol -cne 'functional-adaptive-v2') {throw 'BROKER: summary not linked to replay.'}
+    if($Plan.Replay.PolicySha256 -and $summary.manifest.source.benchmark_policy_sha256 -cne $Plan.Replay.PolicySha256){throw 'BROKER: result policy identity differs from replay.'}
     if ($Plan.Replay.Probe.DraftKind -and ($summary.manifest.source.draft_kind -cne $Plan.Replay.Probe.DraftKind -or
         $summary.manifest.source.target_blob_digest -cne $Plan.Replay.Probe.TargetBlobDigest -or
         $summary.manifest.source.draft_blob_digest -cne $Plan.Replay.Probe.DraftBlobDigest)){

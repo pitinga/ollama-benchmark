@@ -47,7 +47,7 @@ function New-AdaptivePrivateQueue {
     foreach($review in $ReviewDocument.Reviews) {
         $digest=ConvertTo-AdaptiveDigest $review.ManifestDigest
         if (!$digest -or $reviews.ContainsKey($digest) -or $review.LocalUseApproved -isnot [bool] -or
-            $review.GeometryVerified -isnot [bool] -or $review.Context -ne 2048 -or
+            $review.GeometryVerified -isnot [bool] -or $review.Context -ne (Get-AdaptivePolicy).LegacyReviewContext -or
             $review.ContextBufferBytes -isnot [ValueType] -or $review.ContextBufferBytes -is [bool] -or
             $review.ContextBufferBytes -le 0 -or $review.ContextBufferBytes -gt 10TB -or
             [math]::Floor([double]$review.ContextBufferBytes) -ne $review.ContextBufferBytes) {throw 'QUEUE: invalid or duplicate review.'}
@@ -718,12 +718,12 @@ function Get-AdaptivePrivateQ5Headroom {
             $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
             if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
             $qual=$data.Qualifications[0]
-            if($qual.Methodology -ceq 'FRONTIER_8K_64K_V1'){
+            if($qual.Methodology -ceq (Get-AdaptiveFrontierPolicy).Methodology){
                 # Stable first-cache authorization, same-size Q4 reference,
                 # and conservative measured free RAM. Q5 rechecks live RAM.
-                if($profile.Cache -cne 'q4_0' -or $data.EvaluationStage -cne 'FRONTIER_B_8K_64K'){continue}
+                if($profile.Cache -cne 'q4_0' -or $data.EvaluationStage -cne (Get-AdaptiveFrontierPolicy).PhaseB){continue}
                 $proof=Get-AdaptiveFrontierProfileDecision $ref $profile.Cache $qual
-                if($proof.Status8K -cne 'PASS' -or $proof.Status64K -cnotin @('PASS','BELOW_FLOOR','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')){continue}
+                if($proof.StatusMinimum -cne 'PASS' -or $proof.StatusTarget -cnotin @('PASS','BELOW_FLOOR','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')){continue}
                 $free=@($proof.Rungs|Where-Object Status -ceq 'PASS'|ForEach-Object MinFreeRamBytes)
                 if(!$free.Count -or @($free|Where-Object {$null -eq $_ -or $_ -lt $policy.ReserveRamBytes -or ![double]::IsFinite([double]$_)}).Count){continue}
                 $bestMinimum=[long]($free|Measure-Object -Minimum).Minimum
@@ -785,8 +785,12 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
         if((Get-FileHash -LiteralPath $queueIdentityPath -Algorithm SHA256).Hash -ine $QueueIdentity){throw 'Q5: queue identity hash mismatch.'}
         Read-AdaptiveStageJson $queueIdentityPath
     }
-    $isFrontier=($queueIdentityRecord.EvaluationOrder -ceq 'FRONTIER_8K_64K_V1')
-    if($isFrontier){$referenceProfiles=@($referenceProfiles|Where-Object Cache -ceq 'q4_0')}
+    $isFrontier=($queueIdentityRecord.EvaluationOrder -ceq (Get-AdaptiveFrontierPolicy).Methodology)
+    if($isFrontier){
+        $fp=Get-AdaptiveFrontierPolicy
+        if($queueIdentityRecord.PolicySha256 -cne $fp.PolicySha256){throw 'Q5: queue policy mismatch.'}
+        $referenceProfiles=@($referenceProfiles|Where-Object Cache -ceq $fp.InitialCache)
+    }
     Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
     $invalidCaches=if($isFrontier){$referenceProfiles.Count -ne 1 -or $referenceCaches[0] -cne 'q4_0'}else{$referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'}

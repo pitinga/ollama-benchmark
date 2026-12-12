@@ -3,7 +3,9 @@
 # finalists. Unknown comparison identities never inherit a cut.
 function Get-AdaptiveFrontierQueueVariants {
     param([object[]]$Nodes)
+    $fp=Get-AdaptiveFrontierPolicy
     $entries=@(foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){
+        if($n.Quantization -cnotin $fp.Weights){$n.Status='FRONTIER_WEIGHT_NOT_SELECTED';continue}
         if($n.Review.ExternalDraft -or $n.Candidate.DraftConfig -or !$n.ParametersB -or $n.ParametersB -le 0){$n.Status='FRONTIER_UNSUPPORTED_COMPARISON';continue}
         $branch=Get-AdaptivePrivateReviewedBranch $n
         $key=$null
@@ -42,16 +44,17 @@ function Get-AdaptiveFrontierQueueVariants {
             continue
         }
         [ordered]@{Key=$key;Variants=$members;Preferred=(@($members|Where-Object Preferred).Count -gt 0)
-            HasQ2=(@($members|Where-Object Quantization -ceq 'Q2_K').Count -gt 0)}
+            HasQ2=(@($members|Where-Object Quantization -ceq $fp.InitialWeight).Count -gt 0)}
     }
 }
 function Get-AdaptiveFrontierReceipt {
     param([string]$Root,[string]$QueueIdentity,$Variant,$Reference,[string]$Phase)
+    $fp=Get-AdaptiveFrontierPolicy
     $data=Get-AdaptivePrivateQueueProfileEvidence $Root $Reference $Variant.Digest $QueueIdentity
-    $expected=if($Phase -ceq 'A'){'FRONTIER_A_8K'}else{'FRONTIER_B_8K_64K'}
+    $expected=if($Phase -ceq 'A'){$fp.PhaseA}else{$fp.PhaseB}
     $identity=Read-AdaptiveStageJson (Join-Path $Root "$($Reference.Campaign)/identity.json")
-    if($identity.Methodology -cne 'FRONTIER_8K_64K_V1' -or $data.EvaluationStage -cne $expected -or
-        @($data.Qualifications).Count -gt 1 -or ($Phase -ceq 'A' -and ($Reference.Cache -cne 'q4_0' -or $Variant.Quantization -cne 'Q2_K'))){
+    if($identity.Methodology -cne $fp.Methodology -or $identity.PolicySha256 -cne $fp.PolicySha256 -or $data.PolicySha256 -cne $fp.PolicySha256 -or $data.EvaluationStage -cne $expected -or
+        @($data.Qualifications).Count -gt 1 -or ($Phase -ceq 'A' -and ($Reference.Cache -cne $fp.InitialCache -or $Variant.Quantization -cne $fp.InitialWeight))){
         throw 'FRONTIER: saved profile stage mismatch.'
     }
     if(!@($data.Qualifications).Count){return}
@@ -59,8 +62,8 @@ function Get-AdaptiveFrontierReceipt {
     [ordered]@{Digest=$Variant.Digest;Cache=$Reference.Cache;EvidenceSha256=$Reference.SummarySha256
         Qualification=$data.Qualifications[0];Decision=$decision;Reference=$Reference
         Terminal=($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
-            $decision.Status8K -cin @('PASS','BELOW_FLOOR') -and
-            ($Phase -ceq 'A' -or $decision.Status64K -cin @('PASS','BELOW_FLOOR','NOT_ELIGIBLE','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')))}
+            $decision.StatusMinimum -cin @('PASS','BELOW_FLOOR') -and
+            ($Phase -ceq 'A' -or $decision.StatusTarget -cin @('PASS','BELOW_FLOOR','NOT_ELIGIBLE','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')))}
 }
 function Get-AdaptiveFrontierFamilyRanking {
     param([object[]]$Rows)
@@ -86,6 +89,7 @@ function Invoke-AdaptiveFrontierQueue {
     param([string]$Root,[string]$QueueIdentity,[object[]]$Nodes,[datetime]$DeadlineUtc,
         [scriptblock]$PrepareProfile,[scriptblock]$ExecuteProfile,[scriptblock]$PersistQueue,[scriptblock]$ExecuteQuality,
         [scriptblock]$ResolveQ5)
+    $frontierQueuePolicy=Get-AdaptiveFrontierPolicy
     $frontierBranches=@(Get-AdaptiveFrontierQueueVariants $Nodes|Sort-Object @{Expression={$_.HasQ2};Descending=$true},@{Expression={$_.Preferred};Descending=$true},@{Expression={$_.Key}})
     $frontierStates=[ordered]@{};$frontierQuality=[Collections.Generic.List[object]]::new();$byDigest=@{}
     foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){$byDigest[$n.Digest]=$n}
@@ -109,7 +113,7 @@ function Invoke-AdaptiveFrontierQueue {
             if($n.Quantization -ceq 'Q5_K_M'){& $ResolveQ5 $Nodes}
             if($n.InitialStatus -ceq 'WAITING_Q4_EVIDENCE' -and !$n.Q5AuthorizationSha256){return}
             $n.Attempted=$true;$n.EverAttempted=$true
-            Write-Host "[FRONTIER $phase] $($n.Name) | $cache | $(if($screen){'8192'}else{'8192 -> 65536 if qualified'})"
+            Write-Host "[FRONTIER $phase] $($n.Name) | $cache | $(if($screen){$frontierQueuePolicy.MinimumContext}else{"$($frontierQueuePolicy.MinimumContext) -> $($frontierQueuePolicy.TargetContext) if qualified"})"
             & $flushFrontier
             $ready=& $PrepareProfile $n $until
             if($ready.Status -cne 'READY'){$n.Status=$ready.Status;& $flushFrontier;return}

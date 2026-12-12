@@ -10,6 +10,8 @@ on:
       - 'quality/private_replay.py'
       - 'quality/prepare.py'
       - 'quality/adaptive_policy.py'
+      - 'quality/benchmark_policy.py'
+      - 'adaptive/benchmark-policy.json'
       - '.github/workflows/validate.yml'
   pull_request:
     branches: [main]
@@ -86,6 +88,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Adaptive frontier tests failed' }
           & pwsh -NoProfile -File tests/Adaptive.FrontierQueue.Tests.ps1
           if ($LASTEXITCODE) { throw 'Frontier production adapter tests failed' }
+          & pwsh -NoProfile -File tests/Adaptive.PolicyCentralization.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Central benchmark policy tests failed' }
       - name: Run V3.8 functional handoff tests
         shell: pwsh
         run: |
@@ -214,6 +218,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version frontier tests failed' }
           & $exe -NoProfile -File tests/Adaptive.FrontierQueue.Tests.ps1
           if ($LASTEXITCODE) { throw 'Frontier production adapter tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.PolicyCentralization.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Central benchmark policy tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Functional.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version functional handoff tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Compression.Tests.ps1
@@ -282,6 +288,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version frontier tests failed' }
           & $exe -NoProfile -File tests/Adaptive.FrontierQueue.Tests.ps1
           if ($LASTEXITCODE) { throw 'Frontier production adapter tests failed' }
+          & $exe -NoProfile -File tests/Adaptive.PolicyCentralization.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Central benchmark policy tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Functional.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-version functional handoff tests failed' }
           & $exe -NoProfile -File tests/Adaptive.Compression.Tests.ps1

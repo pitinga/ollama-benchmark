@@ -107,8 +107,10 @@ function Invoke-AdaptiveRuntimeProbe {
         [scriptblock]$ProfileVerify,
         $ReviewCase
     )
-    $policy=Get-AdaptivePolicy
-    if ($ReviewCase -and ($Probe.Context -notin @(8192,16384,65536) -or $Probe.Kind -cne 'HeuristicReview' -or $Probe.OutputTarget -ne $ReviewCase.Output)) {throw 'REVIEW: invalid review settings.'}
+    $isFrontierProbe=[bool]$Probe.PolicySha256
+    if($isFrontierProbe -and $Probe.PolicySha256 -cne (Get-AdaptiveFrontierPolicy).PolicySha256){throw 'POLICY: runtime probe identity mismatch.'}
+    $policy=Get-AdaptivePolicy -Frontier:$isFrontierProbe
+    if ($ReviewCase -and ($Probe.Context -notin $(if($isFrontierProbe){(Get-AdaptiveFrontierPolicy).Contexts}else{$policy.ContextSteps}) -or $Probe.Kind -cne 'HeuristicReview' -or $Probe.OutputTarget -ne $ReviewCase.Output)) {throw 'REVIEW: invalid review settings.'}
     if ([bool]$ProfileStart -ne [bool]$ProfileVerify) {throw 'PROFILE: both evidence callbacks required.'}
     if (($null -ne $Probe.UseMMap -or $null -ne $Probe.DraftNumPredict) -and !$ProfileVerify) {throw 'PROFILE: advanced probe requires effective evidence.'}
     if ($Candidate.Installed -ne $true -or $Candidate.Locality -cne 'LOCAL_VERIFIED' -or

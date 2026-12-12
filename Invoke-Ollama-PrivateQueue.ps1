@@ -41,12 +41,13 @@ try {
     if (!(& $offline $null)) {throw 'QUEUE: prior server or listener requires review.'}
     $exe=Assert-AdaptiveStagePath $OllamaExecutable
     if ([IO.Path]::GetFileName($exe) -ine 'ollama.exe') {throw 'QUEUE: exact Ollama executable required.'}
+    $frontierPolicy=Get-AdaptiveFrontierPolicy
     $hardware=Get-AdaptivePilotHardware
     if ($AutoReview) {
         $inputSources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
             [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         })
-        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_STRICT_SOURCE_V1';TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
+        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_STRICT_SOURCE_V1';PolicySha256=$frontierPolicy.PolicySha256;TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
             SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $inputSources));LicenseReferenceSha256=(Get-AdaptiveLicenseReferenceIdentity)
             ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
             PinnedCatalogSha256=$CatalogSha256;OllamaVersion='0.40.21'}
@@ -73,11 +74,11 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     })
     $sources+=@([ordered]@{Name='queue-entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $sources+=@([ordered]@{Name='license-references';Hash=(Get-AdaptiveLicenseReferenceIdentity)})
-    $identity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder='FRONTIER_8K_64K_V1';CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
+    $identity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder=$frontierPolicy.Methodology;PolicySha256=$frontierPolicy.PolicySha256;CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware
         ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=@('q4_0','q8_0');FrontierPolicy=(Get-AdaptiveFrontierPolicy);EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
+        SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $sources));Caches=$frontierPolicy.Caches;FrontierPolicy=$frontierPolicy;EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
         OllamaVersion='0.40.21';SelectionPolicy=if($catalog.SelectionPolicy){$catalog.SelectionPolicy}else{'LEGACY_UNFILTERED'}
-        ProtectedModelsDirectory=$ProtectedModelsDirectory;Workload=(Get-AdaptivePolicy)}
+        ProtectedModelsDirectory=$ProtectedModelsDirectory;Workload=(Get-AdaptivePolicy -Frontier)}
     $identityBytes=Get-AdaptiveJsonBytes $identity
     $queueId=Get-AdaptiveSha256 $identityBytes
     $directory=Assert-AdaptiveStagePath (Join-Path $root "private-queues/$queueId") -MayNotExist
@@ -90,7 +91,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $queueFamilyHistory=[Collections.Generic.List[string]]::new()
     if ([IO.File]::Exists($summaryPath)) {
         $prior=Read-AdaptiveStageJson $summaryPath
-        if ($prior.Queue -cne $queueId -or $prior.Methodology -cne 'FRONTIER_8K_64K_V1' -or @($prior.Candidates).Count -ne $nodes.Count){throw 'FRONTIER: resume identity mismatch.'}
+        if ($prior.Queue -cne $queueId -or $prior.Methodology -cne $frontierPolicy.Methodology -or $prior.PolicySha256 -cne $frontierPolicy.PolicySha256 -or @($prior.Candidates).Count -ne $nodes.Count){throw 'FRONTIER: resume identity mismatch.'}
         foreach($node in @($nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){
             $old=@($prior.Candidates|Where-Object {$_.Name -ceq $node.Name -and $_.Digest -ceq $node.Digest})
             if($old.Count -ne 1){throw 'FRONTIER: missing resume candidate.'}
@@ -137,7 +138,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             if($row.BranchPrune){$record.BranchPrune=$row.BranchPrune;$record.BranchPruneSha256=$row.BranchPruneSha256}
             $record
         })
-        Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_FRONTIER_BATCH';Methodology='FRONTIER_8K_64K_V1';Branches=@($branchStates);FinalistQuality=@($qualityRows);FamilyRanking=@($ranking)
+        Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_FRONTIER_BATCH';Methodology=$frontierPolicy.Methodology;PolicySha256=$frontierPolicy.PolicySha256;Branches=@($branchStates);FinalistQuality=@($qualityRows);FamilyRanking=@($ranking)
             GlobalCoverageComplete=$false;QualityComplete=$false;FamilyHistory=$queueFamilyHistory.ToArray();FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
             BranchInventory=(Get-AdaptivePrivateBranchInventory $queueRows);WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows)})) -Replace
     }

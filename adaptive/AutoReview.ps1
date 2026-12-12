@@ -157,7 +157,7 @@ function Get-AdaptiveRemoteGgufGeometry {
     if (!$type.ContainsKey($Candidate.Quantization) -or $info['general.file_type'] -ne $type[$Candidate.Quantization]){
         if($null -ne $Diagnostic){$Diagnostic.Reason='FILE_TYPE_MISMATCH';$Diagnostic.FileType=$info['general.file_type']};return
     }
-    $ctx=Get-AdaptiveGeometryInteger $info["$arch.context_length"] 2048 2147483647
+    $ctx=Get-AdaptiveGeometryInteger $info["$arch.context_length"] (Get-AdaptivePolicy).LegacyReviewContext 2147483647
     $blocks=Get-AdaptiveGeometryInteger $info["$arch.block_count"] 1 1024
     if (!$ctx -or !$blocks){
         if($null -ne $Diagnostic){$Diagnostic.Reason='CONTEXT_OR_BLOCK_COUNT_INVALID';$Diagnostic.MissingOrInvalid=@(if(!$ctx){"$arch.context_length"};if(!$blocks){"$arch.block_count"})};return
@@ -175,7 +175,7 @@ function Get-AdaptiveRemoteGgufGeometry {
     }
     $row.HybridGeometry=Get-AdaptiveHybridGeometry $info $arch
     $row.ExpertGeometry=Get-AdaptiveExpertGeometry $info $arch
-    $estimate=Get-AdaptiveContextBufferEstimate $row 2048
+    $estimate=Get-AdaptiveContextBufferEstimate $row (Get-AdaptivePolicy).LegacyReviewContext
     if (!$estimate){
         if($null -ne $Diagnostic){
             $Diagnostic.Reason='CONTEXT_BUFFER_ESTIMATE_UNSUPPORTED'
@@ -196,9 +196,11 @@ function Get-AdaptiveRemoteGgufGeometry {
 # conservative estimate at the actual frontier context. Never scale the
 # entire buffer or substitute a runtime-only estimate for reviewed geometry.
 function Get-AdaptiveReviewedContextBufferEstimate {
-    param($Review,[ValidateSet(8192,65536)][int]$Context)
+    param($Review,[int]$Context)
+    $fp=Get-AdaptiveFrontierPolicy
+    if($Context -notin $fp.Contexts){return}
     if($Review.Method -cne 'BOUNDED_AUTO_REVIEW_V1' -or $Review.GeometryVerified -ne $true -or
-        $Review.Context -ne 2048 -or !$Review.Geometry.MemoryGeometry -or
+        $Review.Context -ne (Get-AdaptivePolicy).LegacyReviewContext -or !$Review.Geometry.MemoryGeometry -or
         $Review.Geometry.MaximumContext -lt $Context -or
         $Review.Geometry.ContextBufferBytes -ne $Review.ContextBufferBytes){return}
     $baseline=Get-AdaptiveContextBufferEstimate $Review.Geometry.MemoryGeometry $Review.Context
@@ -227,8 +229,8 @@ function Get-AdaptiveExternalDraftPreflight {
     if (!$quant){$out.Status='EXTERNAL_DRAFT_WEIGHT_QUANTIZATION_BLOCKED';return $out}
     $target=Get-AdaptiveRemoteGgufGeometry $TargetPrefix @{Quantization=$Candidate.Quantization;SizeBytes=$model[0].Bytes}
     if (!$target){return $out}
-    $targetCtx=Get-AdaptiveGeometryInteger $ti["$ta.context_length"] 2048 2147483647
-    $draftCtx=Get-AdaptiveGeometryInteger $di["$da.context_length"] 2048 2147483647
+    $targetCtx=Get-AdaptiveGeometryInteger $ti["$ta.context_length"] (Get-AdaptivePolicy).LegacyReviewContext 2147483647
+    $draftCtx=Get-AdaptiveGeometryInteger $di["$da.context_length"] (Get-AdaptivePolicy).LegacyReviewContext 2147483647
     if (!$targetCtx -or !$draftCtx){return $out}
     $kind='EXTERNAL_STANDARD'
     $draftEstimate=$null;$draftGeometry=$null;$featureWidth=0
@@ -254,7 +256,7 @@ function Get-AdaptiveExternalDraftPreflight {
             KvHeads=(Get-AdaptiveLayerDimension $di["$da.attention.head_count_kv"] $blocks)
             KeyLength=(Get-AdaptiveLayerDimension $di["$da.attention.key_length"] $blocks)
             ValueLength=(Get-AdaptiveLayerDimension $di["$da.attention.value_length"] $blocks)}
-        $draftEstimate=Get-AdaptiveContextBufferEstimate $row 2048
+        $draftEstimate=Get-AdaptiveContextBufferEstimate $row (Get-AdaptivePolicy).LegacyReviewContext
         if ($draftEstimate){$draftGeometry=$row;$featureWidth=$hidden;$draftEstimate=[long]$draftEstimate.Bytes+256MB}
     }else{
         if ($ta -cne $da -or $ti['_tokenizer_sha256'] -cnotmatch '^[a-f0-9]{64}$' -or
@@ -276,7 +278,7 @@ function Get-AdaptiveExternalDraftPreflight {
     $out.MaximumContext=[math]::Min(65536,[math]::Min($targetCtx,$draftCtx))
     $out.EstimatedRequiredRamBytes=$total
     $out.Status='EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'
-    $initial=Get-AdaptiveExternalDraftRungEstimate $out 2048
+    $initial=Get-AdaptiveExternalDraftRungEstimate $out (Get-AdaptivePolicy).LegacyReviewContext
     if (!$initial){$out.Status='EXTERNAL_DRAFT_METADATA_REQUIRED';return $out}
     $out.TargetContextBufferBytes=$initial.TargetBufferBytes
     $out.DraftContextBufferBytes=$initial.DraftBufferBytes+$initial.FeatureBufferBytes
@@ -357,7 +359,7 @@ function Get-AdaptiveVerifiedExternalDraftPair {
         (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $actual)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Evidence))){
         throw 'EXTERNAL_DRAFT: installed geometry or evidence changed.'
     }
-    $estimate=Get-AdaptiveExternalDraftRungEstimate $actual 2048
+    $estimate=Get-AdaptiveExternalDraftRungEstimate $actual (Get-AdaptivePolicy).LegacyReviewContext
     if (!$estimate -or $estimate.RequiredRamBytes -gt $TotalRamBytes){throw 'EXTERNAL_DRAFT: pair exceeds conservative 2K bound.'}
     [ordered]@{Method='EXTERNAL_DRAFT_DUAL_BLOB_VERIFIED_V1';ManifestDigest=$Manifest.Digest
         EvidenceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $actual));Evidence=$actual;InitialEstimate=$estimate
@@ -382,7 +384,7 @@ function Get-AdaptiveExternalDraftReviewEvidence {
         $m[0].Digest -cne $e.TargetDigest -or $aux[0].Digest -cne $e.DraftDigest -or
         $m[0].Bytes -ne $e.TargetWeightBytes -or $aux[0].Bytes -ne $e.DraftWeightBytes -or
         $e.TargetPrefixBytes -ne [math]::Min([long]32MB,[long]$m[0].Bytes) -or $e.DraftPrefixBytes -ne [math]::Min([long]32MB,[long]$aux[0].Bytes)){return}
-    $initial=Get-AdaptiveExternalDraftRungEstimate $e 2048
+    $initial=Get-AdaptiveExternalDraftRungEstimate $e (Get-AdaptivePolicy).LegacyReviewContext
     if (!$initial -or $initial.BufferBytes -ne $Review.ContextBufferBytes -or $initial.RequiredRamBytes -ne $e.EstimatedRequiredRamBytes){return}
     $e
 }
@@ -415,7 +417,7 @@ function New-AdaptiveAutomaticReviews {
     foreach($item in $reviewOrder){
         Write-Host ("[{0:HH:mm:ss}] [REVIEW] {1} | {2:N1} MiB | {3}" -f (Get-Date),$item.Name,($item.SizeBytes/1MB),$item.Quantization)
         $row=[ordered]@{Name=$item.Name;Digest=$item.Digest;Status='REMOTE_REVIEW_REQUIRED';WeightQuantization=$item.Quantization
-            ModelBytes=$item.SizeBytes;TotalRamBytes=$TotalRamBytes;ReserveBytes=(Get-AdaptivePolicy).ReserveRamBytes;Context=2048}
+            ModelBytes=$item.SizeBytes;TotalRamBytes=$TotalRamBytes;ReserveBytes=(Get-AdaptivePolicy).ReserveRamBytes;Context=(Get-AdaptivePolicy).LegacyReviewContext}
         $rows.Add($row)
         if($Catalog.SelectionPolicy -ceq 'REVIEWED_SOURCE_V1'){
             $selection=Get-AdaptiveModelSelectionDecision $item
@@ -466,11 +468,11 @@ function New-AdaptiveAutomaticReviews {
                 $e=$row.ExternalDraft
                 if ($e.Status -ceq 'EXTERNAL_DRAFT_PREFLIGHT_READY_NOT_AUTHORIZED'){
                     if ($item.Quantization -ceq 'Q5_K_M'){$row.Status='EXTERNAL_Q5_COMPARISON_REQUIRED';continue}
-                    $initial=Get-AdaptiveExternalDraftRungEstimate $e 2048
+                    $initial=Get-AdaptiveExternalDraftRungEstimate $e (Get-AdaptivePolicy).LegacyReviewContext
                     if (!$initial -or $initial.RequiredRamBytes -gt $TotalRamBytes){$row.Status='HARDWARE_INELIGIBLE';continue}
                     $reviews.Add([ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$licenseRecognized;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
                         LicensePolicy=$licenseDecision;LicensePolicySha256=$licensePolicyHash
-                        GeometryVerified=$true;Context=2048;ContextBufferBytes=$initial.BufferBytes
+                        GeometryVerified=$true;Context=(Get-AdaptivePolicy).LegacyReviewContext;ContextBufferBytes=$initial.BufferBytes
                         Method='BOUNDED_EXTERNAL_DRAFT_REVIEW_V1';License=$license;ExternalDraft=$e
                         ExternalDraftSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $e))})
                     $row.Status='EXTERNAL_DRAFT_STAGING_REVIEWED'
@@ -493,7 +495,7 @@ function New-AdaptiveAutomaticReviews {
             $pair=if(!$capabilityPending){Get-AdaptiveRemotePairEvidence $item $manifest $geometry}
             $approved=[ordered]@{ManifestDigest=$item.Digest;LocalUseApproved=$licenseRecognized;LicenseDigests=@($manifest.LicenseDigests|Sort-Object -Unique)
                         LicensePolicy=$licenseDecision;LicensePolicySha256=$licensePolicyHash
-                GeometryVerified=$true;Context=2048;ContextBufferBytes=$geometry.ContextBufferBytes
+                GeometryVerified=$true;Context=(Get-AdaptivePolicy).LegacyReviewContext;ContextBufferBytes=$geometry.ContextBufferBytes
                 Method='BOUNDED_AUTO_REVIEW_V1';License=$license;ModelBlobDigest=$model[0].Digest;Geometry=$geometry;PairEvidence=$pair}
             if ($capabilityPending){$approved.CapabilityPreflight='LOCAL_SHOW_REQUIRED';$approved.ConfigDigest=$item.ConfigDigest}
             $branch=Get-AdaptiveDocumentedComparableBranch $item $approved

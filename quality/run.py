@@ -23,6 +23,7 @@ import uuid
 
 from prepare import digest, write_json
 import adaptive_policy
+import benchmark_policy
 import private_replay
 import exercise
 import godot
@@ -441,10 +442,26 @@ def adaptive_settings(args, model_digest):
         if not re.fullmatch(r"[a-f0-9]{64}", value):
             raise InfrastructureError("Invalid model digest.")
         return value
-    frontier = q.get("Methodology") == "FRONTIER_8K_64K_V1"
+    frontier = q.get("Methodology") == benchmark_policy.METHODOLOGY
+    if q.get("Methodology") and not frontier:
+        raise InfrastructureError("Incompatible benchmark methodology.")
     quality_context = q.get("QualityContext")
-    allowed_contexts = (8192, 65536) if frontier else (16384,)
-    allowed_max = (8192, 65536) if frontier else (16384, 32768, 65536)
+    if frontier:
+        try:
+            policy = benchmark_policy.load_policy()
+        except (OSError, ValueError) as exc:
+            raise InfrastructureError("Cannot load benchmark policy.") from exc
+        if (q.get("PolicySha256") != policy["PolicySha256"]
+                or private and (replay.get("PolicySha256") != policy["PolicySha256"]
+                                or replay.get("Cache") not in policy["KvCaches"])):
+            raise InfrastructureError("Benchmark policy identity mismatch.")
+        allowed_contexts = allowed_max = policy["Contexts"]
+        minimum_rate = policy["MinimumTokensPerSecond"]
+    else:
+        # Historical qualification reader; not the current A/B/C policy.
+        allowed_contexts = (16384,)
+        allowed_max = (16384, 32768, 65536)
+        minimum_rate = 10
     if (data.get("schema") != (2 if private else 1) or data.get("protocol") != "3.8"
             or not isinstance(data.get("ollama"), str) or not data["ollama"]
             or q.get("Name") != args.model or normalize(q.get("Digest")) != normalize(model_digest)
@@ -453,21 +470,26 @@ def adaptive_settings(args, model_digest):
             or (frontier and quality_context != q.get("MaximumQualifiedContext"))
             or q.get("Prune") is not False):
         raise InfrastructureError("No compatible qualified adaptive admission.")
-    expected = ((8192, 65536) if quality_context == 65536 else (8192,)) if frontier else (2048, 4096, 8192, 16384)
+    expected = tuple(ctx for ctx in allowed_contexts if ctx <= quality_context) if frontier else (2048, 4096, 8192, 16384)
     rungs = q["ContextResults"][:len(expected)]
-    if frontier and quality_context == 8192 and any(row.get("Context") == 65536 and row.get("Outcome") == "QUALIFIED" for row in q["ContextResults"]):
+    if frontier and quality_context == policy["MinimumContext"] and any(row.get("Context") == policy["TargetContext"] and row.get("Outcome") == "QUALIFIED" for row in q["ContextResults"]):
         raise InfrastructureError("Functional context is not the largest qualified frontier.")
-    if frontier and tuple(row.get("Context") for row in q["ContextResults"]) not in ((8192,), (8192, 65536)):
+    if frontier and tuple(row.get("Context") for row in q["ContextResults"]) not in (allowed_contexts[:1], allowed_contexts):
         raise InfrastructureError("Invalid frontier context sequence.")
     if tuple(row.get("Context") for row in rungs) != expected:
         raise InfrastructureError("Missing sequential qualification rungs.")
     for ctx, rung in zip(expected, rungs):
         probe = rung["BestSettings"]
+        input_target = int(ctx * policy["PromptFraction"]) if frontier else (512 if ctx == 2048 else int(ctx * .65))
+        output_target = policy["OutputTokens"] if frontier else (64 if ctx == 2048 else 192)
+        repeats = policy["Repeats"] if frontier else 2
+        retrieval = frontier or ctx != 2048
         if (rung.get("Outcome") != "QUALIFIED" or probe.get("Context") != ctx
-                or probe.get("Thinking") is not False or probe.get("Repeats") != 2
-                or probe.get("InputTarget") != (512 if ctx == 2048 else int(ctx * 0.65))
-                or probe.get("OutputTarget") != (64 if ctx == 2048 else 192)
-                or probe.get("Retrieval") is not (ctx != 2048)):
+                or (frontier and probe.get("PolicySha256") != policy["PolicySha256"])
+                or probe.get("Thinking") is not False or probe.get("Repeats") != repeats
+                or probe.get("InputTarget") != input_target
+                or probe.get("OutputTarget") != output_target
+                or probe.get("Retrieval") is not retrieval):
             raise InfrastructureError("Unexpected adaptive workload or rung.")
         recorded = [p for p in q["Probes"] if p.get("Id") == probe.get("Id")]
         measured = [m for m in q["Measurements"] if m.get("Id") == probe.get("Id")]
@@ -475,8 +497,8 @@ def adaptive_settings(args, model_digest):
             raise InfrastructureError("Missing or ambiguous winning measurement.")
         m = measured[0]
         if (m.get("Context") != ctx or m.get("Status") != "OK" or m.get("Stable") is not True
-                or (ctx != 2048 and m.get("RetrievalPassed") is not True)
-                or len(m.get("Samples", [])) < 2):
+                or (retrieval and m.get("RetrievalPassed") is not True)
+                or len(m.get("Samples", [])) < repeats):
             raise InfrastructureError("Unstable or incomplete adaptive measurement.")
         if private:
             evidence = m.get("EffectiveProfile", {})
@@ -524,7 +546,7 @@ def adaptive_settings(args, model_digest):
                     raise InfrastructureError("Private speculative sample missing draft activity.")
             rate = sample.get("Rate")
             if (sample.get("Status") != "OK" or sample.get("DoneReason") not in ("stop", "length")
-                    or type(rate) not in (int, float) or not math.isfinite(rate) or rate < 10
+                    or type(rate) not in (int, float) or not math.isfinite(rate) or rate < minimum_rate
                     or sample.get("InputTokens", 0) < int(probe["InputTarget"] * 0.8)
                     or sample.get("OutputTokens", 0) < probe["OutputTarget"]):
                 raise InfrastructureError("Adaptive performance threshold not confirmed.")
@@ -537,6 +559,8 @@ def adaptive_settings(args, model_digest):
     # Fail closed for future knobs until exact replay is supported.
     allowed = {"Id", "Gpu", "Threads", "Context", "Batch", "Kind", "InputTarget",
                "OutputTarget", "Repeats", "Retrieval", "Thinking"}
+    if frontier:
+        allowed.add("PolicySha256")
     if private and "UseMMap" in winner and type(winner["UseMMap"]) is bool:
         allowed.add("UseMMap")
     if private and "DraftNumPredict" in winner and type(winner["DraftNumPredict"]) is int and winner["DraftNumPredict"] in (0, 2, 4, 8):
@@ -552,6 +576,8 @@ def adaptive_settings(args, model_digest):
         options["num_batch"] = batch
     provenance = {"protocol": "3.8", "admission_sha256": hashlib.sha256(raw).hexdigest(),
                   "qualified_context": quality_context, "ollama": data["ollama"]}
+    if frontier:
+        provenance["benchmark_policy_sha256"] = policy["PolicySha256"]
     if private:
         if "UseMMap" in winner:
             options["use_mmap"] = winner["UseMMap"]

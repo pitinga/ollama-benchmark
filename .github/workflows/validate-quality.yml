@@ -2,7 +2,7 @@ name: Validate functional coding benchmarks
 on:
   push:
     branches: [main, 'feature/**']
-    paths: ['quality/**', 'adaptive/PrivateBroker.ps1', 'adaptive/Functional.ps1', '.github/workflows/validate-quality.yml']
+    paths: ['quality/**', 'adaptive/PrivateBroker.ps1', 'adaptive/Functional.ps1', 'adaptive/Policy.ps1', 'adaptive/benchmark-policy.json', '.github/workflows/validate-quality.yml']
   pull_request:
     branches: [main]
     types: [ready_for_review]

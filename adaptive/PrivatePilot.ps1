@@ -8,6 +8,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
         [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate,[switch]$ScreenOnly,[switch]$Frontier)
+    $fp=if($Frontier){Get-AdaptiveFrontierPolicy}
     $privatePilotSession=$null
     $privatePilotSessionState=@{Session=$null;Restarts=0;GenerationRetries=0}
     $privatePilotError=$null
@@ -53,14 +54,14 @@ function Invoke-AdaptivePrivatePilotLocked {
             Invoke-AdaptiveOwnedServerRequest $privatePilotSessionState.Session $path $body $timeout $until $guard $wallBudget
         }
         $privatePilotHardware=Get-AdaptivePilotHardware
-        $catalog=Get-AdaptiveInstalledPilotCatalog $deadline -Request $privatePilotRequest
+        $catalog=Get-AdaptiveInstalledPilotCatalog $deadline -Request $privatePilotRequest -Frontier:$Frontier
         if (@($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Name -cne 'benchmark-model:latest' -or
             (ConvertTo-AdaptiveDigest $catalog.Candidates[0].Digest) -cne $digest -or
             $catalog.Candidates[0].Quantization -notin $allowed) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
         if ($QueueIdentity) {
             if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedQuantization -cnotin $allowed -or
                 $catalog.Candidates[0].Quantization -ine $ExpectedQuantization) {throw 'CATALOG: runtime quantization differs from reviewed candidate.'}
-            $reviewContext=if($Frontier){8192}else{2048}
+            $reviewContext=if($Frontier){$fp.MinimumContext}else{(Get-AdaptivePolicy).LegacyReviewContext}
             $actualEstimate=Get-AdaptiveContextBufferEstimate $catalog.Candidates[0] $reviewContext
             $reviewedEstimate=if($Frontier){Get-AdaptiveReviewedContextBufferEstimate $AutomaticReview $reviewContext}else{@{Bytes=$ReviewedContextBufferBytes}}
             if (!$actualEstimate -or !$reviewedEstimate -or $reviewedEstimate.Bytes -lt $actualEstimate.Bytes) {
@@ -77,11 +78,11 @@ function Invoke-AdaptivePrivatePilotLocked {
         })
         $source+=@([ordered]@{Name='private-entry';Hash=(Get-FileHash -LiteralPath (Join-Path $RepositoryRoot 'Invoke-Ollama-PrivatePilot.ps1') -Algorithm SHA256).Hash})
         $identity=[ordered]@{Protocol='3.8';Hardware=$privatePilotHardware;OllamaVersion=$privatePilotSession.Version;CatalogSha256=$catalogHash
-            SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy)
+            SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy -Frontier:$Frontier)
             RuntimeProfile=[ordered]@{Mode='PRIVATE_STAGED_MODEL_PILOT';ExecutableSha256=$privatePilotSession.ExecutableSha256;RequestedKvCache=$Cache
                 RequestedFlashAttention=$true;Backend='OBSERVED_ALLOCATION_ONLY';ProfileVerificationRequired=$true}
             ManifestDigest=$digest;ModelsDirectory=$privatePilotSession.ModelsDirectory;Mode='PRIVATE_STAGED_MODEL_PILOT'}
-        if ($Frontier){$identity.Methodology='FRONTIER_8K_64K_V1'}
+        if ($Frontier){$identity.Methodology=$fp.Methodology;$identity.PolicySha256=$fp.PolicySha256}
         if ($QueueIdentity) {$identity.QueueIdentity=$QueueIdentity}
         if ($q5Authorization){$identity.Q5AuthorizationSha256=$q5Authorization.Sha256}
         $privatePilotStore=New-AdaptiveCampaignStore $root $identity

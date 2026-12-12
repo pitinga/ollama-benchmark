@@ -1,29 +1,80 @@
 #requires -Version 7.2
 # Pure V3.8 policy. No API calls, filesystem mutation or historical migration.
+# Canonical current benchmark configuration. The raw file hash binds
+# PowerShell, Python, campaign and queue receipts to the same configuration.
+$script:AdaptiveBenchmarkPolicyPath=Join-Path $PSScriptRoot 'benchmark-policy.json'
+$script:AdaptiveBenchmarkPolicyHash=$null
+function Read-AdaptiveFrontierPolicy {
+    param([Parameter(Mandatory)][string]$Path)
+    $bytes=[IO.File]::ReadAllBytes($Path)
+    if(!$bytes.Length -or $bytes.Length -gt 16384){throw 'POLICY: invalid configuration size.'}
+    $raw=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+    $c=ConvertFrom-Json -InputObject $raw -AsHashtable -ErrorAction Stop
+    $keys=@('MinimumContext','TargetContext','MinimumTokensPerSecond','KvCaches','WeightQuantizations','DesiredWeight','TuningAlternatives','TtftDecisionEnabled','PromptFraction','OutputTokens','Repeats')
+    if($c -isnot [Collections.IDictionary] -or $c.Count -ne $keys.Count -or @($keys|Where-Object {$_ -cnotin @($c.Keys)}).Count){throw 'POLICY: unexpected configuration fields.'}
+    foreach($key in @('MinimumContext','TargetContext','TuningAlternatives','OutputTokens','Repeats')){
+        if($c[$key] -isnot [int] -and $c[$key] -isnot [long]){throw "POLICY: invalid integer $key."}
+    }
+    foreach($key in @('MinimumTokensPerSecond','PromptFraction')){
+        if(($c[$key] -isnot [int] -and $c[$key] -isnot [long] -and $c[$key] -isnot [double]) -or ![double]::IsFinite([double]$c[$key])){throw "POLICY: invalid number $key."}
+    }
+    if($c.MinimumContext -lt 8192 -or $c.TargetContext -gt 65536 -or $c.MinimumContext -ge $c.TargetContext -or
+        $c.MinimumTokensPerSecond -le 0 -or $c.TuningAlternatives -lt 1 -or $c.TuningAlternatives -gt 8 -or
+        $c.PromptFraction -lt 0.5 -or $c.PromptFraction -gt 0.8 -or $c.OutputTokens -lt 64 -or
+        $c.OutputTokens -gt ($c.MinimumContext*(1-$c.PromptFraction)-128) -or $c.Repeats -lt 2 -or $c.Repeats -gt 10 -or
+        $c.TtftDecisionEnabled -isnot [bool] -or $c.TtftDecisionEnabled){throw 'POLICY: unsupported or unsafe benchmark configuration.'}
+    # Supported ordered prefixes preserve the first-cache Q4 proof required
+    # for Q5 authorization. Extending supported algorithms needs engineering.
+    $supportedCaches=@('q4_0','q8_0')
+    $supportedWeights=@('Q2_K','Q3_K_M','Q4_K_M','Q5_K_M')
+    $caches=@($c.KvCaches);$weights=@($c.WeightQuantizations)
+    if($c.KvCaches -isnot [Collections.IList] -or $c.WeightQuantizations -isnot [Collections.IList] -or
+        !$caches.Count -or $caches.Count -gt $supportedCaches.Count -or !$weights.Count -or $weights.Count -gt $supportedWeights.Count -or
+        ($caches -join ',') -cne ($supportedCaches[0..($caches.Count-1)] -join ',') -or
+        ($weights -join ',') -cne ($supportedWeights[0..($weights.Count-1)] -join ',') -or
+        $c.DesiredWeight -cnotin $weights){throw 'POLICY: unsupported cache/weight order.'}
+    [ordered]@{Methodology='FRONTIER_POLICY_V2';PolicySha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        MinimumContext=[int]$c.MinimumContext;TargetContext=[int]$c.TargetContext;Contexts=@([int]$c.MinimumContext,[int]$c.TargetContext)
+        MinimumRate=[double]$c.MinimumTokensPerSecond;Caches=$caches;Weights=$weights
+        InitialWeight=$weights[0];InitialCache=$caches[0];TuningAlternatives=[int]$c.TuningAlternatives;TtftDecisionEnabled=$false
+        DesiredWeight=$c.DesiredWeight;TargetWeight=$weights[-1];TargetCache=$caches[-1]
+        PromptFraction=[double]$c.PromptFraction;OutputTokens=[int]$c.OutputTokens;Repeats=[int]$c.Repeats
+        PhaseA='FRONTIER_A';PhaseB='FRONTIER_B'}
+}
+function Get-AdaptiveFrontierPolicy {
+    $current=Read-AdaptiveFrontierPolicy $script:AdaptiveBenchmarkPolicyPath
+    if($script:AdaptiveBenchmarkPolicyHash -and $script:AdaptiveBenchmarkPolicyHash -cne $current.PolicySha256){throw 'POLICY: configuration changed during execution; start a new session.'}
+    $script:AdaptiveBenchmarkPolicyHash=$current.PolicySha256
+    $current
+}
+
 function Get-AdaptivePolicy {
+    param([switch]$Frontier)
+    $frontierPolicy=if($Frontier){Get-AdaptiveFrontierPolicy}
     [ordered]@{
         Protocol = '3.8'
         ReserveRamBytes = [long]1GB
         EmergencyRamBytes = [long](0.5GB)
         ModelDiskReserveBytes = [long]15GB
         ReportDiskReserveBytes = [long]5GB
-        PruneBelowTokensPerSecond = 5.0
-        QualityMinTokensPerSecond = 10.0
-        MinimumConfirmationSamples = 2
-        QuickOutputTokens = 64
+        PruneBelowTokensPerSecond = if($Frontier){$frontierPolicy.MinimumRate}else{5.0}
+        QualityMinTokensPerSecond = if($Frontier){$frontierPolicy.MinimumRate}else{10.0}
+        MinimumConfirmationSamples = if($Frontier){$frontierPolicy.Repeats}else{2}
+        QuickOutputTokens = if($Frontier){$frontierPolicy.OutputTokens}else{64}
         PerformanceWorkload = 'RAW_CODE_CONTINUATION_V1'
         GenerationWallBudgetMultiplier = 2.0
         GenerationWallBudgetGraceSec = 15.0
-        ContextSteps = @(2048,4096,8192,16384,32768,65536)
-        FunctionalMinContext = 16384
+        ContextSteps = if($Frontier){$frontierPolicy.Contexts}else{@(2048,4096,8192,16384,32768,65536)}
+        LegacyReviewContext = 2048 # immutable GGUF metadata receipt baseline
+        FunctionalMinContext = if($Frontier){$frontierPolicy.MinimumContext}else{16384}
         CompressionComparisonQuantizations = @('Q3_K_M','Q2_K')
         ReferenceWeightQuantization = 'Q4_K_M'
         ConditionalWeightQuantization = 'Q5_K_M'
-        AllowedWeightQuantizations = @('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M')
+        AllowedWeightQuantizations = if($Frontier){$frontierPolicy.Weights}else{@('Q4_K_M','Q3_K_M','Q2_K','Q5_K_M')}
         ConditionalWeightMarginBytes = [long]256MB
-        PreferredKvCache = 'q8_0'
-        AlternativeKvCache = 'q4_0'
-        RungTuningMaxAlternatives = 8
+        PreferredKvCache = if($Frontier){$frontierPolicy.TargetCache}else{'q8_0'}
+        AlternativeKvCache = if($Frontier){$frontierPolicy.InitialCache}else{'q4_0'}
+        RungTuningMaxAlternatives = if($Frontier){$frontierPolicy.TuningAlternatives}else{8}
         MarginalGainFraction = 0.02
         MarginalStagnationLimit = 2
         BelowFloorConfirmationMaxAlternatives = 2
@@ -314,11 +365,11 @@ function Get-AdaptiveRateDecision {
         [switch]$RepresentativeContext,
         [switch]$RetrievalPassed,
         [switch]$Stable,
-        [int]$ContextTokens = 0
+        [int]$ContextTokens = 0,[switch]$Frontier
     )
     # Samples must describe repeated measurements of an identical configuration.
     # Do not use incomplete or failed measurements as zero-rate observations.
-    $policy = Get-AdaptivePolicy
+    $policy = Get-AdaptivePolicy -Frontier:$Frontier
     $rates = @()
     foreach ($sample in $Samples) {
         if ($sample.Status -cne 'OK' -or $sample.OutputTokens -lt $policy.QuickOutputTokens) { continue }

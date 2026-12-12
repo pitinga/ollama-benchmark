@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import private_replay
+import benchmark_policy
 import run
 
 
@@ -68,11 +69,14 @@ class PrivateReplayTests(unittest.TestCase):
             for target in (8192, 65536):
                 data = self.admission()
                 q = data["qualification"]
-                q["Methodology"] = "FRONTIER_8K_64K_V1"
+                policy = benchmark_policy.load_policy()
+                q["Methodology"] = benchmark_policy.METHODOLOGY
+                q["PolicySha256"] = policy["PolicySha256"]
                 q["QualityContext"] = q["MaximumQualifiedContext"] = target
                 q["ContextResults"] = [q["ContextResults"][2]]
                 q["Probes"] = [q["Probes"][2]]
                 q["Measurements"] = [q["Measurements"][2]]
+                q["Probes"][0]["PolicySha256"] = policy["PolicySha256"]
                 if target == 65536:
                     from copy import deepcopy
                     probe = deepcopy(q["Probes"][0])
@@ -87,16 +91,65 @@ class PrivateReplayTests(unittest.TestCase):
                 q["QualitySettings"] = q["Probes"][-1]
                 replay = json.loads(data["replay_json"])
                 replay["Probe"] = q["QualitySettings"]
+                replay["PolicySha256"] = policy["PolicySha256"]
                 raw = json.dumps(replay, separators=(",", ":"))
                 data.update(replay_json=raw, replay_sha256=hashlib.sha256(raw.encode()).hexdigest())
                 path.write_text(json.dumps(data))
                 options, provenance = run.adaptive_settings(args, "a" * 64)
                 self.assertEqual(options["num_ctx"], target)
                 self.assertEqual(provenance["qualified_context"], target)
+                q["PolicySha256"] = "f" * 64
+                path.write_text(json.dumps(data))
+                with self.assertRaises(run.InfrastructureError):
+                    run.adaptive_settings(args, "a" * 64)
+                q["PolicySha256"] = policy["PolicySha256"]
                 q["Measurements"][-1]["Samples"][0]["Rate"] = 9.99
                 path.write_text(json.dumps(data))
                 with self.assertRaises(run.InfrastructureError):
                     run.adaptive_settings(args, "a" * 64)
+
+    def test_alternate_policy_propagates_to_replay(self):
+        from copy import deepcopy
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "policy.json"
+            fixture = json.loads(benchmark_policy.DEFAULT_PATH.read_text(encoding="utf-8"))
+            fixture.update(MinimumContext=16384, TargetContext=32768, MinimumTokensPerSecond=11)
+            policy_path.write_text(json.dumps(fixture), encoding="utf-8")
+            with mock.patch.object(benchmark_policy, "DEFAULT_PATH", policy_path):
+                policy = benchmark_policy.load_policy()
+                data = self.admission()
+                q = data["qualification"]
+                q["Methodology"] = benchmark_policy.METHODOLOGY
+                q["PolicySha256"] = policy["PolicySha256"]
+                original_probe = deepcopy(q["Probes"][-1])
+                original_measurement = deepcopy(q["Measurements"][-1])
+                q["Probes"], q["Measurements"], q["ContextResults"] = [], [], []
+                for ctx in (16384, 32768):
+                    probe = deepcopy(original_probe)
+                    probe.update(Id=f"context-{ctx}", Context=ctx, InputTarget=int(ctx * .65),
+                                 PolicySha256=policy["PolicySha256"])
+                    m = deepcopy(original_measurement)
+                    m.update(Id=probe["Id"], Context=ctx)
+                    for sample in m["Samples"]:
+                        sample.update(InputTokens=probe["InputTarget"], Rate=12)
+                    q["Probes"].append(probe)
+                    q["Measurements"].append(m)
+                    q["ContextResults"].append({"Context": ctx, "Outcome": "QUALIFIED", "BestSettings": probe})
+                q.update(QualityContext=32768, MaximumQualifiedContext=32768, QualitySettings=q["Probes"][-1])
+                replay = json.loads(data["replay_json"])
+                replay.update(Probe=q["QualitySettings"], PolicySha256=policy["PolicySha256"])
+                raw = json.dumps(replay, separators=(",", ":"))
+                data.update(replay_json=raw, replay_sha256=hashlib.sha256(raw.encode()).hexdigest())
+                path = Path(tmp) / "admission.json"
+                path.write_text(json.dumps(data), encoding="utf-8")
+                args = argparse.Namespace(adaptive_admission=path, model=q["Name"], private_broker=True)
+                options, provenance = run.adaptive_settings(args, q["Digest"])
+                self.assertEqual(options["num_ctx"], 32768)
+                self.assertEqual(provenance["benchmark_policy_sha256"], policy["PolicySha256"])
+                q["Measurements"][-1]["Samples"][0]["Rate"] = 10.5
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(run.InfrastructureError):
+                    run.adaptive_settings(args, q["Digest"])
 
     def test_speculative_replay_requires_effective_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
