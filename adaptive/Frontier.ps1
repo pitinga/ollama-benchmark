@@ -97,7 +97,7 @@ function Invoke-AdaptiveFrontierSearch {
     param([Parameter(Mandatory)][object[]]$Variants,
         [Parameter(Mandatory)][scriptblock]$MeasureProfile,
         [Parameter(Mandatory)][datetime]$DeadlineUtc,
-        [scriptblock]$Save={param($state)},[string[]]$PreviouslyAttemptedDigests=@())
+        [scriptblock]$Save={param($state)},[string[]]$PreviouslyAttemptedDigests=@(),$HistoricalCut)
     $p=Get-AdaptiveFrontierPolicy
     if(!$Variants.Count){throw 'FRONTIER: empty reviewed branch.'}
     $branch=[string]$Variants[0].BranchKey
@@ -129,9 +129,18 @@ function Invoke-AdaptiveFrontierSearch {
     }
     $survivors=[Collections.Generic.List[object]]::new()
     $cut=$null
+    if($HistoricalCut){
+        if($HistoricalCut.BranchKey -cne $branch -or $HistoricalCut.Digest -cnotmatch '^[a-f0-9]{64}$' -or
+            $HistoricalCut.Receipt -cnotmatch '^[a-f0-9]{64}$' -or $HistoricalCut.Queue -cnotmatch '^[a-f0-9]{64}$' -or
+            $HistoricalCut.HistorySha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            ![double]::IsFinite([double]$HistoricalCut.ParametersB) -or $HistoricalCut.ParametersB -le 0){throw 'FRONTIER: invalid historical cut locator.'}
+        $cut=$HistoricalCut
+    }
     foreach($size in $sizes){
-        if($cut -and !@($size.Variants.Values|Where-Object {$_.Digest -cin $PreviouslyAttemptedDigests}).Count){
-            $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Status='PRUNED_COMPARABLE_DESCENDANT';AncestorDigest=$cut.Digest;AncestorReceipt=$cut.Receipt})
+        if($cut -and $size.ParametersB -gt $cut.ParametersB -and !@($size.Variants.Values|Where-Object {$_.Digest -cin $PreviouslyAttemptedDigests}).Count){
+            $pruned=[ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Status='PRUNED_COMPARABLE_DESCENDANT';AncestorDigest=$cut.Digest;AncestorReceipt=$cut.Receipt}
+            if($cut.Queue){$pruned.AncestorQueue=$cut.Queue;$pruned.HistorySha256=$cut.HistorySha256}
+            $state.PhaseA+=@($pruned)
             $null=& $Save $state
             continue
         }
@@ -148,7 +157,7 @@ function Invoke-AdaptiveFrontierSearch {
         $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Digest=$variant.Digest;Status=$status;Receipt=$frontierProfile.Receipt})
         if($frontierProfile){$state.Profiles+=@($frontierProfile)}
         if($status -ceq 'PASS'){$survivors.Add($size)}
-        elseif($status -ceq 'BELOW_FLOOR'){$cut=@{Digest=$variant.Digest;Receipt=$frontierProfile.Receipt}}
+        elseif($status -ceq 'BELOW_FLOOR' -and (!$cut -or $size.ParametersB -lt $cut.ParametersB)){$cut=@{Digest=$variant.Digest;Receipt=$frontierProfile.Receipt;ParametersB=$size.ParametersB}}
         elseif($status -cne 'NOT_QUALIFIED'){$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
         $null=& $Save $state
     }

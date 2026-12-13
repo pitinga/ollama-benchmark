@@ -92,3 +92,17 @@ $failed=$false;$variants[-1].BranchVerified=$false
 try{Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5))|Out-Null}catch{$failed=$true}
 Assert-Equal $failed $true 'no unreviewed branch proof'
 Write-Host 'Frontier A/B/C scheduling, precision, context, and finalist tests passed.'
+
+# Historical cut never removes equal/smaller sizes or previously attempted digests.
+$script:events.Clear()
+$variants[-1].BranchVerified=$true
+$history=@{BranchKey=$variants[0].BranchKey;ParametersB=1.5;Digest=('a'*64);Receipt=('b'*64);Queue=('c'*64);HistorySha256=('d'*64)}
+$attemptedDigest=(@($variants|Where-Object {$_.ParametersB -eq 7 -and $_.Quantization -ceq 'Q2_K'}))[0].Digest
+$cross=Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5)) -HistoricalCut $history -PreviouslyAttemptedDigests @($attemptedDigest)
+Assert-Equal ($cross.PhaseA.Status -join ',') 'PASS,PASS,PASS,PRUNED_COMPARABLE_DESCENDANT,PRUNED_COMPARABLE_DESCENDANT' 'historical cut preserves equal and attempted sizes'
+Assert-Equal $cross.PhaseA[3].AncestorQueue $history.Queue 'historical queue locator retained'
+Assert-Equal $cross.PhaseA[3].HistorySha256 $history.HistorySha256 'historical immutable locator retained'
+$history.BranchKey='other'
+$failed=$false
+try{Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5)) -HistoricalCut $history|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'historical proof cannot cross branch'
