@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "source_commit": "978aaeb0e72a4d5bc3a241971df15859a60b652d",
+  "archives": [
+    {
+      "name": "powershell-7.6.10-linux-x64.tar.gz",
+      "size_bytes": 73423947,
+      "sha256": "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d",
+      "verification": "GitHub release SHA-256"
+    },
+    {
+      "name": "PSScriptAnalyzer.1.24.0.nupkg",
+      "size_bytes": 14619371,
+      "sha256": "e86c97d44bb1bc8a1de35e753b85ea1d938f6f9f881639a181507e079bca4556",
+      "release_id": 206396400,
+      "asset_id": 238362530,
+      "publisher_digest_verified": false,
+      "verification": "official GitHub release size and nuspec identity; observed SHA-256 only"
+    }
+  ]
+}
