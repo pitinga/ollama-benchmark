@@ -1,9 +1,13 @@
 # Project handoff — Ollama Benchmark
 
-**Last updated:** 2026-12-12  
+**Last updated:** 2026-12-13  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current integration branch:** `feature/v3.8-adaptive` — [draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3), `main` currently `f6b2d35` (unrelated ROADMAP.md change since e4573b3); owner directs all PR #3 changes to `feature/v3.8-adaptive` only. Old work ref was identical at 812566d; deletion is authorized but not supported by current connector. Do not write to it or recreate it.
 **Latest validated hosted implementation:** `cac89a858c1b1085e85e5c49b72d0f04f2306324` passed all three applicable workflows (CAT-01 observed inventory acceptance; see checkpoint below); `69bdb7b175fa26f4a09c834da05cc3de8b1ec988` passed both applicable workflows; `d3b80a92f5801f94cd72e3d95ad6dbccd467b0fb` passed both applicable workflows; `65c3d2368a0224d75881a3fca61ab37bdb00d325` passed both applicable workflows; `53b5082fd1aff291f767f4384822fd14224da6f1` passed all three workflows; `fbd59b7` originally completed Phase 4 in hosted scope. See evidence below; physical validation and remaining CAT acceptance are open.
+
+## V3.8 — fifth consolidated candidate review (2026-12-13)
+
+Detached candidate [b553070de2153e78181ba91f07e645b424d1b839](https://github.com/pitinga/ollama-benchmark/commit/b553070de2153e78181ba91f07e645b424d1b839), tree f07def1380a8d0e12ee73af88de200d7669b4deb, parent f13ee6d. Current frontier now persists terminal Phase-A below-floor evidence and reopens exact historical queue, catalog, review and profile before using it in a compatible batch. Restrict to independently comparable hashed branches, strictly larger sizes, no prior attempts; keep exact history locator in pruning receipt. No quality score, deletion or Q5 authority inherited. Added pure scheduling regression definitions; persistence and replay integration fixtures, Q5 regression, remaining SWE controls and warnings still require work. No tests or CI dispatched, no integration/release. Continue from exact SHA, preserve branch docs.
 
 ## V3.8 — fourth consolidated candidate review (2026-12-12)
 
