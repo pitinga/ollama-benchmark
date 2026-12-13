@@ -135,10 +135,10 @@ function Get-AdaptiveFrontierBatchProgress {
     $finalists=@(foreach($branchResult in $BranchStates){foreach($finalist in @($branchResult.Finalists)){if($finalist){$finalist}}})
     $completeFinalists=0
     foreach($finalist in $finalists){
-        $matches=@($QualityRows|Where-Object {$_.Digest -ceq $finalist.Digest -and $_.Cache -ceq $finalist.Cache -and
+        $qualityMatches=@($QualityRows|Where-Object {$_.Digest -ceq $finalist.Digest -and $_.Cache -ceq $finalist.Cache -and
             $_.Context -eq $finalist.Context -and $_.Receipt -ceq $finalist.Receipt})
-        if($matches.Count -eq 1 -and $matches[0].Quality.FunctionalComplete -eq $true -and
-            $matches[0].Quality.Functional.Complete -eq $true -and $matches[0].Quality.Retrieval.Status -cin @('PASSED','FAILED')){$completeFinalists++}
+        if($qualityMatches.Count -eq 1 -and $qualityMatches[0].Quality.FunctionalComplete -eq $true -and
+            $qualityMatches[0].Quality.Functional.Complete -eq $true -and $qualityMatches[0].Quality.Retrieval.Status -cin @('PASSED','FAILED')){$completeFinalists++}
     }
     $qualityComplete=($performanceComplete -and $finalists.Count -gt 0 -and $completeFinalists -eq $finalists.Count)
     [ordered]@{Scope='PLANNED_REVIEWED_FRONTIER_BATCH';PlannedBranches=$planned.Count;ObservedBranches=$states.Count;BlockedComparisons=$blocked.Count
