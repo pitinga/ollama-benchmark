@@ -136,6 +136,24 @@ function Get-AdaptivePrivateQueueProfileEvidence {
     }
     $data
 }
+function Get-AdaptiveFrontierReceipt {
+    param([string]$Root,[string]$QueueIdentity,$Variant,$Reference,[ValidateSet('A','B')][string]$Phase)
+    $fp=Get-AdaptiveFrontierPolicy
+    $data=Get-AdaptivePrivateQueueProfileEvidence $Root $Reference $Variant.Digest $QueueIdentity
+    $expected=if($Phase -ceq 'A'){$fp.PhaseA}else{$fp.PhaseB}
+    $identity=Read-AdaptiveStageJson (Join-Path $Root "$($Reference.Campaign)/identity.json")
+    if($identity.Methodology -cne $fp.Methodology -or $identity.PolicySha256 -cne $fp.PolicySha256 -or $data.PolicySha256 -cne $fp.PolicySha256 -or $data.EvaluationStage -cne $expected -or
+        @($data.Qualifications).Count -gt 1 -or ($Phase -ceq 'A' -and ($Reference.Cache -cne $fp.InitialCache -or $Variant.Quantization -cne $fp.InitialWeight))){
+        throw 'FRONTIER: saved profile stage mismatch.'
+    }
+    if(!@($data.Qualifications).Count){return}
+    $decision=Get-AdaptiveFrontierProfileDecision $Variant $Reference.Cache $data.Qualifications[0] -ScreenOnly:($Phase -ceq 'A')
+    [ordered]@{Digest=$Variant.Digest;Cache=$Reference.Cache;EvidenceSha256=$Reference.SummarySha256
+        Qualification=$data.Qualifications[0];Decision=$decision;Reference=$Reference
+        Terminal=($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
+            $decision.StatusMinimum -cin @('PASS','BELOW_FLOOR','NOT_QUALIFIED','RESOURCE_INELIGIBLE') -and
+            ($Phase -ceq 'A' -or $decision.StatusTarget -cin @('PASS','BELOW_FLOOR','NOT_ELIGIBLE','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')))}
+}
 # Cache references are dictionaries in production and on JSON resume.
 # Never resolve their keys via Group-Object property adapters.
 function Assert-AdaptiveUniqueCacheEvidence {

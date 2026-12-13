@@ -58,3 +58,12 @@ $scopeFixture.ExecutableSha256='7'*64
 Assert-FrontierQueue ((Get-AdaptivePrivateBranchHistoryScope $scopeFixture) -cne $firstScope) $true 'changed executable invalidates inherited history'
 $scopeFixture.PolicySha256='8'*64
 Assert-FrontierQueue ($null -eq (Get-AdaptivePrivateBranchHistoryScope $scopeFixture)) $true 'incompatible benchmark policy cannot inherit history'
+
+# A proven physical RAM deficit is terminal admission evidence, never a speed cut.
+$physicalNodes=@((New-QueueFixture 1 'Q2_K' 11),(New-QueueFixture 7 'Q2_K' 12))
+$physical={param($node,$until) @{Status='HARDWARE_INELIGIBLE';RequiredRamBytes=9GB;TotalRamBytes=8GB}}
+Invoke-AdaptiveFrontierQueue 'unused' ('a'*64) $physicalNodes ([datetime]::UtcNow.AddMinutes(5)) $physical {throw 'ineligible model reached inference'} $save {throw 'unexpected quality'} {throw 'unexpected Q5'}
+Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA[0].Status -ceq 'RESOURCE_INELIGIBLE' -and $_.Completed -and !$_.Finalists.Count}).Count 2 'permanent physical deficit completes candidate without inference'
+Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA.Status -contains 'PRUNED_COMPARABLE_DESCENDANT'}).Count 0 'RAM deficit is not speed pruning'
+$frontierAdapter=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../adaptive/FrontierQueue.ps1') -Raw
+if($frontierAdapter -match '\$n\.FrontierFinalist' -or $frontierAdapter -match '(?m)^function Get-AdaptiveFrontierReceipt'){throw 'Frontier dependency/state boundary regression.'}

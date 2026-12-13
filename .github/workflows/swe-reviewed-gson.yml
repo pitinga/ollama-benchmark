@@ -3,9 +3,7 @@ on:
   push:
     branches: [main]
     paths: ['quality/swe_reviewed_gson.py', 'quality/swe_dayjs.py', 'quality/swe_pytest.py', 'quality/swe_worker.py', 'quality/swe.py', 'quality/swe_results.py', 'quality/swe_recipe_runner.py', 'quality/swe-recipe-tests.sh', 'quality/verify_swe.py', 'quality/run.py', 'quality/swe_catalog.py', 'quality/swe_plan.py', 'quality/data/swe-image-inventory-2026-12-07.json', '.github/workflows/swe-reviewed-gson.yml']
-  pull_request:
-    branches: [main, develop]
-    types: [ready_for_review]
+  # Specialist CI is dispatched explicitly on the reviewed feature SHA.
   workflow_dispatch:
     inputs:
       case:

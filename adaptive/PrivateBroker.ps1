@@ -251,9 +251,200 @@ function Get-AdaptivePrivateFunctionalResult {
 }
 function Get-AdaptivePrivateEvaluatorSourceHash {
     param([string]$RepositoryRoot)
-    $files=@('run.py','private_replay.py','prepare.py','worker.py','worker.js','adaptive_policy.py','exercise.py','exercise_worker.py',
-        'godot.py','godot_worker.py','godot_upstream.json','godot_mobile.json','gradle_fixtures.py','gradle_worker.py','gradle_fixtures.json',
-        'TestKitHarness.java','swe.py','swe_catalog.py','swe_worker.py','verify_swe.py','swe_recipe_runner.py','swe_results.py','swe-recipe-tests.sh')
+    $manifest=Read-AdaptiveStageJson (Assert-AdaptiveStagePath (Join-Path $RepositoryRoot 'quality/evaluator-sources.json'))
+    $files=@($manifest.files)
+    if($manifest.schema -ne 1 -or !$files.Count -or $files.Count -gt 256 -or @($files|Where-Object {$_ -isnot [string] -or $_ -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}@(foreach($name in $files){
+        $path=Assert-AdaptiveStagePath (Join-Path $RepositoryRoot "quality/$name")
+        [ordered]@{Name=$name;Sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+    })
+    Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $records)
+}
+function Get-AdaptivePrivateFunctionalCompletion {
+    param($Plan,$Admission,$Candidate,[string]$TaskBundle,[string]$RepositoryRoot)
+    if (!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return}
+    $bundle=Assert-AdaptiveStagePath $TaskBundle
+    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
+    $out=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional/$($Admission.AdmissionSha256)") -MayNotExist
+    $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($bundleHash,$sourceHash))
+    $path=Assert-AdaptiveStagePath (Join-Path $out "completed-$key.json") -MayNotExist
+    if (![IO.File]::Exists($path)){return}
+    $marker=Read-AdaptiveStageJson $path
+    if ($marker.Schema -ne 1 -or $marker.ReplaySha256 -cne $Plan.ReplaySha256 -or
+        $marker.AdmissionSha256 -cne $Admission.AdmissionSha256 -or $marker.BundleFileSha256 -cne $bundleHash -or
+        $marker.EvaluatorSourceSha256 -cne $sourceHash -or $marker.Receipt -cnotmatch '^invocation-[a-f0-9]{32}\.json$' -or
+        $marker.ReceiptSha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'BROKER: invalid completion marker.'}
+    $receipt=Assert-AdaptiveStagePath (Join-Path $out $marker.Receipt)
+    if ((Get-FileHash -LiteralPath $receipt -Algorithm SHA256).Hash -ine $marker.ReceiptSha256){throw 'BROKER: completed receipt changed.'}
+    $result=Get-AdaptivePrivateFunctionalResult $out $receipt $Plan $Admission $Candidate 0
+    if ($result.Status -cne 'FUNCTIONAL_POLICY_FINISHED'){throw 'BROKER: completion marker is not terminal.'}
+    $result.CompletionMarkerSha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $result.BundleFileSha256=$bundleHash
+    $result.Reused=$true
+    $result
+}
+function Write-AdaptivePrivateFunctionalCompletion {
+    param([string]$OutputDirectory,[string]$ReceiptPath,$Plan,$Admission,[string]$BundleFileSha256,[string]$EvaluatorSourceSha256)
+    $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($BundleFileSha256,$EvaluatorSourceSha256))
+    $path=Assert-AdaptiveStagePath (Join-Path $OutputDirectory "completed-$key.json") -MayNotExist
+    $bytes=Get-AdaptiveJsonBytes ([ordered]@{Schema=1;ReplaySha256=$Plan.ReplaySha256;AdmissionSha256=$Admission.AdmissionSha256
+        BundleFileSha256=$BundleFileSha256;EvaluatorSourceSha256=$EvaluatorSourceSha256
+        Receipt=[IO.Path]::GetFileName($ReceiptPath);ReceiptSha256=(Get-FileHash -LiteralPath $ReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()})
+    if ([IO.File]::Exists($path)){throw 'BROKER: completion marker already exists; reuse before launching.'}
+    Write-AdaptiveAtomicBytes $path $bytes
+    (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+function Invoke-AdaptivePrivateDockerQuery {
+    param([string]$Executable,[string[]]$Arguments)
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$Executable;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    foreach($arg in $Arguments){$info.ArgumentList.Add($arg)}
+    $p=[Diagnostics.Process]::Start($info)
+    try{
+        $stdout=$p.StandardOutput.ReadToEndAsync();$stderr=$p.StandardError.ReadToEndAsync()
+        if(!$p.WaitForExit(10000)){
+            $p.Kill($true);$null=$p.WaitForExit(2000)
+            throw 'BROKER: Docker ownership query timed out.'
+        }
+        if(!$stdout.Wait(1000) -or !$stderr.Wait(1000) -or $p.ExitCode -ne 0){throw 'BROKER: Docker ownership query failed.'}
+        $value=$stdout.GetAwaiter().GetResult().Trim()
+        if($value.Length -gt 64KB){throw 'BROKER: Docker ownership response exceeds budget.'}
+        $value
+    }finally{
+        if(!$p.HasExited){$p.Kill($true)}
+        $p.Dispose()
+    }
+}
+function Get-AdaptivePrivateDockerOwnership {
+    param([string]$Executable,[string]$Token,[scriptblock]$Query={param($exe,$arguments) Invoke-AdaptivePrivateDockerQuery $exe $arguments})
+    if($Token -cnotmatch '^[a-f0-9]{32}$'){throw 'BROKER: invalid sandbox owner token.'}
+    $engine=& $Query $Executable @('info','--format','{{.ID}}|{{.OSType}}')
+    if($engine -isnot [string] -or $engine -cnotmatch '^[A-Za-z0-9:_-]{6,128}\|linux$'){throw 'BROKER: Linux Docker engine identity required.'}
+    $raw=& $Query $Executable @('ps','-aq','--no-trunc','--filter',"label=ollama-benchmark.functional-session=$Token")
+    $ids=@()
+    if($raw){
+        if($raw -isnot [string]){throw 'BROKER: invalid Docker ownership listing.'}
+        $ids=@($raw -split '\r?\n')
+        if($ids.Count -gt 128 -or @($ids|Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -or
+            @($ids|Sort-Object -Unique).Count -ne $ids.Count){throw 'BROKER: invalid Docker container identity.'}
+    }
+    [ordered]@{Engine=$engine;Containers=$ids}
+}
+function Set-AdaptivePrivateFunctionalOwnership {
+    param([string]$Directory,[string]$Campaign,[string]$Token,[string]$Engine,[string]$State)
+    if($Campaign -cnotmatch '^[a-f0-9]{64}$' -or $Token -cnotmatch '^[a-f0-9]{32}$' -or
+        $Engine -cnotmatch '^[A-Za-z0-9:_-]{6,128}\|linux$' -or $State -cnotin @('OWNED_INTENT','CLEARED')){throw 'BROKER: invalid functional ownership.'}
+    $path=Assert-AdaptiveStagePath (Join-Path $Directory 'functional-ownership.json') -MayNotExist
+    if([IO.File]::Exists($path)){
+        $previous=Read-AdaptiveStageJson $path
+        if($previous.Schema -ne 1 -or $previous.Campaign -cne $Campaign){throw 'BROKER: invalid functional ownership journal.'}
+        if($State -ceq 'OWNED_INTENT' -and $previous.State -cne 'CLEARED'){throw 'BROKER: unresolved functional ownership.'}
+        if($State -ceq 'CLEARED' -and ($previous.State -cne 'OWNED_INTENT' -or $previous.Token -cne $Token -or $previous.Engine -cne $Engine)){throw 'BROKER: functional ownership changed.'}
+    }elseif($State -ceq 'CLEARED'){throw 'BROKER: functional ownership intent missing.'}
+    $record=[ordered]@{Schema=1;Campaign=$Campaign;Token=$Token;Engine=$Engine;State=$State;Utc=[datetime]::UtcNow.ToString('o')}
+    Write-AdaptiveAtomicBytes $path (Get-AdaptiveJsonBytes $record) -Replace
+}
+function Invoke-AdaptivePrivateFunctionalChild {
+    param([string]$Python,[string]$RepositoryRoot,[string]$TaskBundle,$Plan,$Admission,$Candidate,$Probe,[datetime]$DeadlineUtc,
+        [scriptblock]$Request,[scriptblock]$Admit,[scriptblock]$Journal,[scriptblock]$ProfileStart,[scriptblock]$ProfileVerify,
+        [bool]$ThinkingSupported,[scriptblock]$FreeBytes={Get-AdaptivePhysicalFreeBytes})
+    $remaining=($DeadlineUtc-[datetime]::UtcNow).TotalSeconds
+    if ($remaining -lt 180){return @{Status='FUNCTIONAL_TIME_DEFERRED';Complete=$false}}
+    if (!$TaskBundle -or ![IO.File]::Exists($TaskBundle)){return @{Status='FUNCTIONAL_TASK_BUNDLE_REQUIRED';Complete=$false}}
+    $bundle=Assert-AdaptiveStagePath $TaskBundle
+    $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot
+    $prior=Get-AdaptivePrivateFunctionalCompletion $Plan $Admission $Candidate $TaskBundle $RepositoryRoot
+    if ($prior){return $prior}
+    $exe=Get-Command $Python -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
+    if (!$exe){return @{Status='FUNCTIONAL_PYTHON_REQUIRED';Complete=$false}}
+    $exePath=Assert-AdaptiveStagePath $exe.Source
+    $admissionPath=Assert-AdaptiveStagePath (Join-Path $Plan.Directory $Admission.File)
+    if ((Get-FileHash -LiteralPath $admissionPath -Algorithm SHA256).Hash -ine $Admission.AdmissionSha256){throw 'BROKER: changed admission.'}
+    $out=Assert-AdaptiveStagePath (Join-Path $Plan.Directory "private-functional/$($Admission.AdmissionSha256)") -MayNotExist
+    $null=[IO.Directory]::CreateDirectory($out)
+    $token=[guid]::NewGuid().ToString('N')
+    $receiptPath=Join-Path $out ("invocation-"+$token+".json")
+    $dockerExe=Get-Command docker -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
+    if(!$dockerExe){return @{Status='FUNCTIONAL_DOCKER_REQUIRED';Complete=$false}}
+    $dockerPath=Assert-AdaptiveStagePath $dockerExe.Source
+    $engine=Get-AdaptivePrivateDockerOwnership $dockerPath $token
+    if($engine.Containers.Count){throw 'BROKER: new functional token already has containers.'}
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$exePath;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true
+    # stderr inherited; stdout carries protocol frames only.
+    $info.StandardInputEncoding=[Text.UTF8Encoding]::new($false)
+    $info.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
+    $info.Environment['PYTHONUTF8']='1'
+    foreach($key in @($info.Environment.Keys)){if($key -match '(?i)^OLLAMA_'){$null=$info.Environment.Remove($key)}}
+    $hours=([math]::Min(12,($remaining-90)/3600)).ToString('R',[cultureinfo]::InvariantCulture)
+    foreach($arg in @('-u',(Join-Path $RepositoryRoot 'quality/run.py'),'--model',$Candidate.Name,'--adaptive-admission',$admissionPath,
+        '--private-broker','--private-result',$receiptPath,'--private-deadline-epoch',([DateTimeOffset]::new($DeadlineUtc.ToUniversalTime()).ToUnixTimeSeconds().ToString([cultureinfo]::InvariantCulture)),'--tasks',$bundle,'--output',$out,'--limit','15','--hours',$hours)){$info.ArgumentList.Add($arg)}
+    Initialize-AdaptiveOwnedJob
+    $job=[AdaptiveBenchmark.OwnedJob]::new();$process=$null;$assigned=$false
+    $state=New-AdaptivePrivateBrokerState
+    $guard={
+        if ($DeadlineUtc -le [datetime]::UtcNow){throw 'BROKER: deadline.'}
+        if ([long](& $FreeBytes) -lt (Get-AdaptivePolicy).EmergencyRamBytes){throw 'BROKER: emergency RAM while waiting for evaluator.'}
+    }
+    try {
+        # Docker's daemon is outside the Windows process job. Persist
+        # ownership before any possible create, and retain it if the
+        # Python process is killed before proving container cleanup.
+        Set-AdaptivePrivateFunctionalOwnership $Plan.Directory $Plan.Replay.Campaign $token $engine.Engine 'OWNED_INTENT'
+        $process=[Diagnostics.Process]::Start($info)
+        # Child issues /api/ps before any Docker operation; no reply until
+        # assigned to its own kill-on-close job.
+        $job.Assign($process);$assigned=$true
+        while($true) {
+            $frame=Read-AdaptivePrivateBrokerFrame $process.StandardOutput $DeadlineUtc $guard
+            if ($null -eq $frame){break}
+            $data=Invoke-AdaptivePrivateBrokerFrame $frame $state $Candidate $Probe $Plan.Replay.Cache $DeadlineUtc $Request $Admit $Journal $ProfileStart $ProfileVerify $ThinkingSupported -FreeBytes $FreeBytes
+            $response=ConvertTo-Json -InputObject @{schema=1;id=$frame.id;ok=$true;data=$data} -Depth 32 -Compress
+            if ([Text.Encoding]::UTF8.GetByteCount($response) -ge 8MB){throw 'BROKER: response too large.'}
+            $write=$process.StandardInput.WriteLineAsync($response)
+            while(!$write.IsCompleted){& $guard;Start-Sleep -Milliseconds 100}
+            $write.GetAwaiter().GetResult()
+            $flush=$process.StandardInput.FlushAsync()
+            while(!$flush.IsCompleted){& $guard;Start-Sleep -Milliseconds 100}
+            $flush.GetAwaiter().GetResult()
+        }
+        if (!$process.WaitForExit(5000) -or $state.Owned){throw 'BROKER: evaluator did not exit idle.'}
+        $exitUntil=[datetime]::UtcNow.AddSeconds(5)
+        while($job.ActiveCount() -gt 0 -and [datetime]::UtcNow -lt $exitUntil){Start-Sleep -Milliseconds 100}
+        if ($job.ActiveCount() -ne 0){throw 'BROKER: evaluator descendants remain.'}
+        $after=Get-AdaptivePrivateDockerOwnership $dockerPath $token
+        if($after.Engine -cne $engine.Engine -or $after.Containers.Count){throw 'BROKER: Docker ownership not cleared; explicit review required.'}
+        Set-AdaptivePrivateFunctionalOwnership $Plan.Directory $Plan.Replay.Campaign $token $engine.Engine 'CLEARED'
+        $cleanupUntil=[datetime]::UtcNow.AddSeconds(10)
+        if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 5 $cleanupUntil $null) $Candidate) {throw 'BROKER: unexpected runner after child exit.'}
+        if ([long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes){throw 'BROKER: RAM recovery not confirmed after evaluator.'}
+        $code=$process.ExitCode
+        if ($code -notin @(0,2)) {return @{Status='FUNCTIONAL_INFRASTRUCTURE_STOP';Complete=$false;ExitCode=$code}}
+        if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ine $bundleHash){throw 'BROKER: task bundle changed during execution.'}
+        $result=Get-AdaptivePrivateFunctionalResult $out $receiptPath $Plan $Admission $Candidate $code
+        if ((Get-AdaptivePrivateEvaluatorSourceHash $RepositoryRoot) -cne $sourceHash){throw 'BROKER: evaluator source changed during execution.'}
+        if ($code -eq 0){
+            $result.CompletionMarkerSha256=Write-AdaptivePrivateFunctionalCompletion $out $receiptPath $Plan $Admission $bundleHash $sourceHash
+            $result.BundleFileSha256=$bundleHash
+        }
+        $result.GeneratedThisSession=$state.Generated;$result.BatchesThisSession=$state.Batches
+        $result
+    } finally {
+        # No further inference after failure. Enclosing owner stops Ollama;
+        # an unresolved runner intent intentionally requires explicit review.
+        if ($process -and !$assigned -and !$process.HasExited){$process.Kill()}
+        $job.Dispose()
+        if ($process){$process.Dispose()}
+        if ($state.Owned){
+            $null=& $Journal 'REVIEW_REQUIRED' $Candidate $Probe
+            throw 'BROKER: outstanding runner intent; enclosing server must stop and explicit review is required.'
+        }
+    }
+}
+ -or $_ -match '\.\.'}).Count -or @($files|Sort-Object -Unique).Count -ne $files.Count -or @('run.py','benchmark_policy.py','evaluator-sources.json'|Where-Object {$_ -cnotin $files}).Count){throw 'BROKER: invalid evaluator source inventory.'}
     $records=@(foreach($name in $files){
         $path=Assert-AdaptiveStagePath (Join-Path $RepositoryRoot "quality/$name")
         [ordered]@{Name=$name;Sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}

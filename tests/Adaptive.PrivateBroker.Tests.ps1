@@ -86,6 +86,12 @@ try{
     $bundleHash=(Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
     $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
     $sourceHash=Get-AdaptivePrivateEvaluatorSourceHash $repo
+    $sourceFixture=Join-Path $root 'source-fixture';$fixtureQuality=Join-Path $sourceFixture 'quality';$null=[IO.Directory]::CreateDirectory($fixtureQuality)
+    $sourceManifest=Read-AdaptiveStageJson (Join-Path $repo 'quality/evaluator-sources.json')
+    foreach($sourceName in $sourceManifest.files){Copy-Item -LiteralPath (Join-Path $repo "quality/$sourceName") -Destination $fixtureQuality}
+    Assert-Equal (Get-AdaptivePrivateEvaluatorSourceHash $sourceFixture) $sourceHash 'identical evaluator inventory'
+    [IO.File]::AppendAllText((Join-Path $fixtureQuality 'benchmark_policy.py'),"`n# validator revision fixture`n")
+    Assert-Equal ((Get-AdaptivePrivateEvaluatorSourceHash $sourceFixture) -cne $sourceHash) $true 'validator change invalidates functional identity'
     $plan.Directory=Join-Path $root 'campaign'
     $out=Join-Path $plan.Directory "private-functional/$($admission.AdmissionSha256)"
     $null=[IO.Directory]::CreateDirectory($out)

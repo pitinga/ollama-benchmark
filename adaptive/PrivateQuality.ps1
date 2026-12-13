@@ -1,11 +1,11 @@
 #requires -Version 7.2
-# Controlled 16K replay for the lexical cohort. No host execution of
+# Controlled replay at the verified quality context for the lexical cohort. No host execution of
 # generated answers and no functional score implied by lexical checks.
 function Get-AdaptivePrivateQualityPlan {
-    param([string]$Root,$Node,[string]$QueueIdentity)
+    param([string]$Root,$Node,[string]$QueueIdentity,$FinalistEvidence)
     $fp=Get-AdaptiveFrontierPolicy
-    if($Node.FrontierFinalist){
-        $winner=$Node.FrontierFinalist
+    if($FinalistEvidence){
+        $winner=$FinalistEvidence
     }else{
         if ((Get-AdaptivePrivateQueueOutcome $Root $Node $QueueIdentity) -cne 'QUALITY_PENDING') {return}
         $comparison=Get-AdaptivePrivateQueueComparison $Root $Node $QueueIdentity
@@ -16,10 +16,10 @@ function Get-AdaptivePrivateQualityPlan {
     if ($winningProfile.Count -ne 1) {throw 'QUALITY: ambiguous winning profile.'}
     $data=Get-AdaptivePrivateQueueProfileEvidence $Root $winningProfile[0] $Node.Digest $QueueIdentity
     $qualification=$data.Qualifications[0]
-    if($Node.FrontierFinalist -and ($data.EvaluationStage -cne $fp.PhaseB -or $data.PolicySha256 -cne $fp.PolicySha256 -or $qualification.Methodology -cne $fp.Methodology -or $qualification.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: legacy frontier receipt.'}
+    if($FinalistEvidence -and ($data.EvaluationStage -cne $fp.PhaseB -or $data.PolicySha256 -cne $fp.PolicySha256 -or $qualification.Methodology -cne $fp.Methodology -or $qualification.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: legacy frontier receipt.'}
     $directory=Join-Path $Root $winner.Campaign
     $identity=Read-AdaptiveStageJson (Join-Path $directory 'identity.json')
-    if($Node.FrontierFinalist -and ($identity.Methodology -cne $fp.Methodology -or $identity.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: campaign policy mismatch.'}
+    if($FinalistEvidence -and ($identity.Methodology -cne $fp.Methodology -or $identity.PolicySha256 -cne $fp.PolicySha256)){throw 'QUALITY: campaign policy mismatch.'}
     if (!(Get-AdaptiveFunctionalAdmission $qualification $identity.OllamaVersion)) {throw 'QUALITY: missing sequential admission.'}
     # Verify every preceding rung, not merely the winning 16K summary.
     $requiredRungs=if($qualification.Methodology -ceq $fp.Methodology){@($qualification.ContextResults|Where-Object {$_.Context -le $qualification.QualityContext})}else{@($qualification.ContextResults|Select-Object -First 4)}
@@ -39,7 +39,7 @@ function Get-AdaptivePrivateQualityPlan {
     $replay=[ordered]@{Schema=1;Protocol='3.8';Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Cache=$winner.Cache
         Campaign=$winner.Campaign;PerformanceSha256=$winner.SummarySha256;Probe=$winner.Probe
         FixtureSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveReviewCases)))}
-    if($Node.FrontierFinalist){$replay.PolicySha256=$fp.PolicySha256}
+    if($FinalistEvidence){$replay.PolicySha256=$fp.PolicySha256}
     [ordered]@{Replay=$replay;ReplaySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replay));Identity=$identity
         Qualification=$qualification;Performance=$data;Directory=$directory}
 }
@@ -132,8 +132,8 @@ function Get-AdaptivePrivateQualityCompletion {
 function Invoke-AdaptivePrivateHeuristicReplayLocked {
     param([string]$Root,$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
         [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435,
-        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot,$ConditionalQ5)
-    $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity
+        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot,$ConditionalQ5,$FinalistEvidence)
+    $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity -FinalistEvidence $FinalistEvidence
     if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
     $q5Authorization=$null
     if ($Node.Quantization -ceq 'Q5_K_M'){
@@ -170,7 +170,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
             throw 'QUALITY: runtime hardware or binary differs from qualification.'
         }
         $privateQualityRequest={param($path,$body,$timeout,$until,$guard,$wallBudget=0) Invoke-AdaptiveOwnedServerRequest $session $path $body $timeout $until $guard $wallBudget}
-        $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest -Frontier:([bool]$Node.FrontierFinalist)
+        $catalog=Get-AdaptiveInstalledPilotCatalog $DeadlineUtc -Request $privateQualityRequest -Frontier:([bool]$FinalistEvidence)
         if ($q5Authorization){$catalog.Candidates[0].Status='PENDING'}
         if (@($catalog.Candidates).Count -eq 1){$catalog.Candidates[0].DraftCapability=Get-AdaptivePrivateDraftCapability $catalog.Candidates[0] $session.Version $externalPair}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
@@ -204,7 +204,7 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
         if($plan.Replay.Probe.Context -ne $revalidation[0].Context){$revalidation+=@($plan.Replay.Probe)}
         foreach($probe in $revalidation){
             if ($DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90)) {return @{Status='QUALITY_TIME_DEFERRED';FunctionalComplete=$false}}
-            $evaluateRetrieval=([bool]$Node.FrontierFinalist -and !$retrievalReceipt -and $probe.Context -eq $plan.Replay.Probe.Context)
+            $evaluateRetrieval=([bool]$FinalistEvidence -and !$retrievalReceipt -and $probe.Context -eq $plan.Replay.Probe.Context)
             $check=Invoke-AdaptiveRuntimeProbe $catalog.Candidates[0] $probe $DeadlineUtc $qualityAdmit $qualityJournal -Request $privateQualityRequest -ProfileStart $qualityProfileStart -ProfileVerify $qualityProfileVerify -EvaluateRetrieval:$evaluateRetrieval
             if ($check.EffectiveProfile.Status -cne 'VERIFIED' -or $check.EffectiveProfile.EffectiveKvCache -cne $plan.Replay.Cache -or
                 !(Get-AdaptiveContextDecision $probe $check).ContextQualified) {

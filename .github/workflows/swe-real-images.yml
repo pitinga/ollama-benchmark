@@ -3,9 +3,7 @@ on:
   push:
     branches: [main]
     paths: ['quality/swe_image_preflight.py', '.github/workflows/swe-real-images.yml']
-  pull_request:
-    branches: [main, develop]
-    types: [ready_for_review]
+  # Specialist CI is dispatched explicitly on the reviewed feature SHA.
   workflow_dispatch:
     inputs:
       suite:

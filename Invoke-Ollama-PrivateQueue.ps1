@@ -176,7 +176,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         if($queueNode.Review.Geometry.MaximumContext -and $queueNode.Review.Geometry.MaximumContext -lt $frontierMinimum){return @{Status='UNSUPPORTED_CONTEXT'}}
         $reviewedMinimum=Get-AdaptiveReviewedContextBufferEstimate $queueNode.Review $frontierMinimum
         if(!$reviewedMinimum){return @{Status='REMOTE_GEOMETRY_REVIEW_REQUIRED'}}
-        if($queueNode.SizeBytes+$reviewedMinimum.Bytes+(Get-AdaptivePolicy).ReserveRamBytes -gt $hardware.RamBytes){return @{Status='HARDWARE_INELIGIBLE'}}
+        $requiredRam=[long]($queueNode.SizeBytes+$reviewedMinimum.Bytes+(Get-AdaptivePolicy).ReserveRamBytes)
+        if($requiredRam -gt $hardware.RamBytes){return @{Status='HARDWARE_INELIGIBLE';RequiredRamBytes=$requiredRam;TotalRamBytes=[long]$hardware.RamBytes}}
         $stageDir=Join-Path $root "download-staging/$($queueNode.Digest)"
         $promotionPath=Join-Path $stageDir 'promotion.json'
         if ([IO.File]::Exists($promotionPath)) {
@@ -233,10 +234,10 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         @{Status='PERFORMANCE_RECORDED';Profile=$ref}
     }
     $runQuality={
-        param($queueNode,$until)
+        param($queueNode,$until,$finalistEvidence)
         # Retrieval and lexical quality are local non-execution evidence.
         # The quality worker itself defers functional execution without a sandbox.
-        $qualityPlan=Get-AdaptivePrivateQualityPlan $root $queueNode $queueId
+        $qualityPlan=Get-AdaptivePrivateQualityPlan $root $queueNode $queueId -FinalistEvidence $finalistEvidence
         if ($qualityPlan) {
             $completed=Get-AdaptivePrivateQualityCompletion $qualityPlan $TaskBundle $PSScriptRoot
             if ($completed){return $completed}
@@ -252,7 +253,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
                 $queueNode.StorageStatus='PRIVATE_STORE_PRESENT'
             }
         }
-        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5
+        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5 -FinalistEvidence $finalistEvidence
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
     Invoke-AdaptiveFrontierQueue $root $queueId $nodes $deadline $prepare $run $save $runQuality $resolveQ5 -QueueIdentityRecord $identity

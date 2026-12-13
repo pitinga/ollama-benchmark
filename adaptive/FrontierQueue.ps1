@@ -48,24 +48,7 @@ function Get-AdaptiveFrontierQueueVariants {
             MinimumInitialParametersB=($members|Where-Object Quantization -ceq $fp.InitialWeight|Measure-Object ParametersB -Minimum).Minimum}
     }
 }
-function Get-AdaptiveFrontierReceipt {
-    param([string]$Root,[string]$QueueIdentity,$Variant,$Reference,[string]$Phase)
-    $fp=Get-AdaptiveFrontierPolicy
-    $data=Get-AdaptivePrivateQueueProfileEvidence $Root $Reference $Variant.Digest $QueueIdentity
-    $expected=if($Phase -ceq 'A'){$fp.PhaseA}else{$fp.PhaseB}
-    $identity=Read-AdaptiveStageJson (Join-Path $Root "$($Reference.Campaign)/identity.json")
-    if($identity.Methodology -cne $fp.Methodology -or $identity.PolicySha256 -cne $fp.PolicySha256 -or $data.PolicySha256 -cne $fp.PolicySha256 -or $data.EvaluationStage -cne $expected -or
-        @($data.Qualifications).Count -gt 1 -or ($Phase -ceq 'A' -and ($Reference.Cache -cne $fp.InitialCache -or $Variant.Quantization -cne $fp.InitialWeight))){
-        throw 'FRONTIER: saved profile stage mismatch.'
-    }
-    if(!@($data.Qualifications).Count){return}
-    $decision=Get-AdaptiveFrontierProfileDecision $Variant $Reference.Cache $data.Qualifications[0] -ScreenOnly:($Phase -ceq 'A')
-    [ordered]@{Digest=$Variant.Digest;Cache=$Reference.Cache;EvidenceSha256=$Reference.SummarySha256
-        Qualification=$data.Qualifications[0];Decision=$decision;Reference=$Reference
-        Terminal=($data.Completed -eq $true -and $data.TraversalFinished -eq $true -and
-            $decision.StatusMinimum -cin @('PASS','BELOW_FLOOR','NOT_QUALIFIED') -and
-            ($Phase -ceq 'A' -or $decision.StatusTarget -cin @('PASS','BELOW_FLOOR','NOT_ELIGIBLE','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')))}
-}
+
 function Get-AdaptiveFrontierFamilyRanking {
     param([object[]]$Rows)
     $groups=@{}
@@ -190,7 +173,13 @@ function Invoke-AdaptiveFrontierQueue {
             Write-Host "[FRONTIER $phase] $($n.Name) | $cache | $(if($screen){$frontierQueuePolicy.MinimumContext}else{"$($frontierQueuePolicy.MinimumContext) -> $($frontierQueuePolicy.TargetContext) if qualified"})"
             & $flushFrontier
             $ready=& $PrepareProfile $n $until
-            if($ready.Status -cne 'READY'){$n.Status=$ready.Status;& $flushFrontier;return}
+            if($ready.Status -cne 'READY'){
+                $n.Status=$ready.Status;& $flushFrontier
+                if($ready.Status -ceq 'HARDWARE_INELIGIBLE' -and $ready.RequiredRamBytes -gt $ready.TotalRamBytes -and $ready.TotalRamBytes -gt 0){
+                    return [ordered]@{Digest=$variant.Digest;Cache=$cache;AdmissionStatus='RESOURCE_INELIGIBLE';RequiredRamBytes=$ready.RequiredRamBytes;TotalRamBytes=$ready.TotalRamBytes}
+                }
+                return
+            }
             $out=& $ExecuteProfile $n $cache $until $screen
             if($out.Status -cne 'PERFORMANCE_RECORDED' -or !$out.Profile){$n.Status=$out.Status;& $flushFrontier;return}
             $receipt=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $variant $out.Profile $phase
@@ -229,12 +218,10 @@ function Invoke-AdaptiveFrontierQueue {
             if($ref.Count -ne 1){throw 'FRONTIER: finalist receipt not unique.'}
             $exact=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $finalist $ref[0] 'B'
             if(!$exact -or $exact.Decision.LargestQualifiedContext -ne $finalist.Context){throw 'FRONTIER: finalist context mismatch.'}
-            $n.FrontierFinalist=[ordered]@{Cache=$finalist.Cache;Campaign=$ref[0].Campaign;SummarySha256=$ref[0].SummarySha256;Probe=$finalist.Probe}
-            try{
-                $quality=if(!$exact.Terminal){@{Status='FUNCTIONAL_DEFERRED_PERFORMANCE_INCOMPLETE';FunctionalComplete=$false}}
-                    elseif([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){@{Status='FUNCTIONAL_TIME_DEFERRED';FunctionalComplete=$false}}
-                    else{& $ExecuteQuality $n $DeadlineUtc}
-            }finally{$null=$n.Remove('FrontierFinalist')}
+            $finalistEvidence=[ordered]@{Cache=$finalist.Cache;Campaign=$ref[0].Campaign;SummarySha256=$ref[0].SummarySha256;Probe=$finalist.Probe}
+            $quality=if(!$exact.Terminal){@{Status='FUNCTIONAL_DEFERRED_PERFORMANCE_INCOMPLETE';FunctionalComplete=$false}}
+                elseif([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){@{Status='FUNCTIONAL_TIME_DEFERRED';FunctionalComplete=$false}}
+                else{& $ExecuteQuality $n $DeadlineUtc $finalistEvidence}
             $frontierQuality.Add([ordered]@{Family=$n.Family;Name=$n.Name;Digest=$n.Digest;Quantization=$n.Quantization
                 Cache=$finalist.Cache;Context=$finalist.Context;Receipt=$finalist.Receipt;Quality=$quality})
             & $flushFrontier

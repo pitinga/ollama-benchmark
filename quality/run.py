@@ -55,6 +55,17 @@ GRADLE_EVALUATOR_BUDGET_GIB = 2.0
 GRADLE_EVALUATION_MIN_SECONDS = 240
 
 
+def evaluator_code_hashes(root):
+    manifest = json.loads((root / "evaluator-sources.json").read_text(encoding="utf-8"))
+    files = manifest.get("files")
+    if (manifest.get("schema") != 1 or not isinstance(files, list) or not 0 < len(files) <= 256
+            or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name) or ".." in name for name in files)
+            or len({name.casefold() for name in files}) != len(files)
+            or not {"run.py", "benchmark_policy.py", "evaluator-sources.json"}.issubset(files)):
+        raise InfrastructureError("Invalid evaluator source inventory.")
+    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
+
+
 def evaluator_budget(task):
     if task["suite"] in swe.SUITES:
         return swe.BUDGET_GIB
@@ -915,8 +926,7 @@ def run(args):
         capabilities = api("/api/show", {"model": args.model}).get("capabilities", [])
         if not isinstance(capabilities, list):
             raise InfrastructureError("Invalid model capabilities.")
-        code_hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("run.py", "private_replay.py", "prepare.py", "worker.py", "worker.js", "adaptive_policy.py", "exercise.py", "exercise_worker.py", "godot.py", "godot_worker.py", "godot_upstream.json", "godot_mobile.json", "gradle_fixtures.py", "gradle_worker.py", "gradle_fixtures.json", "TestKitHarness.java", "swe.py", "swe_catalog.py", "swe_worker.py", "verify_swe.py", "swe_recipe_runner.py", "swe_results.py", "swe-recipe-tests.sh")}
+        code_hashes = evaluator_code_hashes(HERE)
         hardware = {}
         if args.campaign:
             hardware_file = args.campaign / "hardware.json"

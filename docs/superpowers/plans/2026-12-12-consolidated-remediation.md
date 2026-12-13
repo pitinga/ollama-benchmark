@@ -1,4 +1,6 @@
 # Consolidated remediation — V3.8 adaptive benchmark
+
+**Current resumption authority:** [HANDOFF.md](../../../HANDOFF.md) on `feature/v3.8-adaptive`. Detached candidate descriptions below are historical; their latest code is incorporated into the active branch. They do not authorize detached work or imply validation.
 Date: 2026-12-12. Owner instruction: correct all review findings before any new test. **NOT RUN**. Candidate is not approved, integrated, or validated. Base 46ca4b90c77d901aa616c344296a2f14a7c24c62.
 
 ## Prepared implementation

@@ -114,14 +114,20 @@ function Invoke-AdaptiveFrontierSearch {
     }
     $sizes=@($bySize.Values|Sort-Object @{Expression={$_.ParametersB}},@{Expression={$_.SizeKey}})
     if(@($sizes|ForEach-Object {$_.ParametersB}|Sort-Object -Unique).Count -ne $sizes.Count){throw 'FRONTIER: ambiguous parameter order.'}
-    $state=[ordered]@{Methodology=$p.Methodology;PolicySha256=$p.PolicySha256;BranchKey=$branch;Phase='A';PhaseA=@();Profiles=@();Finalists=@()
+    $state=[ordered]@{Methodology=$p.Methodology;PolicySha256=$p.PolicySha256;BranchKey=$branch;Phase='A';PhaseA=@();Profiles=@();AdmissionOutcomes=@();Finalists=@()
         MaximumAchieved=$false;Completed=$false;FunctionalComplete=$false;Unresolved=@();StopReason='IN_PROGRESS'}
     # The service must return an immutable, exact source/hardware/cache-bound
     # receipt plus qualification. It may reuse matching saved checkpoints.
     $getProfile={param($variant,$cache,$stage,[bool]$screen)
         if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){return $null}
         $receipt=& $MeasureProfile $variant $cache $stage $screen $DeadlineUtc
-        if(!$receipt -or !$receipt.Qualification){return $null}
+        if(!$receipt){return $null}
+        if($receipt.AdmissionStatus -ceq 'RESOURCE_INELIGIBLE'){
+            if(@($receipt).Count -ne 1 -or $receipt.Digest -cne $variant.Digest -or $receipt.Cache -cne $cache -or
+                $receipt.TotalRamBytes -le 0 -or $receipt.RequiredRamBytes -le $receipt.TotalRamBytes){throw 'FRONTIER: invalid resource admission evidence.'}
+            return [ordered]@{Variant=$variant;Cache=$cache;Phase=$stage;AdmissionStatus=$receipt.AdmissionStatus;RequiredRamBytes=$receipt.RequiredRamBytes;TotalRamBytes=$receipt.TotalRamBytes;Terminal=$true}
+        }
+        if(!$receipt.Qualification){return $null}
         if(@($receipt).Count -ne 1 -or $receipt.Digest -cne $variant.Digest -or $receipt.Cache -cne $cache -or
             $receipt.EvidenceSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'FRONTIER: invalid profile receipt binding.'}
         $decision=Get-AdaptiveFrontierProfileDecision $variant $cache $receipt.Qualification -ScreenOnly:$screen
@@ -153,12 +159,12 @@ function Invoke-AdaptiveFrontierSearch {
         }
         if([datetime]::UtcNow.AddSeconds(90) -ge $DeadlineUtc){$state.StopReason='TIME_BUDGET';$null=& $Save $state;return $state}
         $frontierProfile=& $getProfile $variant $p.InitialCache 'A' $true
-        $status=if($frontierProfile -and $frontierProfile.Terminal){$frontierProfile.Decision.StatusMinimum}else{'UNCONFIRMED'}
+        $status=if($frontierProfile.AdmissionStatus){$frontierProfile.AdmissionStatus}elseif($frontierProfile -and $frontierProfile.Terminal){$frontierProfile.Decision.StatusMinimum}else{'UNCONFIRMED'}
         $state.PhaseA+=@([ordered]@{SizeKey=$size.SizeKey;ParametersB=$size.ParametersB;Digest=$variant.Digest;Status=$status;Receipt=$frontierProfile.Receipt})
-        if($frontierProfile){$state.Profiles+=@($frontierProfile)}
+        if($frontierProfile.AdmissionStatus){$state.AdmissionOutcomes+=@($frontierProfile)}elseif($frontierProfile){$state.Profiles+=@($frontierProfile)}
         if($status -ceq 'PASS'){$survivors.Add($size)}
-        elseif($status -ceq 'BELOW_FLOOR' -and (!$cut -or $size.ParametersB -lt $cut.ParametersB)){$cut=@{Digest=$variant.Digest;Receipt=$frontierProfile.Receipt;ParametersB=$size.ParametersB}}
-        elseif($status -cne 'NOT_QUALIFIED'){$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
+        elseif($status -ceq 'BELOW_FLOOR'){if(!$cut -or $size.ParametersB -lt $cut.ParametersB){$cut=@{Digest=$variant.Digest;Receipt=$frontierProfile.Receipt;ParametersB=$size.ParametersB}}}
+        elseif($status -cnotin @('NOT_QUALIFIED','RESOURCE_INELIGIBLE')){$state.Unresolved+=@("$($size.SizeKey):A_UNCONFIRMED")}
         $null=& $Save $state
     }
     if(!$survivors.Count){
@@ -180,12 +186,13 @@ function Invoke-AdaptiveFrontierSearch {
                 # full profile callback where exact identities match.
                 $frontierProfile=& $getProfile $variant $cache 'B' $false
                 if(!$frontierProfile){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:UNCONFIRMED");continue}
+                if($frontierProfile.AdmissionStatus){$state.AdmissionOutcomes+=@($frontierProfile);$null=& $Save $state;continue}
                 $state.Profiles+=@($frontierProfile)
                 $state.Finalists=@(Get-AdaptiveFrontierFinalists $state.Profiles)
                 $null=& $Save $state
                 if(!$frontierProfile.Terminal){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:INCOMPLETE_RECEIPT");continue}
                 if($frontierProfile.Decision.StatusMinimum -ceq 'BELOW_FLOOR'){break}
-                if($frontierProfile.Decision.StatusMinimum -ceq 'NOT_QUALIFIED'){continue}
+                if($frontierProfile.Decision.StatusMinimum -cin @('NOT_QUALIFIED','RESOURCE_INELIGIBLE')){continue}
                 if($frontierProfile.Decision.StatusMinimum -cne 'PASS'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:MINIMUM_CONTEXT_UNCONFIRMED");continue}
                 if($frontierProfile.Decision.StatusTarget -eq 'UNCONFIRMED'){$state.Unresolved+=@("$($size.SizeKey):$cache/${weight}:TARGET_CONTEXT_UNCONFIRMED")}
                 if($cache -ceq $p.TargetCache -and $weight -ceq $p.TargetWeight -and $frontierProfile.Decision.StatusTarget -ceq 'PASS'){

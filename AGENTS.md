@@ -18,7 +18,7 @@ Never use the obsolete `-NoTypeInformation` parameter in PowerShell scripts. CSV
 
 - `main` is the stable branch; `develop` is the integration branch; `feature/v3.8-adaptive` is the sole active development branch for V3.8. Use `feature/*`, `hotfix/*`, and `release/*` according to the project GitFlow policy. Open development PRs as drafts, and mark ready for review only when the correction cycle is ready for CI. Required checks on the exact final SHA and owner merge/release approval remain mandatory; return to draft for subsequent correction cycles and mark ready again.
 - Commit coherent progress directly to the named active branch, including work-in-progress not yet validated. Include HANDOFF.md with meaningful changes in the same commit. Never leave durable implementation in detached candidate commits, or split code and resumption docs across divergent histories. A temporary Git Data API commit is acceptable only as an atomic intermediate immediately attached to the expected active ref; a candidate SHA may identify evidence but is not a separate work stream.
-- No automatic push CI or Copilot workflow on feature/hotfix/work branches. Keep automatic stable-branch validation, PR ready-for-review gates and explicit manual specialist catalog workflows. Do not bypass checks or use skip-CI as the regular process.
+- No automatic push CI or Copilot workflow on feature/hotfix/work branches. Keep automatic stable-branch validation and core PR ready-for-review gates. Dispatch specialist catalog/SWE workflows explicitly on the exact reviewed SHA, with only affected cases during correction cycles and all required specialist evidence before merge/release. Do not bypass checks or use skip-CI as the regular process.
 
 ## Mandatory development cycles
 
