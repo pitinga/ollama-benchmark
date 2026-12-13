@@ -11,6 +11,8 @@ Date: 2026-12-12. Owner instruction: correct all review findings before any new 
 - Regression definitions updated; none executed per owner instruction. Do not dispatch CI, merge or release.
 
 ## Outstanding SWE control defects — blocking integration
+
+Current unresolved case policy: [RocketMQ 1636 control](../../V3.8-ROCKETMQ-1636-CONTROL.md). Do not alter the expected dataset outcomes or mark the case passing.
 Previous control run 48972580520: six failures, eight passes.
 - RocketMQ 1636: BASE SWE_MAVEN_SYMBOL_UNRESOLVED (job 150626599132). Identify exact compile symbol and pinned source/build dependency context; preserve reviewed evaluator and baseline assertions.
 - Gson 2479: BASE SWE_TEST_PATCH_CONTEXT_MISMATCH (150626599137). Reconcile exact test patch context against pinned base; no fuzzy or unchecked patch application.

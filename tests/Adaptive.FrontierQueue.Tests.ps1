@@ -28,7 +28,7 @@ if($entry -match '(?m)^\s*Invoke-AdaptivePrivateQueue \$nodes' -or $entry -match
 $script:attemptedNames=[Collections.Generic.List[string]]::new()
 $script:lastStates=@()
 $deny={param($node,$until) $script:attemptedNames.Add($node.Name);@{Status='RAM_ADMISSION_DEFERRED'}}
-$save={param($rows,$states,$quality,$ranking) $script:lastStates=@($states)}
+$save={param($rows,$states,$quality,$ranking,$progress) $script:lastStates=@($states);$script:lastProgress=$progress}
 Invoke-AdaptiveFrontierQueue 'unused' ('a'*64) $nodes ([datetime]::UtcNow.AddMinutes(5)) $deny {throw 'unexpected inference'} $save {throw 'unexpected quality'} {throw 'unexpected Q5'}
 Assert-FrontierQueue $script:attemptedNames.Count 2 'only A Q2 attempts'
 Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA.Status -contains 'MISSING_Q2_K'}).Count 1 'missing Q2 explicit'
@@ -67,3 +67,16 @@ Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA[0].Status -ceq
 Assert-FrontierQueue @($script:lastStates|Where-Object {$_.PhaseA.Status -contains 'PRUNED_COMPARABLE_DESCENDANT'}).Count 0 'RAM deficit is not speed pruning'
 $frontierAdapter=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../adaptive/FrontierQueue.ps1') -Raw
 if($frontierAdapter -match '\$n\.FrontierFinalist' -or $frontierAdapter -match '(?m)^function Get-AdaptiveFrontierReceipt'){throw 'Frontier dependency/state boundary regression.'}
+
+Assert-FrontierQueue $script:lastProgress.BatchPerformanceComplete $true 'all planned physical outcomes complete batch performance'
+Assert-FrontierQueue $script:lastProgress.BatchQualityComplete $false 'no qualified finalist never implies functional completion'
+Assert-FrontierQueue $script:lastProgress.GlobalCoverageComplete $false 'partial catalog not globally complete'
+$planned=@(@{Key='branch-a'},@{Key='branch-b'})
+$finalist=@{Digest=('1'*64);Cache='q4_0';Context=8192;Receipt=('2'*64)}
+$observed=@(@{BranchKey='branch-a';Completed=$true;Unresolved=@();Finalists=@($finalist)},@{BranchKey='branch-b';Completed=$true;Unresolved=@();Finalists=@()})
+$scored=@{Digest=$finalist.Digest;Cache=$finalist.Cache;Context=$finalist.Context;Receipt=$finalist.Receipt
+    Quality=@{FunctionalComplete=$true;Functional=@{Complete=$true};Retrieval=@{Status='FAILED'}}}
+Assert-FrontierQueue (Get-AdaptiveFrontierBatchProgress $planned @($observed[0]) @($scored)).BatchPerformanceComplete $false 'missing branch not complete'
+Assert-FrontierQueue (Get-AdaptiveFrontierBatchProgress $planned $observed @()).BatchQualityComplete $false 'missing quality receipt not complete'
+Assert-FrontierQueue (Get-AdaptiveFrontierBatchProgress $planned $observed @($scored)).BatchQualityComplete $true 'all exact finalist receipts complete even with failed retrieval'
+Assert-FrontierQueue (Get-AdaptiveFrontierBatchProgress $planned $observed @($scored,$scored)).BatchQualityComplete $false 'duplicate quality receipt rejected'

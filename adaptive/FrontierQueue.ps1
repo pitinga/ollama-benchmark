@@ -122,6 +122,31 @@ function Get-AdaptiveFrontierHistoricalCut {
     }
     $cuts.ToArray()|Sort-Object ParametersB,Digest,Queue|Select-Object -First 1
 }
+# Report batch evidence separately from global catalog completeness.
+function Get-AdaptiveFrontierBatchProgress {
+    param([object[]]$PlannedBranches=@(),[object[]]$BranchStates=@(),[object[]]$QualityRows=@(),[object[]]$Nodes=@())
+    $planned=@($PlannedBranches|ForEach-Object {$_.Key})
+    $states=@($BranchStates|ForEach-Object {$_.BranchKey})
+    $blocked=@($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE') -and $_.Status -cin @('FRONTIER_PAIR_AMBIGUOUS','FRONTIER_UNSUPPORTED_COMPARISON')})
+    $matching=($planned.Count -gt 0 -and $states.Count -eq $planned.Count -and
+        @($planned|Sort-Object -Unique).Count -eq $planned.Count -and @($states|Sort-Object -Unique).Count -eq $states.Count -and
+        !@($planned|Where-Object {$_ -cnotin $states}).Count)
+    $performanceComplete=($matching -and !$blocked.Count -and !@($BranchStates|Where-Object {$_.Completed -ne $true -or @($_.Unresolved).Count -gt 0}).Count)
+    $finalists=@(foreach($branchResult in $BranchStates){foreach($finalist in @($branchResult.Finalists)){if($finalist){$finalist}}})
+    $completeFinalists=0
+    foreach($finalist in $finalists){
+        $matches=@($QualityRows|Where-Object {$_.Digest -ceq $finalist.Digest -and $_.Cache -ceq $finalist.Cache -and
+            $_.Context -eq $finalist.Context -and $_.Receipt -ceq $finalist.Receipt})
+        if($matches.Count -eq 1 -and $matches[0].Quality.FunctionalComplete -eq $true -and
+            $matches[0].Quality.Functional.Complete -eq $true -and $matches[0].Quality.Retrieval.Status -cin @('PASSED','FAILED')){$completeFinalists++}
+    }
+    $qualityComplete=($performanceComplete -and $finalists.Count -gt 0 -and $completeFinalists -eq $finalists.Count)
+    [ordered]@{Scope='PLANNED_REVIEWED_FRONTIER_BATCH';PlannedBranches=$planned.Count;ObservedBranches=$states.Count;BlockedComparisons=$blocked.Count
+        BatchPerformanceComplete=[bool]$performanceComplete;Finalists=$finalists.Count;CompletedFinalists=$completeFinalists;BatchQualityComplete=[bool]$qualityComplete
+        BatchQualityStatus=if(!$performanceComplete){'PERFORMANCE_PENDING'}elseif(!$finalists.Count){'NO_QUALIFIED_FINALIST'}elseif($qualityComplete){'COMPLETE'}else{'QUALITY_PENDING'}
+        GlobalCoverageComplete=$false;GlobalCoverageStatus='NOT_ATTESTED_PARTIAL_CATALOG'}
+}
+
 function Invoke-AdaptiveFrontierQueue {
     param([string]$Root,[string]$QueueIdentity,[object[]]$Nodes,[datetime]$DeadlineUtc,
         [scriptblock]$PrepareProfile,[scriptblock]$ExecuteProfile,[scriptblock]$PersistQueue,[scriptblock]$ExecuteQuality,
@@ -141,7 +166,8 @@ function Invoke-AdaptiveFrontierQueue {
     $frontierStates=[ordered]@{};$frontierQuality=[Collections.Generic.List[object]]::new();$byDigest=@{}
     foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){$byDigest[$n.Digest]=$n}
     $flushFrontier={
-        & $PersistQueue $Nodes @($frontierStates.Values) $frontierQuality.ToArray() @(Get-AdaptiveFrontierFamilyRanking $frontierQuality.ToArray())
+        $progress=Get-AdaptiveFrontierBatchProgress $frontierBranches @($frontierStates.Values) $frontierQuality.ToArray() $Nodes
+        & $PersistQueue $Nodes @($frontierStates.Values) $frontierQuality.ToArray() @(Get-AdaptiveFrontierFamilyRanking $frontierQuality.ToArray()) $progress
     }
     & $flushFrontier
     foreach($frontierBranch in $frontierBranches){

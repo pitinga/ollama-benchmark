@@ -126,7 +126,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         }
     }
     $save={
-        param($queueRows,$branchStates=@(),$qualityRows=@(),$ranking=@())
+        param($queueRows,$branchStates=@(),$qualityRows=@(),$ranking=@(),$batchProgress)
         $rows=@(foreach($row in $queueRows){$record=[ordered]@{Name=$row.Name;Family=$row.Family;Digest=$row.Digest;Quantization=$row.Quantization
             SizeBytes=$row.SizeBytes;Status=$row.Status;Profiles=@($row.Profiles);ScreeningProfiles=@($row.ScreeningProfiles)
             Quality=$row.Quality;StorageStatus=$row.StorageStatus;RamAdmission=$row.RamAdmission;ReviewStatus=$row.ReviewStatus;SelectionDecision=$row.SelectionDecision;LicensePolicy=$row.Review.LicensePolicy;LicensePolicySha256=$row.Review.LicensePolicySha256;MetadataIssue=$row.Candidate.MetadataIssue;MetadataAttempted=$row.Candidate.MetadataAttempted;CapabilityEvidence=$row.Candidate.CapabilityEvidence;AttemptedThisRun=$row.Attempted;Q5AuthorizationSha256=$row.Q5AuthorizationSha256;PairKey=(Get-AdaptiveReviewedPairKey $row);Comparison=$null}
@@ -135,7 +135,8 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
             $record
         })
         Write-AdaptiveAtomicBytes $summaryPath (Get-AdaptiveJsonBytes ([ordered]@{Schema=1;Queue=$queueId;Coverage='REVIEWED_FRONTIER_BATCH';Methodology=$frontierPolicy.Methodology;PolicySha256=$frontierPolicy.PolicySha256;Branches=@($branchStates);FinalistQuality=@($qualityRows);FamilyRanking=@($ranking)
-            GlobalCoverageComplete=$false;QualityComplete=$false;FamilyHistory=$queueFamilyHistory.ToArray();FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
+            BatchProgress=$batchProgress;BatchPerformanceComplete=($batchProgress.BatchPerformanceComplete -eq $true);BatchQualityComplete=($batchProgress.BatchQualityComplete -eq $true)
+            GlobalCoverageComplete=$false;GlobalCoverageStatus='NOT_ATTESTED_PARTIAL_CATALOG';QualityComplete=$false;FamilyHistory=$queueFamilyHistory.ToArray();FunctionalMode=if($TaskBundle){'ISOLATED_TASK_BUNDLE'}else{'FUNCTIONAL_DEFERRED_NO_SANDBOX'};UpdatedUtc=[datetime]::UtcNow.ToString('o');Candidates=$rows
             BranchInventory=(Get-AdaptivePrivateBranchInventory $queueRows);WeightComparisons=@(Get-AdaptivePrivateWeightComparisons $queueRows)})) -Replace
     }
     $reject={

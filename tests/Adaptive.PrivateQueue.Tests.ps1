@@ -490,6 +490,8 @@ try {
     $queueId=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $q5Identity)
     $q5QueueDir=Join-Path $root "private-queues/$queueId";$null=[IO.Directory]::CreateDirectory($q5QueueDir)
     Write-AdaptiveAtomicBytes (Join-Path $q5QueueDir 'identity.json') (Get-AdaptiveJsonBytes $q5Identity)
+    $ref.Profiles=@((New-Q5ReferenceProfile 'q4_0' 4GB))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'legacy receipt cannot authorize current Q5'
     $ref.Profiles=@((New-FrontierFileProfile $root $queueId $ref.Digest $fp.TargetCache 'B' 12 4GB $q5Identity))
     Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'target cache alone cannot authorize current Q5'
     $ref.Profiles=@((New-FrontierFileProfile $root $queueId $ref.Digest $fp.InitialCache 'B' 12 1GB $q5Identity))
