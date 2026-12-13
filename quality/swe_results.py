@@ -6,6 +6,8 @@ import xml.etree.ElementTree as ET
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TESTS = 25000
+# Exact historic arraySupport fixture uses arrays as Jasmine spec titles.
+DAYJS_ARRAY_TITLES={(2010,1,14,15,25,50,125),(2010,),(2010,6),(2010,6,10)}
 
 class ReportContractError(ValueError):
     """Fixed failure code; no raw report content or test names."""
@@ -191,6 +193,15 @@ def jest(path, root, leaf=False):
             if field not in test:
                 raise ReportContractError("Missing Jest assertion identity field",52)
             title=test[field]
+            # Jest 22 preserves Jasmine description arrays in its JSON,
+            # while the verbose reporter concatenates them as JS strings.
+            # Only the four independently reviewed numeric fixture titles
+            # in this suite are supported; no generic object coercion.
+            if (leaf and name=="test/plugin/arraySupport.test.js"
+                    and isinstance(title,list) and 1<=len(title)<=7
+                    and all(type(item) is int for item in title)
+                    and tuple(title) in DAYJS_ARRAY_TITLES):
+                title=",".join(str(item) for item in title)
             if title is not None and not isinstance(title,str):
                 code=53 if type(title) in (int,float,bool) else 54
                 raise ReportContractError("Non-string Jest assertion identity",code)

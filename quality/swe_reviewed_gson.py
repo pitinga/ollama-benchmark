@@ -104,9 +104,12 @@ REVIEWS = {
         ],
         "argv": ["mvn", "-B", "-o", "-Dmaven.repo.local=/opt/quality-m2",
                  "-Duser.home=/tmp", "-Dmaven.test.skip=false", "-DskipTests=false",
-                 "-Dsurefire.skipAfterFailureCount=0", "-pl", "broker", "-am", "test"],
+                 "-Dsurefire.skipAfterFailureCount=0", "-am", "-fae", "verify"],
         "report_globs": ["**/target/surefire-reports/TEST-*.xml"],
         "select_expected_classes": True,
+        # Original PolyBench command uses the root reactor, verify, -fae
+        # and this exact simple selector. The XML mapping remains FQCN.
+        "exact_test_class": "org.apache.rocketmq.broker.processor.ConsumerManageProcessorTest",
     },
 }
 REVIEWS.update(swe_dayjs.REVIEWS)
@@ -200,7 +203,13 @@ def build_recipe(row, work, checkout, review=REVIEW):
         mapping=maven_ids(row["baseline"])
         argv=list(review["argv"])
         if review.get("select_expected_classes",False):
-            argv=argv[:-1]+expected_class_selection(mapping)+argv[-1:]
+            selection=expected_class_selection(mapping)
+            exact_class=review.get("exact_test_class")
+            if exact_class:
+                if selection[0]!="-Dtest="+exact_class:
+                    raise ValueError("Pinned test class differs from original recipe")
+                selection[0]="-Dtest="+exact_class.rsplit(".",1)[1]
+            argv=argv[:-1]+selection+argv[-1:]
         recipe={"schema":1,"argv":argv,"report_format":"junit",
                 "report_globs":review["report_globs"],"test_ids":mapping}
     context = work / "build-context"

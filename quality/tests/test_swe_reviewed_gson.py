@@ -215,3 +215,22 @@ class ReviewedGsonTests(unittest.TestCase):
         self.assertEqual(len(inventory['tasks']),105)
         self.assertEqual(reviewed.validate_review_table(inventory),len(reviewed.REVIEWS))
         self.assertTrue(all(not row['controls_verified'] and not row['local_image_ready'] for row in inventory['tasks']))
+
+    def test_rocketmq_7964_uses_original_reactor_and_exact_test_class(self):
+        review=reviewed.REVIEWS["apache__rocketmq-7964"]
+        cls=review["exact_test_class"]
+        with tempfile.TemporaryDirectory() as temp:
+            work=Path(temp)
+            checkout=work/"checkout"
+            (checkout/".git").mkdir(parents=True)
+            (checkout/".git"/"HEAD").write_text("ref: refs/heads/benchmark-base")
+            context,_=reviewed.build_recipe({"baseline":{cls+".testUpdateConsumerOffset_GroupNotExist":"FAIL"}},work,checkout,review)
+            recipe=json.loads((context/"recipe.json").read_text())
+            self.assertIn("-Dtest=ConsumerManageProcessorTest",recipe["argv"])
+            self.assertIn("-fae",recipe["argv"])
+            self.assertNotIn("-pl",recipe["argv"])
+            self.assertEqual(recipe["argv"][-1],"verify")
+            self.assertEqual(set(recipe["test_ids"].values()),{cls+".testUpdateConsumerOffset_GroupNotExist"})
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ValueError,"Pinned test class"):
+                reviewed.build_recipe({"baseline":{"org.apache.OtherTest.testA":"FAIL"}},Path(temp),Path(temp),review)
