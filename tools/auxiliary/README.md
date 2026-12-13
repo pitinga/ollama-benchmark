@@ -21,4 +21,4 @@ To reacquire from official releases in a trusted Linux environment with Python 3
 python3 tools/auxiliary/fetch_toolchain.py /tmp/auxiliary-toolchain
 ```
 
-The destination must not exist. The one-time owner-authorized LFS acquisition job has a five-minute limit, a unique message/path/branch gate, first-attempt gate and scoped contents-write permission to publish only these files using a non-force push. It does not dispatch benchmark validation. Remove the temporary workflow and publishing script after collecting the result. No paid storage upgrade or new external account is authorized.
+The destination must not exist. The one-time acquisition [run 49169752153](https://github.com/pitinga/ollama-benchmark/actions/runs/49169752153) succeeded: both LFS objects uploaded, pointer/receipt checks matched and Git LFS fsck passed. The temporary workflow and publishing script are removed. No benchmark validation was dispatched. No paid storage upgrade or new external account is authorized.
