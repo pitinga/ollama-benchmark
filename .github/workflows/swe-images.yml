@@ -1,8 +1,11 @@
 name: Inventory official SWE instance images
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
     paths: ['quality/swe_images.py', 'quality/swe_catalog.py', 'quality/swe_plan.py', '.github/workflows/swe-images.yml']
+  pull_request:
+    branches: [main, develop]
+    types: [ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read

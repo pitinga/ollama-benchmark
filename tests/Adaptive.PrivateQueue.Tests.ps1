@@ -110,8 +110,8 @@ try {
     $n.Profiles+=@((Make-Profile 'q4_0' 5))
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $n $queueId) 'PERFORMANCE_RECORDED' '5 t/s never definitively rejected'
     # Production ordered references and persisted JSON round trip.
-    $orderedProfiles=@(foreach($profile in $n.Profiles){
-        [ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256}
+    $orderedProfiles=@(foreach($testProfile in $n.Profiles){
+        [ordered]@{Cache=$testProfile.Cache;Campaign=$testProfile.Campaign;SummarySha256=$testProfile.SummarySha256}
     })
     $orderedNode=[ordered]@{Digest=$digest;Profiles=$orderedProfiles}
     Assert-Equal (Get-AdaptivePrivateQueueOutcome $root $orderedNode $queueId) 'PERFORMANCE_RECORDED' 'production ordered caches distinct'
@@ -269,7 +269,7 @@ try {
     Assert-Equal $comparison.QualityReplayCandidate.Cache 'q4_0' '16K profile identified'
     Assert-Equal $comparison.QualityReplayCandidate.Status 'RECORDED_NOT_REPLAYED' 'no quality claim'
     Assert-Equal $comparison.QualityComplete $false 'performance never marks quality complete'
-    $orderedNode=[ordered]@{Digest=$digest;Profiles=@(foreach($profile in $n.Profiles){[ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256}})}
+    $orderedNode=[ordered]@{Digest=$digest;Profiles=@(foreach($testProfile in $n.Profiles){[ordered]@{Cache=$testProfile.Cache;Campaign=$testProfile.Campaign;SummarySha256=$testProfile.SummarySha256}})}
     $comparison=Get-AdaptivePrivateQueueComparison $root $orderedNode $queueId
     Assert-Equal $comparison.Rungs[0].BothContextEvidenceValid $true 'production ordered comparison rows distinct'
     Assert-Equal $comparison.Rungs[0].PreferredMeasuredCache 'q4_0' 'ordered comparison retains winner'
@@ -399,6 +399,11 @@ try {
     $context=@{Root=$root;Nodes=$rows;QueueIdentity=$queueId}
     Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review)) $true 'no durable permission'
     Assert-Equal $ref.Profiles.Count 2 'two Q4 profile fixtures'
+    $validReferences=@($ref.Profiles)
+    $ref.Profiles+=@($validReferences[0])
+    Assert-Throws {Get-AdaptivePrivateQ5Headroom $root $rows $queueId} 'duplicate cache cannot provide headroom'
+    Assert-Throws {Get-AdaptivePrivateQ5AuthorizationRecord $root $rows $queueId $q5} 'duplicate cache cannot authorize Q5'
+    $ref.Profiles=$validReferences
     Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $true 'headroom still confirmed after second cache'
     $headroom=Get-AdaptivePrivateQ5Headroom $root $rows $queueId
     Assert-Equal $headroom.PairKey (Get-AdaptiveReviewedPairKey $q5) 'exact structural key'
@@ -500,3 +505,29 @@ Invoke-AdaptivePrivateQueue $stageNodes ([datetime]::UtcNow.AddMinutes(5)) $stag
 Assert-Equal ($stageNodes|Where-Object Name -ceq 'one:2b').Status 'GENERATION_ERROR_DEFERRED' 'screen error remains retryable'
 Assert-Equal ($stageNodes|Where-Object Name -ceq 'one:4b').Status 'PERFORMANCE_RECORDED' 'screen error does not prune or block later candidate'
 Write-Host 'Two-stage private queue controls passed.'
+
+# Phase C receipts: exact replay identity, measured context, technical
+# deferral versus cognitive failure, immutable resume and legacy isolation.
+. (Join-Path $PSScriptRoot '../adaptive/PrivateQuality.ps1')
+$receiptRoot=Join-Path ([IO.Path]::GetTempPath()) ('retrieval-receipt-'+[guid]::NewGuid())
+try{
+    $null=[IO.Directory]::CreateDirectory($receiptRoot)
+    $receiptPolicy=Get-AdaptiveFrontierPolicy
+    $receiptProbe=New-AdaptiveProbe 'retrieval-receipt' 0 4 $receiptPolicy.MinimumContext -Frontier
+    $receiptPlan=@{Directory=$receiptRoot;ReplaySha256=('a'*64);Replay=@{PolicySha256=$receiptPolicy.PolicySha256;ManifestDigest=('b'*64);Cache=$receiptPolicy.InitialCache;Probe=$receiptProbe}}
+    Assert-Equal ($null -eq (Get-AdaptivePrivateRetrievalReceipt $receiptPlan)) $true 'missing receipt is not cognitive result'
+    $receiptPath=Join-Path $receiptRoot "retrieval-quality-$($receiptPlan.ReplaySha256).json"
+    $receiptDiagnostic=@{Method='INDEPENDENT_CONTEXT_MARKERS_V2';EvidenceValid=$true;Passed=$false;InputTokens=$receiptProbe.InputTarget;OutputTokens=20
+        FirstMarkerMatched=$false;LastMarkerMatched=$true;AnswerSha256=('c'*64);ExpectedSha256=('d'*64)}
+    $receipt=@{Schema=1;ReplaySha256=$receiptPlan.ReplaySha256;PolicySha256=$receiptPolicy.PolicySha256;Digest=$receiptPlan.Replay.ManifestDigest
+        Cache=$receiptPlan.Replay.Cache;Context=$receiptProbe.Context;Status='FAILED';Diagnostic=$receiptDiagnostic}
+    $record=@{Sha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt));Receipt=$receipt}
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $record)
+    Assert-Equal (Get-AdaptivePrivateRetrievalReceipt $receiptPlan).Status 'FAILED' 'valid cognitive failure resumes independently'
+    $legacyPlan=@{Directory=$receiptRoot;ReplaySha256=$receiptPlan.ReplaySha256;Replay=@{Probe=$receiptProbe}}
+    Assert-Equal ($null -eq (Get-AdaptivePrivateRetrievalReceipt $legacyPlan)) $true 'legacy receipt path unchanged'
+    $receiptDiagnostic.EvidenceValid=$false
+    $record.Sha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $receipt)
+    Write-AdaptiveAtomicBytes $receiptPath (Get-AdaptiveJsonBytes $record) -Replace
+    Assert-Throws {Get-AdaptivePrivateRetrievalReceipt $receiptPlan} 'technical deferral cannot be persisted as cognitive failure'
+}finally{if(Test-Path -LiteralPath $receiptRoot){Remove-Item -LiteralPath $receiptRoot -Recurse -Force}}

@@ -22,10 +22,6 @@ on:
         description: Run bounded research comparison (about 5 GB download)
         type: boolean
         default: false
-  push:
-    branches: ['feature/**']
-    paths:
-      - '.github/workflows/validate-catalog-selection.yml'
 permissions:
   contents: read
   actions: read

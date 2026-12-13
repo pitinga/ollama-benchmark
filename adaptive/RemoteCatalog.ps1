@@ -20,13 +20,13 @@ function Get-AdaptiveExactConfigDescriptor {
     $digest=ConvertTo-AdaptiveDigest $Manifest.ConfigDigest
     if(!$digest -or $Manifest.ConfigDigest -cne $digest -or $Manifest.ConfigBytes -le 0 -or
         $Manifest.ConfigBytes -gt 256KB){throw 'METADATA: invalid config descriptor identity.'}
-    $matches=@($Manifest.Descriptors|Where-Object {$_.Digest -ceq $digest})
-    if(!$matches.Count){throw 'METADATA: missing exact config descriptor.'}
-    foreach($entry in $matches){
+    $configMatches=@($Manifest.Descriptors|Where-Object {$_.Digest -ceq $digest})
+    if(!$configMatches.Count){throw 'METADATA: missing exact config descriptor.'}
+    foreach($entry in $configMatches){
         if($entry.MediaType -cne 'application/vnd.docker.container.image.v1+json' -or
             $entry.Bytes -ne $Manifest.ConfigBytes){throw 'METADATA: conflicting config descriptor.'}
     }
-    $matches[0]
+    $configMatches[0]
 }
 # Structured transport evidence is deliberately limited to a fixed code
 # and numeric lengths. Never export signed redirect URLs or raw errors.
@@ -325,6 +325,7 @@ function Get-AdaptiveMetadataWindow {
         }catch{
             # Row-level path revalidates corrupt cache entries and records
             # their actual failure, rather than retrying an untrusted blob.
+            Write-Verbose ('METADATA_CACHE_READ_REJECTED: '+$_.Exception.GetType().Name)
         }
     }
     if(!$network.Count){return $resolved}
@@ -345,6 +346,7 @@ function Get-AdaptiveMetadataWindow {
             $resolved[$result.Descriptor.Digest]=$result.Bytes
         }catch{
             # Do not authorize from an inconsistent cache.
+            Write-Verbose ('METADATA_CACHE_WRITE_REJECTED: '+$_.Exception.GetType().Name)
         }
     }
     $resolved
@@ -535,9 +537,9 @@ function Get-AdaptiveRemoteCatalog {
             $row=[ordered]@{}
             foreach($key in $original.Keys){$row[$key]=$original[$key]}
             $row.Installed=$false;$row.Status='REMOTE_METADATA_REQUIRED';$row.MetadataAttempted=$false
+            $row.RegistryManifestUrl="https://registry.ollama.ai/v2/library/$($row.Family)/manifests/$($row.Tag)"
             if($CompleteInventory){
                 $row.InventoryStatus='NOT_COLLECTED';$row.ManifestObserved=$false;$row.ConfigVerified=$false;$row.LicensesVerified=$false
-                $row.RegistryManifestUrl="https://registry.ollama.ai/v2/library/$($row.Family)/manifests/$($row.Tag)"
             }
             if ($row.Name -match '(?i)(:cloud$|-cloud(?::|$)|@cloud)') {
                 $row.Status='EXCLUDED_REMOTE'

@@ -240,7 +240,7 @@ function Repair-AdaptiveOfflineProbeJournals {
         # New journals carry the exact session nonce. Legacy receipts are
         # intentionally not auto-cleared without this binding.
         if ($record.SessionNonce -cnotmatch '^[a-f0-9]{32}$'){throw 'RECOVERY: legacy probe journal has no exact session binding; explicit review required.'}
-        $matches=@(foreach($folder in @('owned-server-logs','recovered-server-logs')){
+        $recoveryMatches=@(foreach($folder in @('owned-server-logs','recovered-server-logs')){
             $receiptPath=Join-Path $BenchmarkRoot "$folder/$($record.SessionNonce)/session.json"
             if ([IO.File]::Exists($receiptPath)){
                 $receipt=Read-AdaptiveStageJson (Assert-AdaptiveStagePath $receiptPath)
@@ -252,9 +252,9 @@ function Repair-AdaptiveOfflineProbeJournals {
                     $receipt.Port -ge 11435 -and $receipt.Port -le 65535 -and !@(Get-AdaptivePrivatePortListeners $receipt.Port).Count){$receiptPath}
             }
         })
-        if ($matches.Count -ne 1){throw 'RECOVERY: exact offline server evidence missing.'}
+        if ($recoveryMatches.Count -ne 1){throw 'RECOVERY: exact offline server evidence missing.'}
         if ($foreignPresent){
-            $matchedPath=$matches[0]
+            $matchedPath=$recoveryMatches[0]
             $matchedRecord=Read-AdaptiveStageJson $matchedPath
             if ($matchedRecord.ExecutableSha256 -cne $identity.RuntimeProfile.ExecutableSha256 -or
                 !(Test-AdaptiveNamedJobOffline ([IO.Path]::GetDirectoryName($matchedPath)) $matchedRecord $record.SessionNonce)){
@@ -267,7 +267,7 @@ function Repair-AdaptiveOfflineProbeJournals {
         $archive=Join-Path $item.Directory "recovered-ownership-$(Get-AdaptiveSha256 $raw).json"
         if (![IO.File]::Exists($archive)){Write-AdaptiveAtomicBytes $archive $raw}
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine (Get-AdaptiveSha256 $raw)){throw 'RECOVERY: archived evidence changed.'}
-        $record.State='CLEARED';$record.RecoveredUtc=[datetime]::UtcNow.ToString('o');$record.RecoveryEvidenceSha256=(Get-FileHash -LiteralPath $matches[0] -Algorithm SHA256).Hash.ToLowerInvariant()
+        $record.State='CLEARED';$record.RecoveredUtc=[datetime]::UtcNow.ToString('o');$record.RecoveryEvidenceSha256=(Get-FileHash -LiteralPath $recoveryMatches[0] -Algorithm SHA256).Hash.ToLowerInvariant()
         Write-AdaptiveAtomicBytes $item.Path (Get-AdaptiveJsonBytes $record) -Replace
         Write-Host "[RECOVERY] Reconciled offline private probe $($record.Probe); original journal preserved."
     }

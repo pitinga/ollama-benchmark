@@ -416,6 +416,36 @@ $docReceipt.ModelBlobDigest='0'*64
 Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong weight digest rejected'
 $docReceipt.ModelBlobDigest='b'*64;$docReceipt.RegistryConfigDigest='0'*64
 Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $docCandidate $docReceipt) $false 'wrong config digest rejected'
+# Explicitly documented model size + exact observed official registry
+# variant, never a third-party name or upstream tensor equivalence.
+$variantDoc=Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION'
+$variantCandidate=@{Name='qwen2.5:0.5b-instruct-q2_K';Family='qwen2.5';Tag='0.5b-instruct-q2_K';Quantization='Q2_K';ParametersB=0.5;Digest=('d'*64);ConfigDigest=('c'*64);ConfigModelFamily='qwen2';ModelFormat='gguf';MetadataSource='official-manifest-and-config-v1';RegistryManifestUrl='https://registry.ollama.ai/v2/library/qwen2.5/manifests/0.5b-instruct-q2_K';Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';Status='REMOTE_REVIEW_REQUIRED';ModelWeightDescriptors=@(@{Digest=('b'*64);Bytes=1234})}
+Assert-Equal (Get-AdaptiveDocumentedVariantParent $variantDoc $variantCandidate) 'qwen2.5:0.5b' 'official instruct variant parent'
+$variantReceipt=@{Method='PUBLISHER_DOCUMENTED_REGISTRY_V1';Name=$variantCandidate.Name;ManifestDigest=$variantCandidate.Digest;ActualDeveloper='Alibaba / Qwen';BaseDeveloper='Alibaba / Qwen';Distributor='Ollama'
+    Specialties=@($variantDoc.Specialties);SourceRevision="https://github.com/$($variantDoc.Repository)/blob/$($variantDoc.Revision)/$($variantDoc.Path)";SourceSha256=('a'*64);SourceReviewed=$true
+    PublicationDocumentId=$variantDoc.Id;PublicationGitBlob=$variantDoc.GitBlob;DocumentedTag=$variantCandidate.Name;PublisherTag='qwen2.5:0.5b';PublicationScope='OFFICIAL_LIBRARY_QUANTIZED_DISTRIBUTION_V1';RegistryConfigDigest=$variantCandidate.ConfigDigest;ModelBlobDigest=('b'*64);ModelBytes=1234}
+Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $variantCandidate $variantReceipt) $true 'exact distribution structural binding'
+foreach($field in @('PublisherTag','ModelBlobDigest','RegistryConfigDigest','PublicationScope')){
+    $bad=@{}+$variantReceipt;$bad[$field]='invalid'
+    Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $variantCandidate $bad) $false "reject changed $field"
+}
+foreach($field in @('RegistryManifestUrl','ConfigModelFamily','Quantization','MetadataSource','Locality','Name')){
+    $bad=@{}+$variantCandidate;$bad[$field]='invalid'
+    Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $bad $variantReceipt) $false "reject changed $field"
+}
+$variantCandidate.SelectionEvidence=$variantReceipt;$variantCandidate.SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $variantReceipt);$variantCandidate.SelectionStatus='SELECTION_CANDIDATE'
+Assert-Throws {Assert-AdaptiveDocumentedRegistryEvidence @{Candidates=@($variantCandidate)}} 'raw registry and document evidence mandatory for variant'
+$variantReview=@{ManifestDigest=$variantCandidate.Digest;GeometryVerified=$true;Geometry=@{Architecture='qwen2';MemoryGeometry=@{}}}
+$variantBranch=Get-AdaptiveDocumentedComparableBranch $variantCandidate $variantReview
+Assert-Equal $variantBranch.Release '2.5' 'documented quantized parent supplies release'
+Assert-Equal $variantBranch.ModelKind 'dense' 'independently reviewed dense geometry'
+$invalidVariantReview=@{}+$variantReview
+$invalidVariantReview.Geometry=@{Architecture='qwen2';MemoryGeometry=@{ExpertGeometry=@{Experts=8}}}
+Assert-Equal ($null -eq (Get-AdaptiveDocumentedComparableBranch $variantCandidate $invalidVariantReview)) $true 'expert geometry cannot inherit dense branch'
+foreach($field in @('ManifestDigest','Name','SourceSha256','Method')){
+    $bad=@{}+$variantReceipt;$bad[$field]='invalid'
+    Assert-Equal (Test-AdaptiveDocumentedRegistryReceipt $variantCandidate $bad) $false "reject altered receipt identity $field"
+}
 Write-Host 'Publisher-document evidence controls passed.'
 
 # Owner-approved temporary rules: all residual repositories, case-insensitive.
@@ -484,3 +514,50 @@ Assert-Equal $targetSelected.Candidates[0].SelectionStatus 'SELECTION_CANDIDATE'
 Assert-Equal $targetSelected.Candidates[0].SelectionEvidence.SourceCommit $olderRevision 'target historical revision pinned'
 Assert-AdaptiveRuleSourceCatalogEvidence $targetSelected
 Write-Host 'Targeted historical requantization controls passed.'
+
+# Offline synthetic publication proof. Replace only the pinned document
+# descriptor in this test scope and restore it even on assertion failure.
+$originalPublicationDocuments=(Get-Command Get-AdaptiveRegistryPublicationDocuments).ScriptBlock
+try{
+    $script:publicationFixtureBytes=[Text.Encoding]::UTF8.GetBytes((@(
+        'Qwen2.5 is officially on Ollama','Qwen2.5-Instruct models of different sizes',
+        'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.',
+        '## Quickstart','- `ollama run qwen2.5:0.5b`','- `ollama run qwen2.5:1.5b`','## Other'
+    ) -join [char]10))
+    $script:publicationFixtureDoc=@{}+(Get-AdaptiveRegistryPublicationDocuments|Where-Object Id -ceq 'QWEN25_OLLAMA_DOCUMENTATION')
+    $script:publicationFixtureDoc.GitBlob=Get-AdaptiveGitBlobIdentity $script:publicationFixtureBytes
+    function Get-AdaptiveRegistryPublicationDocuments { $script:publicationFixtureDoc }
+    $script:publicationFixtureManifests=@{}
+    $publicationRows=@(foreach($size in @('0.5','1.5')){
+        $tag="$size"+'b-instruct-q2_K'
+        $configBytes=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='qwen2';model_type="$size"+'B';file_type='Q2_K'}
+        $configDigest=Get-AdaptiveSha256 $configBytes
+        $weightDigest=if($size -eq '0.5'){'b'*64}else{'c'*64}
+        $manifestBytes=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
+            config=@{digest="sha256:$configDigest";size=$configBytes.Length;mediaType='application/vnd.docker.container.image.v1+json'}
+            layers=@(@{digest="sha256:$weightDigest";size=2GB;mediaType='application/vnd.ollama.image.model'})}
+        $parsedManifest=ConvertFrom-AdaptiveRegistryManifest $manifestBytes ''
+        $script:publicationFixtureManifests[$tag]=@{RawBytes=$manifestBytes}
+        @{Name="qwen2.5:$tag";Family='qwen2.5';Tag=$tag;Quantization='Q2_K';ParametersB=[double]$size;Digest=$parsedManifest.Digest;ConfigDigest=$configDigest
+            SizeBytes=$parsedManifest.SizeBytes;ConfigModelFamily='qwen2';ModelFormat='gguf';MetadataSource='official-manifest-and-config-v1'
+            RegistryManifestUrl="https://registry.ollama.ai/v2/library/qwen2.5/manifests/$tag";Locality='REMOTE_LOCAL_WEIGHTS_VERIFIED';Status='REMOTE_REVIEW_REQUIRED'
+            ModelWeightDescriptors=@(@{Digest=$weightDigest;Bytes=2GB})}
+    })
+    $script:publicationFixtureFetchCount=0
+    $manifestFixtureFetcher={param($family,$tag,$until);$script:publicationFixtureFetchCount++;$script:publicationFixtureManifests[$tag]}
+    $priorCatalog=@{Candidates=@($publicationRows[0])}
+    $proof=Get-AdaptiveDocumentedRegistryEvidence $priorCatalog ([datetime]::UtcNow.AddMinutes(1)) -DocumentFetcher {,$script:publicationFixtureBytes} -ManifestFetcher $manifestFixtureFetcher
+    Assert-Equal $proof.Receipts.Count 1 'raw publisher and registry evidence collected'
+    $priorCatalog.Candidates[0].SelectionEvidence=$proof.Receipts[0]
+    $priorCatalog.Candidates[0].SelectionEvidenceSha256=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $proof.Receipts[0])
+    $priorCatalog.Candidates[0].SelectionStatus='SELECTION_CANDIDATE'
+    $priorCatalog.RegistryPublicationEvidence=$proof
+    Assert-AdaptiveDocumentedRegistryEvidence $priorCatalog
+    $resumed=Get-AdaptiveDocumentedRegistryEvidence @{Candidates=$publicationRows} ([datetime]::UtcNow.AddMinutes(1)) -PreviousSelection $priorCatalog -DocumentFetcher {throw 'unexpected repeated document fetch'} -ManifestFetcher $manifestFixtureFetcher
+    Assert-Equal $resumed.Receipts.Count 2 'resume reuses verified first binding and reviews new size'
+    Assert-Equal $script:publicationFixtureFetchCount 2 'only the new manifest is fetched on resume'
+    $expired=Get-AdaptiveDocumentedRegistryEvidence @{Candidates=$publicationRows} ([datetime]::UtcNow.AddSeconds(-1)) -PreviousSelection $priorCatalog -DocumentFetcher {throw 'unexpected fetch'} -ManifestFetcher {throw 'unexpected fetch'}
+    Assert-Equal $expired.Receipts.Count 1 'expired budget retains only exact prior binding'
+}finally{
+    Set-Item Function:\Get-AdaptiveRegistryPublicationDocuments -Value $originalPublicationDocuments
+}

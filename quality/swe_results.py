@@ -6,6 +6,8 @@ import xml.etree.ElementTree as ET
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TESTS = 25000
+# Exact historic arraySupport fixture uses arrays as Jasmine spec titles.
+DAYJS_ARRAY_TITLES={(2010,1,14,15,25,50,125),(2010,),(2010,6),(2010,6,10)}
 
 class ReportContractError(ValueError):
     """Fixed failure code; no raw report content or test names."""
@@ -185,7 +187,24 @@ def jest(path, root, leaf=False):
                 failed+=state=="FAIL"
                 if state=="FAIL" and suite_state!="FAIL":
                     raise ReportContractError("Jest assertion contradicts suite status",42)
-            title=test.get("title" if leaf else "fullName")
+            field="title" if leaf else "fullName"
+            # Distinguish malformed JSON shape without logging any raw
+            # assertion name or accepting a fabricated identity.
+            if field not in test:
+                raise ReportContractError("Missing Jest assertion identity field",52)
+            title=test[field]
+            # Jest 22 preserves Jasmine description arrays in its JSON,
+            # while the verbose reporter concatenates them as JS strings.
+            # Only the four independently reviewed numeric fixture titles
+            # in this suite are supported; no generic object coercion.
+            if (leaf and name=="test/plugin/arraySupport.test.js"
+                    and isinstance(title,list) and 1<=len(title)<=7
+                    and all(type(item) is int for item in title)
+                    and tuple(title) in DAYJS_ARRAY_TITLES):
+                title=",".join(str(item) for item in title)
+            if title is not None and not isinstance(title,str):
+                code=53 if type(title) in (int,float,bool) else 54
+                raise ReportContractError("Non-string Jest assertion identity",code)
             # Upstream's verbose regex cannot identify an empty leaf title.
             # Count it for suite/exit consistency, but never manufacture an ID.
             if leaf and isinstance(title,str):

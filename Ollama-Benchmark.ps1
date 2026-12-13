@@ -143,7 +143,7 @@ function Measure-Ram([switch]$Force,[switch]$Guard) {
             if ($null -ne $cpu.PercentProcessorTime) { $script:cpuSamples.Add([double]$cpu.PercentProcessorTime) }
             $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -OperationTimeoutSec 5 -ErrorAction Stop
             if ($null -ne $mem.PagesInputPersec) { $script:pageSamples.Add([double]$mem.PagesInputPersec) }
-        } catch { } # Optional system-wide counters; unavailable counters remain blank.
+        } catch { Write-Verbose ('OPTIONAL_PERF_COUNTER_UNAVAILABLE: '+$_.Exception.GetType().Name) } # Unavailable counters remain blank.
     }
 }
 function Invoke-Api {
@@ -867,7 +867,7 @@ function Get-QualityResult($Case,[string]$Answer) {
         $j=$candidate|ConvertFrom-Json -ErrorAction Stop
         $formatOk=($j.issues -is [array] -and $j.tests -is [array] -and $j.patch -is [string] -and ![string]::IsNullOrWhiteSpace($j.patch) -and @($j.issues|Where-Object {$_ -isnot [string]}).Count -eq 0 -and @($j.tests|Where-Object {$_ -isnot [string]}).Count -eq 0)
         if ($formatOk) { $patch=$j.patch }
-    } catch { }
+    } catch { Write-Verbose ('HEURISTIC_JSON_INVALID: '+$_.Exception.GetType().Name) }
     if ($Case.Id -eq 'powershell' -and $patch) {
         $tokens=$null;$errors=$null
         $null=[System.Management.Automation.Language.Parser]::ParseInput($patch,[ref]$tokens,[ref]$errors)
@@ -1296,7 +1296,7 @@ public static class OllamaBenchmarkAwake {
         if (!$script:awake) {Log 'Could not request system wakefulness; check Windows power settings.' Yellow}
     } catch {Log "Keep-awake unavailable: $($_.Exception.Message)" Yellow}
 }
-function Stop-Awake {if ($script:awake) {try {$null=[OllamaBenchmarkAwake]::SetThreadExecutionState([uint32]2147483648)} catch {}}}
+function Stop-Awake {if ($script:awake) {try {$null=[OllamaBenchmarkAwake]::SetThreadExecutionState([uint32]2147483648)} catch {Write-Warning ('WAKE_STATE_RESTORE_FAILED: '+$_.Exception.GetType().Name)}}}
 
 # Dot-sourcing exposes helpers to the deterministic CI tests, without starting a campaign.
 if ($MyInvocation.InvocationName -eq '.') {return}

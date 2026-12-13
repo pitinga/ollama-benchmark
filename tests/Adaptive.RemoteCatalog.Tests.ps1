@@ -55,6 +55,7 @@ $catalog=Get-AdaptiveRemoteCatalog $discovery '0.40.21' ([datetime]::UtcNow.AddM
 } -BlobFetcher {param($family,$descriptor,$deadline);if($descriptor.Digest -ceq $cd){return ,$cfg};return ,$fixtureLicenseBytes}
 Assert-Equal ($script:requested -join ',') 'one:latest,two:latest' 'fair family budget'
 Assert-Equal $catalog.Candidates.Count 4 'unvisited tags retained'
+Assert-Equal ($catalog.Candidates|Where-Object Name -ceq 'one:latest').RegistryManifestUrl 'https://registry.ollama.ai/v2/library/one/manifests/latest' 'bounded catalog retains verified registry origin'
 Assert-Equal $catalog.LicenseTexts.Count 1 'license stored only once per digest'
 Assert-Equal $catalog.ConfigCacheHits 1 'config deduplicated by exact digest'
 Assert-Equal $catalog.ConfigCacheBytes $cfg.Length 'bounded cache byte accounting'

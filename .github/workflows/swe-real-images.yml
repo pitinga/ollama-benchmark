@@ -1,8 +1,11 @@
 name: Inspect real SWE instance environments
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
     paths: ['quality/swe_image_preflight.py', '.github/workflows/swe-real-images.yml']
+  pull_request:
+    branches: [main, develop]
+    types: [ready_for_review]
   workflow_dispatch:
     inputs:
       suite:

@@ -497,7 +497,7 @@ def adaptive_settings(args, model_digest):
             raise InfrastructureError("Missing or ambiguous winning measurement.")
         m = measured[0]
         if (m.get("Context") != ctx or m.get("Status") != "OK" or m.get("Stable") is not True
-                or (retrieval and m.get("RetrievalPassed") is not True)
+                or (retrieval and (not frontier or policy["RetrievalDecisionEnabled"]) and m.get("RetrievalPassed") is not True)
                 or len(m.get("Samples", [])) < repeats):
             raise InfrastructureError("Unstable or incomplete adaptive measurement.")
         if private:
@@ -545,6 +545,11 @@ def adaptive_settings(args, model_digest):
                 if not 1 <= sample["DraftObservations"] <= sample["DraftGenerated"] or not 0 <= sample["DraftAccepted"] <= sample["DraftGenerated"]:
                     raise InfrastructureError("Private speculative sample missing draft activity.")
             rate = sample.get("Rate")
+            if frontier:
+                input_count, output_count = sample.get("InputTokens"), sample.get("OutputTokens")
+                if (type(input_count) is not int or type(output_count) is not int
+                        or input_count < 0 or output_count < 0 or input_count + output_count > ctx):
+                    raise InfrastructureError("Invalid adaptive context token evidence.")
             if (sample.get("Status") != "OK" or sample.get("DoneReason") not in ("stop", "length")
                     or type(rate) not in (int, float) or not math.isfinite(rate) or rate < minimum_rate
                     or sample.get("InputTokens", 0) < int(probe["InputTarget"] * 0.8)

@@ -1,7 +1,7 @@
 name: Validate PowerShell
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
     paths:
       - '**/*.ps1'
       - '**/*.psm1'
@@ -14,7 +14,7 @@ on:
       - 'adaptive/benchmark-policy.json'
       - '.github/workflows/validate.yml'
   pull_request:
-    branches: [main]
+    branches: [main, develop]
     types: [ready_for_review]
   workflow_dispatch:
 permissions:

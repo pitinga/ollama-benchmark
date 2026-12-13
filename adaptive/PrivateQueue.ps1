@@ -111,27 +111,27 @@ function Save-AdaptivePrivateQueueProfileSnapshot {
     $hash
 }
 function Get-AdaptivePrivateQueueProfileEvidence {
-    param([string]$Root,$Profile,[string]$Digest,[string]$QueueIdentity)
-    if ($Profile.Cache -cnotin @('q8_0','q4_0') -or $Profile.Campaign -cnotmatch '^[a-f0-9]{64}$' -or
-        $Profile.SummarySha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'QUEUE: invalid profile reference.'}
-    $directory=Join-Path $Root $Profile.Campaign
-    $snapshot=Assert-AdaptiveStagePath (Join-Path $directory "performance-summary-$($Profile.SummarySha256).json") -MayNotExist
+    param([string]$Root,[Alias('Profile')]$ProfileReference,[string]$Digest,[string]$QueueIdentity)
+    if ($ProfileReference.Cache -cnotin @('q8_0','q4_0') -or $ProfileReference.Campaign -cnotmatch '^[a-f0-9]{64}$' -or
+        $ProfileReference.SummarySha256 -cnotmatch '^[a-f0-9]{64}$') {throw 'QUEUE: invalid profile reference.'}
+    $directory=Join-Path $Root $ProfileReference.Campaign
+    $snapshot=Assert-AdaptiveStagePath (Join-Path $directory "performance-summary-$($ProfileReference.SummarySha256).json") -MayNotExist
     # Legacy receipts remain readable only while their original exact bytes
     # still match. Never substitute a new summary or weaken a hash check.
     $path=if([IO.File]::Exists($snapshot)){$snapshot}else{Assert-AdaptiveStagePath (Join-Path $directory 'performance-summary.json')}
     $identityPath=Assert-AdaptiveStagePath (Join-Path $directory 'identity.json')
-    if ((Get-FileHash -LiteralPath $identityPath -Algorithm SHA256).Hash -ine $Profile.Campaign -or
-        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Profile.SummarySha256) {throw 'QUEUE: profile evidence changed.'}
+    if ((Get-FileHash -LiteralPath $identityPath -Algorithm SHA256).Hash -ine $ProfileReference.Campaign -or
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $ProfileReference.SummarySha256) {throw 'QUEUE: profile evidence changed.'}
     $identity=Read-AdaptiveStageJson $identityPath
     $data=Read-AdaptiveStageJson $path
     if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $identity.QueueIdentity -cne $QueueIdentity -or
         $identity.Protocol -cne '3.8' -or $identity.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT' -or
-        $identity.ManifestDigest -cne $Digest -or $identity.RuntimeProfile.RequestedKvCache -cne $Profile.Cache -or
-        $data.Campaign -cne $Profile.Campaign -or $data.Coverage -cne 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -or
+        $identity.ManifestDigest -cne $Digest -or $identity.RuntimeProfile.RequestedKvCache -cne $ProfileReference.Cache -or
+        $data.Campaign -cne $ProfileReference.Campaign -or $data.Coverage -cne 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -or
         @($data.Candidates).Count -ne 1 -or (ConvertTo-AdaptiveDigest $data.Candidates[0].Digest) -cne $Digest) {throw 'QUEUE: profile not bound to candidate.'}
     foreach($measurement in @($data.Qualifications|ForEach-Object {$_.Measurements}|Where-Object {$_.Status -ceq 'OK'})) {
         if ($measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
-            $measurement.EffectiveProfile.EffectiveKvCache -cne $Profile.Cache -or
+            $measurement.EffectiveProfile.EffectiveKvCache -cne $ProfileReference.Cache -or
             $measurement.EffectiveProfile.FlashAttention -ne $true) {throw 'QUEUE: measured cache/FA evidence mismatch.'}
     }
     $data
@@ -141,9 +141,9 @@ function Get-AdaptivePrivateQueueProfileEvidence {
 function Assert-AdaptiveUniqueCacheEvidence {
     param([AllowEmptyCollection()][object[]]$Profiles=@(),[string]$Scope='profile')
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach($profile in $Profiles){
-        if ($profile -isnot [Collections.IDictionary]){throw "QUEUE: invalid $Scope cache evidence."}
-        $cache=$profile['Cache']
+    foreach($profileReceipt in $Profiles){
+        if ($profileReceipt -isnot [Collections.IDictionary]){throw "QUEUE: invalid $Scope cache evidence."}
+        $cache=$profileReceipt['Cache']
         if ($cache -isnot [string] -or $cache -cnotin @('q8_0','q4_0')){throw "QUEUE: invalid $Scope cache evidence."}
         if (!$seen.Add($cache)){throw "QUEUE: duplicate $Scope cache evidence: $cache"}
     }
@@ -152,7 +152,7 @@ function Get-AdaptivePrivateQueueOutcome {
     param([string]$Root,$Node,[string]$QueueIdentity)
     $profiles=@($Node.Profiles)
     Assert-AdaptiveUniqueCacheEvidence $profiles
-    $evidence=@(foreach($profile in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity})
+    $evidence=@(foreach($profileReceipt in $profiles){Get-AdaptivePrivateQueueProfileEvidence $Root $profileReceipt $Node.Digest $QueueIdentity})
     if ($profiles.Count -ne 2) {return 'PROFILE_PENDING'}
     $screening=@($evidence|Where-Object {$_.EvaluationStage -ceq 'SCREENING_2K'})
     if($screening.Count -and $screening.Count -ne 2){throw 'QUEUE: mixed screening/full profile evidence.'}
@@ -172,8 +172,8 @@ function Get-AdaptivePrivatePruneMaximum {
     param([string]$Root,$Ancestor,[string]$QueueIdentity)
     if((Get-AdaptivePrivateQueueOutcome $Root $Ancestor $QueueIdentity) -cne 'CONFIRMED_REJECTED'){return}
     $rates=[Collections.Generic.List[double]]::new()
-    foreach($profile in $Ancestor.Profiles){
-        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Ancestor.Digest $QueueIdentity
+    foreach($profileReceipt in $Ancestor.Profiles){
+        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profileReceipt $Ancestor.Digest $QueueIdentity
         $q=$data.Qualifications[0]
         if(!@($q.Measurements).Count){return}
         foreach($measurement in $q.Measurements){
@@ -195,7 +195,13 @@ function Get-AdaptivePrivateBranchHistoryScope {
         $Identity.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Identity.ExecutableSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         !$Identity.Hardware -or !$Identity.Workload -or $Identity.EndpointPolicy -cne 'PRIVATE_LOOPBACK_DYNAMIC_V1' -or
         $Identity.SelectionPolicy -cnotin @('REVIEWED_SOURCE_V1','OBSERVE_REVIEWED_SOURCE_V1','LEGACY_UNFILTERED') -or
-        ($Identity.Caches -join ',') -cne 'q8_0,q4_0' -or $Identity.OllamaVersion -cne '0.40.21'){return}
+        $Identity.OllamaVersion -cne '0.40.21'){return}
+    $fp=Get-AdaptiveFrontierPolicy
+    if($Identity.EvaluationOrder -ceq $fp.Methodology){
+        if($Identity.PolicySha256 -cne $fp.PolicySha256 -or
+            ($Identity.Caches -join ',') -cne ($fp.Caches -join ',') -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Identity.FrontierPolicy)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $fp))){return}
+    }elseif(($Identity.Caches -join ',') -cne 'q8_0,q4_0'){return}
     $scope=[ordered]@{}
     foreach($key in @($Identity.Keys|Sort-Object -CaseSensitive)){
         if($key -cnotin @('CatalogSha256','ReviewSha256')){$scope[$key]=$Identity[$key]}
@@ -286,8 +292,8 @@ function Get-AdaptivePrivateHistoricalBranches {
             Assert-AdaptiveUniqueCacheEvidence $ancestor.Profiles
             if($ancestor.Profiles.Count -ne 2){continue}
             $consistent=$true
-            foreach($profile in $ancestor.Profiles){
-                $pilot=Read-AdaptivePrivateBranchHistoryJson (Join-Path $Root "$($profile.Campaign)/identity.json") $profile.Campaign
+            foreach($profileReceipt in $ancestor.Profiles){
+                $pilot=Read-AdaptivePrivateBranchHistoryJson (Join-Path $Root "$($profileReceipt.Campaign)/identity.json") $profileReceipt.Campaign
                 if($pilot.OllamaVersion -cne $identity.OllamaVersion -or
                     $pilot.RuntimeProfile.ExecutableSha256 -cne $identity.ExecutableSha256 -or
                     (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pilot.Hardware)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity.Hardware)) -or
@@ -536,8 +542,8 @@ function Get-AdaptivePrivateQueueComparison {
     $records=[Collections.Generic.List[object]]::new()
     $profiles=@($Node.Profiles)
     Assert-AdaptiveUniqueCacheEvidence $profiles -Scope 'comparison'
-    foreach($profile in $profiles) {
-        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $Node.Digest $QueueIdentity
+    foreach($profileReceipt in $profiles) {
+        $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profileReceipt $Node.Digest $QueueIdentity
         if (@($data.Qualifications).Count -gt 1) {throw 'QUEUE: invalid comparison qualification count.'}
         if (@($data.Qualifications).Count -eq 0) {continue}
         $qualification=$data.Qualifications[0]
@@ -551,7 +557,7 @@ function Get-AdaptivePrivateQueueComparison {
             $decision=Get-AdaptiveContextDecision $rung.BestSettings $m
             if ($decision.ContextQualified -ne $rung.Decision.ContextQualified -or $decision.RateEvidenceValid -ne $rung.Decision.RateEvidenceValid -or
                 ($decision.RateEvidenceValid -and [math]::Abs($decision.MinimumRate-$rung.Decision.MinimumRate) -gt 0.000001)) {throw 'QUEUE: comparison decision differs from saved samples.'}
-            $records.Add([ordered]@{Cache=$profile.Cache;Campaign=$profile.Campaign;SummarySha256=$profile.SummarySha256
+            $records.Add([ordered]@{Cache=$profileReceipt.Cache;Campaign=$profileReceipt.Campaign;SummarySha256=$profileReceipt.SummarySha256
                 Context=$rung.Context;Probe=$rung.BestSettings;Decision=$decision;Measurement=$m
                 ProfileCompleted=($data.Completed -eq $true -and $data.TraversalFinished -eq $true)
                 QualitySettingsMatch=($qualification.QualityEligible -eq $true -and $qualification.QualityContext -eq $rung.Context -and
@@ -704,6 +710,13 @@ function Get-AdaptivePrivateWeightComparisons {
 function Get-AdaptivePrivateQ5Headroom {
     param([string]$Root,$Nodes,[string]$QueueIdentity)
     $policy=Get-AdaptivePolicy
+    $fp=Get-AdaptiveFrontierPolicy
+    $queueIdentityPath=Join-Path $Root "private-queues/$QueueIdentity/identity.json"
+    $queueRecord=if([IO.File]::Exists($queueIdentityPath)){
+        Read-AdaptivePrivateBranchHistoryJson $queueIdentityPath $QueueIdentity
+    }
+    $isFrontier=($queueRecord.EvaluationOrder -ceq $fp.Methodology)
+    if($isFrontier -and $queueRecord.PolicySha256 -cne $fp.PolicySha256){throw 'Q5: queue policy mismatch.'}
     foreach($group in @(Get-AdaptivePrivateWeightComparisons $Nodes)){
         $ref=@($Nodes|Where-Object {$_.Digest -ceq $group.ReferenceDigest -and $_.Name -ceq $group.ReferenceName})[0]
         $q5=@($group.Variants|Where-Object {$_.Quantization -ceq 'Q5_K_M'})
@@ -714,20 +727,26 @@ function Get-AdaptivePrivateQ5Headroom {
         if ($delta -le 0){$decision.Reason='INVALID_WEIGHT_DELTA';$decision;continue}
         $decision.RequiredFreeBytes=[long][math]::Ceiling($delta*1.10+$policy.ReserveRamBytes+$policy.ConditionalWeightMarginBytes)
         $bestMinimum=-1L
-        foreach($profile in @($ref.Profiles|Sort-Object Cache)){
-            $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profile $ref.Digest $QueueIdentity
+        Assert-AdaptiveUniqueCacheEvidence @($ref.Profiles) -Scope 'Q4 headroom'
+        foreach($profileReceipt in @($ref.Profiles|Sort-Object Cache)){
+            $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profileReceipt $ref.Digest $QueueIdentity
             if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
             $qual=$data.Qualifications[0]
-            if($qual.Methodology -ceq (Get-AdaptiveFrontierPolicy).Methodology){
+            # Current queues must never authorize a Q5 using a legacy
+            # qualification (or vice versa), even if RAM evidence is valid.
+            if(($qual.Methodology -ceq $fp.Methodology) -ne $isFrontier){continue}
+            if($isFrontier){
                 # Stable first-cache authorization, same-size Q4 reference,
                 # and conservative measured free RAM. Q5 rechecks live RAM.
-                if($profile.Cache -cne 'q4_0' -or $data.EvaluationStage -cne (Get-AdaptiveFrontierPolicy).PhaseB){continue}
-                $proof=Get-AdaptiveFrontierProfileDecision $ref $profile.Cache $qual
+                if($profileReceipt.Cache -cne $fp.InitialCache -or $data.EvaluationStage -cne $fp.PhaseB){continue}
+                $exact=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $ref $profileReceipt 'B'
+                if(!$exact -or !$exact.Terminal){continue}
+                $proof=$exact.Decision
                 if($proof.StatusMinimum -cne 'PASS' -or $proof.StatusTarget -cnotin @('PASS','BELOW_FLOOR','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')){continue}
                 $free=@($proof.Rungs|Where-Object Status -ceq 'PASS'|ForEach-Object MinFreeRamBytes)
                 if(!$free.Count -or @($free|Where-Object {$null -eq $_ -or $_ -lt $policy.ReserveRamBytes -or ![double]::IsFinite([double]$_)}).Count){continue}
                 $bestMinimum=[long]($free|Measure-Object -Minimum).Minimum
-                $decision.MinimumMeasuredFreeBytes=$bestMinimum;$decision.Profile=$profile
+                $decision.MinimumMeasuredFreeBytes=$bestMinimum;$decision.Profile=$profileReceipt
                 continue
             }
             if ($qual.Name -cne 'benchmark-model:latest' -or (ConvertTo-AdaptiveDigest $qual.Digest) -cne $ref.Digest -or
@@ -744,7 +763,7 @@ function Get-AdaptivePrivateQ5Headroom {
                 $minimum=[math]::Min($minimum,[long]$m[0].MinFreeRamBytes)
             }
             if ($valid -and $minimum -gt $bestMinimum){
-                $bestMinimum=$minimum;$decision.MinimumMeasuredFreeBytes=$minimum;$decision.Profile=$profile
+                $bestMinimum=$minimum;$decision.MinimumMeasuredFreeBytes=$minimum;$decision.Profile=$profileReceipt
             }
         }
         if ($bestMinimum -ge 0){
@@ -768,18 +787,21 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     # Materialize downstream evidence first. Do not execute the filtering
     # script block while nested helper functions have active local scopes.
     $allHeadroom=@(Get-AdaptivePrivateQ5Headroom $Root $Nodes $QueueIdentity)
-    $matches=[Collections.Generic.List[object]]::new()
+    $headroomMatches=[Collections.Generic.List[object]]::new()
     foreach($headroomRow in $allHeadroom){
-        if ($headroomRow.PairKey -ceq $wantedPairKey -and $headroomRow.CandidateDigest -ceq $Q5Node.Digest -and $headroomRow.Eligible -eq $true){$matches.Add($headroomRow)}
+        if ($headroomRow.PairKey -ceq $wantedPairKey -and $headroomRow.CandidateDigest -ceq $Q5Node.Digest -and $headroomRow.Eligible -eq $true){$headroomMatches.Add($headroomRow)}
     }
-    if ($matches.Count -ne 1){Write-Verbose "Q5: expected one eligible headroom record, found $($matches.Count).";return}
-    $selectedHeadroom=$matches[0]
+    if ($headroomMatches.Count -ne 1){Write-Verbose "Q5: expected one eligible headroom record, found $($headroomMatches.Count).";return}
+    $selectedHeadroom=$headroomMatches[0]
     $referenceNodes=[Collections.Generic.List[object]]::new()
     foreach($referenceNode in $Nodes){
         if ($referenceNode.Digest -ceq $selectedHeadroom.ReferenceDigest -and $referenceNode.InitialStatus -ceq 'PENDING' -and $referenceNode.Quantization -ceq 'Q4_K_M'){$referenceNodes.Add($referenceNode)}
     }
     if ($referenceNodes.Count -ne 1){Write-Verbose "Q5: expected one Q4 reference, found $($referenceNodes.Count).";return}
     $referenceProfiles=@($referenceNodes[0].Profiles)
+    # Validate all references before choosing the initial cache. A malformed
+    # or duplicated non-selected cache must never be hidden by filtering.
+    Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $queueIdentityPath=Join-Path $Root "private-queues/$QueueIdentity/identity.json"
     $queueIdentityRecord=if([IO.File]::Exists($queueIdentityPath)){
         if((Get-FileHash -LiteralPath $queueIdentityPath -Algorithm SHA256).Hash -ine $QueueIdentity){throw 'Q5: queue identity hash mismatch.'}
@@ -793,7 +815,7 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     }
     Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
-    $invalidCaches=if($isFrontier){$referenceProfiles.Count -ne 1 -or $referenceCaches[0] -cne 'q4_0'}else{$referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'}
+    $invalidCaches=if($isFrontier){$referenceProfiles.Count -ne 1 -or $referenceCaches[0] -cne $fp.InitialCache}else{$referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'}
     if ($invalidCaches){
         Write-Verbose "Q5: incomplete dual-cache evidence: $($referenceCaches -join ',').";return
     }

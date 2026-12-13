@@ -247,7 +247,6 @@ function Get-AdaptiveContextBufferEstimate {
     $attentionBlocks=$blocks;$recurrentBytes=0L
     $qwenHybrid=$arch -cin @('qwen35','qwen35moe')
     $mambaHybrid=$arch -cin @('granitehybrid','jamba','nemotron_h','nemotron_h_moe')
-    $hybrid=$qwenHybrid -or $mambaHybrid
     if ($qwenHybrid) {
         $g=$Candidate.HybridGeometry
         if ($g.Kind -cne 'QWEN_GATED_DELTANET' -or $g.Source -cnotin @('explicit-recurrent-mask','explicit-full-attention-interval-upper-estimate') -or

@@ -24,16 +24,16 @@ try{
     $matching=@($queue.Candidates|Where-Object {$_.Name -ceq 'qwen2.5:0.5b' -and $_.Digest -ceq $expected -and $_.SelectionDecision.Status -ceq 'SELECTION_CANDIDATE' -and $_.Quantization -ceq 'Q4_K_M'})
     if($matching.Count -ne 1){throw 'QWEN_4K: exact previously failing manifest not admitted.'}
     $row=$matching[0]
-    $profile=@($row.ScreeningProfiles|Where-Object Cache -ceq 'q4_0')
-    if($profile.Count -ne 1){throw 'QWEN_4K: missing production 2K Q4 screening receipt.'}
-    $screen=Get-AdaptivePrivateQueueProfileEvidence $root $profile[0] $expected $queue.Queue
+    $testProfile=@($row.ScreeningProfiles|Where-Object Cache -ceq 'q4_0')
+    if($testProfile.Count -ne 1){throw 'QWEN_4K: missing production 2K Q4 screening receipt.'}
+    $screen=Get-AdaptivePrivateQueueProfileEvidence $root $testProfile[0] $expected $queue.Queue
     if($screen.EvaluationStage -cne 'SCREENING_2K' -or @($screen.Qualifications).Count -ne 1){throw 'QWEN_4K: wrong screening evidence.'}
     $seed=$screen.Qualifications[0].Screen.BestSettings
     if(!$seed -or $seed.Context -ne 2048 -or !$screen.Qualifications[0].Screen.Decision.RateEvidenceValid){throw 'QWEN_4K: unverified seed.'}
     # Match the normal 4K transition from the current runner's measured winner.
     # The previous run did not preserve the original exact options or raw error.
     $probe=New-AdaptiveProbe 'context-4096' $seed.Gpu $seed.Threads 4096 $seed.Batch $seed.UseMMap $seed.DraftNumPredict
-    $receipt.SeedCampaign=$profile[0].Campaign;$receipt.SeedSummarySha256=$profile[0].SummarySha256
+    $receipt.SeedCampaign=$testProfile[0].Campaign;$receipt.SeedSummarySha256=$testProfile[0].SummarySha256
     $receipt.Probe=$probe
     $protected=$identity.ProtectedModelsDirectory
     $null=Assert-AdaptiveSeparateStorePath $root $protected
@@ -47,7 +47,7 @@ try{
     $local=$catalog.Candidates[0]
     if($catalog.Candidates.Count -ne 1 -or $local.Digest -cne $expected -or $local.Quantization -cne 'Q4_K_M' -or $local.Status -cne 'PENDING'){throw 'QWEN_4K: installed identity mismatch.'}
     $hardware=Get-AdaptivePilotHardware
-    $pilotIdentity=Read-AdaptiveStageJson (Join-Path $root "$($profile[0].Campaign)/identity.json")
+    $pilotIdentity=Read-AdaptiveStageJson (Join-Path $root "$($testProfile[0].Campaign)/identity.json")
     if($pilotIdentity.RuntimeProfile.ExecutableSha256 -cne $session.ExecutableSha256 -or $pilotIdentity.OllamaVersion -cne $session.Version){throw 'QWEN_4K: runtime identity changed.'}
     $diagIdentity=[ordered]@{}
     foreach($key in $pilotIdentity.Keys){$diagIdentity[$key]=$pilotIdentity[$key]}

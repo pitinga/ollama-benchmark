@@ -45,13 +45,16 @@ function Get-AdaptiveFrontierRetrievalDiagnostic {
     $reasons=[Collections.Generic.List[string]]::new()
     if($Response.Data.done -ne $true -or $Response.Data.done_reason -cne 'stop'){$reasons.Add('INCOMPLETE_RESPONSE')}
     if($Response.ThinkingObserved){$reasons.Add('THINKING_OBSERVED')}
-    if($inputCount -isnot [ValueType] -or $inputCount -lt [math]::Floor($Probe.InputTarget*0.8)){$reasons.Add('INPUT_TOO_SHORT')}
-    if($outputCount -isnot [ValueType] -or $outputCount -le 0){$reasons.Add('INVALID_OUTPUT_COUNT')}
-    if($inputCount -gt 0 -and $outputCount -gt 0 -and ([long]$inputCount+[long]$outputCount) -gt $Probe.Context){$reasons.Add('CONTEXT_OVERFLOW')}
+    $inputValid=($inputCount -is [int] -or $inputCount -is [long]) -and $inputCount -ge [math]::Floor($Probe.InputTarget*0.8)
+    $outputValid=($outputCount -is [int] -or $outputCount -is [long]) -and $outputCount -gt 0
+    if(!$inputValid){$reasons.Add('INVALID_OR_SHORT_INPUT')}
+    if(!$outputValid){$reasons.Add('INVALID_OUTPUT_COUNT')}
+    if($inputValid -and $outputValid -and ($inputCount -gt $Probe.Context -or $outputCount -gt ($Probe.Context-$inputCount))){$reasons.Add('CONTEXT_OVERFLOW')}
+    $evidenceValid=($reasons.Count -eq 0)
     if(!$firstMatched){$reasons.Add('FIRST_MARKER_MISMATCH')}
     if(!$lastMatched){$reasons.Add('LAST_MARKER_MISMATCH')}
     if($answer -cne $expected){$reasons.Add('EXACT_RESPONSE_MISMATCH')}
-    [ordered]@{Method=$Challenge.Method;Passed=($reasons.Count -eq 0);Reasons=$reasons.ToArray()
+    [ordered]@{Method=$Challenge.Method;EvidenceValid=$evidenceValid;Passed=($reasons.Count -eq 0);Reasons=$reasons.ToArray()
         InputTokens=$inputCount;OutputTokens=$outputCount;FirstMarkerMatched=$firstMatched;LastMarkerMatched=$lastMatched
         AnswerSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($answer))).ToLowerInvariant()
         ExpectedSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expected))).ToLowerInvariant()}
@@ -138,7 +141,7 @@ function Invoke-AdaptiveRuntimeProbe {
         [scriptblock]$RamAdmissionDelay={Start-Sleep -Milliseconds 1000},
         [scriptblock]$ProfileStart,
         [scriptblock]$ProfileVerify,
-        $ReviewCase
+        $ReviewCase,[switch]$EvaluateRetrieval
     )
     $isFrontierProbe=[bool]$Probe.PolicySha256
     if($isFrontierProbe -and $Probe.PolicySha256 -cne (Get-AdaptiveFrontierPolicy).PolicySha256){throw 'POLICY: runtime probe identity mismatch.'}
@@ -177,7 +180,7 @@ function Invoke-AdaptiveRuntimeProbe {
         'cloud' -cin @($show.Data.capabilities)) {throw 'ADMISSION: unsupported or remote model.'}
     if (Get-AdaptiveOwnedRunner (& $Request '/api/ps' $null 15 $DeadlineUtc $guard) $Candidate) {throw 'OWNERSHIP: runner already loaded; close other clients.'}
     $samples=[Collections.Generic.List[object]]::new()
-    $owned=$false;$retrieval=$false;$retrievalDiagnostic=$null;$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
+    $owned=$false;$retrieval=$false;$retrievalDiagnostic=$null;$retrievalStatus='NOT_ATTEMPTED';$stable=$false;$status='OK';$loadSec=$null;$allocation=$null;$failure=$null
     $profileCursor=$null;$effectiveProfile=$null;$initialEffectiveGpuBytes=$null;$placementRejected=$false;$generationDeferred=$false;$timeDeferred=$false
     $generationRequestActive=$false;$generationPhase='LOAD';$generationSample=0
     try {
@@ -320,7 +323,8 @@ function Invoke-AdaptiveRuntimeProbe {
         }
         $stable=$true
         $retrieval=!$Probe.Retrieval
-        if ($Probe.Retrieval -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
+        $retrievalStatus=if(!$Probe.Retrieval){'NOT_REQUESTED'}elseif($isFrontierProbe -and !$policy.RetrievalDecisionEnabled -and !$EvaluateRetrieval){'DEFERRED_TO_QUALITY'}else{'NOT_ATTEMPTED'}
+        if ($Probe.Retrieval -and $retrievalStatus -cne 'DEFERRED_TO_QUALITY' -and @($samples|Where-Object {$_.Status -ne 'OK' -or $_.Rate -lt $policy.QualityMinTokensPerSecond}).Count -eq 0) {
             & $reserve
             if($isFrontierProbe){
                 $challenge=New-AdaptiveFrontierRetrievalChallenge $Probe.InputTarget
@@ -347,6 +351,7 @@ function Invoke-AdaptiveRuntimeProbe {
                     $r.Data.prompt_eval_count -ge [math]::Floor($Probe.InputTarget*0.8) -and
                     $r.Answer.Trim() -ceq "POLICY-$nonce LAST-$nonce")
             }
+            $retrievalStatus=if($isFrontierProbe -and !$retrievalDiagnostic.EvidenceValid){'INCONCLUSIVE'}elseif($retrieval){'PASSED'}else{'FAILED'}
             & $reserve
         }
         if ($ProfileVerify) {
@@ -421,7 +426,7 @@ function Invoke-AdaptiveRuntimeProbe {
         RunnerAllocationBytes=$allocation.size;RunnerGpuAllocationBytes=$effectiveGpuBytes;RunnerReportedGpuAllocationBytes=$allocation.size_vram
         GpuAccounting=if($effectiveGpuBytes -ne $allocation.size_vram){'CPU_AMX_RECONCILED'}else{'API_REPORTED'}}
     Write-Host ("[RAM] {0} | pre-load {1:N2} GiB | active min {2:N2} GiB | after unload {3:N2} GiB" -f $Probe.Id,($stats.BeforeLoad/1GB),($stats.ActiveMinimum/1GB),($stats.AfterUnload/1GB))
-    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval;RetrievalDiagnostic=$retrievalDiagnostic
+    [pscustomobject]@{Id=$Probe.Id;Context=$Probe.Context;Status=$status;Samples=$samples.ToArray();Stable=$stable;RetrievalPassed=$retrieval;RetrievalStatus=$retrievalStatus;RetrievalDiagnostic=$retrievalDiagnostic
         Admission=$admission;MemoryObservation=$memoryObservation;MinFreeRamBytes=$stats.Minimum;MedianTtftSec=($orderedTtft[0]+$orderedTtft[-1])/2;MedianPromptRate=($orderedPrompt[0]+$orderedPrompt[-1])/2
         LoadSec=$loadSec;RuntimeBytes=$allocation.size;RuntimeGpuBytes=$effectiveGpuBytes;RuntimeReportedGpuBytes=$allocation.size_vram;EffectiveProfile=$effectiveProfile}
 }

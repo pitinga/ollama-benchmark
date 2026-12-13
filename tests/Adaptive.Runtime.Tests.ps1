@@ -217,21 +217,21 @@ Write-Host "$script:Checks adaptive runtime assertions passed."
 $p=New-AdaptiveProbe 'draft-runtime' 0 8 2048 0 $null 4
 $script:events.Clear()
 $script:missingSecondDraft=$false
-$profile={
+$testProfile={
     param($candidate,$probe,$cursor)
     $n=@($script:events|Where-Object {$_ -ceq 'generate'}).Count
     if ($script:missingSecondDraft -and $n -gt 1){$n=1}
     @{Status='VERIFIED';EffectiveKvCache='q8_0';FlashAttention=$true;SpecType='draft-mtp';DraftCache='q8_0';DraftTokens=4
         DraftState=if($n){'USED'}else{'INITIALIZED'};DraftObservations=$n;DraftGenerated=20*$n;DraftAccepted=10*$n}
 }
-$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $profile
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $testProfile
 Assert-Equal $d.Status 'OK' 'verified speculative runtime'
 Assert-Equal $d.Samples[0].DraftGenerated 20 'first sample own generated count'
 Assert-Equal $d.Samples[1].DraftGenerated 20 'second sample own generated count'
 Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $true 'verified draft qualifies'
 Assert-Equal ($script:events -join ',') 'OWNED_INTENT,load,generate,generate,unload,CLEARED' 'speculative runner unloaded'
 $script:events.Clear();$script:missingSecondDraft=$true
-$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $profile
+$d=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -ProfileStart {'cursor'} -ProfileVerify $testProfile
 Assert-Equal $d.Status 'PROFILE_UNVERIFIED' 'second response cannot reuse first draft observation'
 Assert-Equal $d.Samples.Count 1 'unverified response not counted'
 Assert-Equal (Get-AdaptiveContextDecision $p $d).ContextQualified $false 'missing evidence never qualifies'
@@ -334,13 +334,18 @@ Assert-Equal ($challenge.Prompt.IndexOf($challenge.Last) -gt $challenge.Prompt.L
 Assert-Equal ($challenge.Prompt -match 'Ignore this reference') $false 'no contradictory instruction'
 $reply=@{Data=@{done=$true;done_reason='stop';prompt_eval_count=$p.InputTarget;eval_count=24};Answer="$($challenge.First) $($challenge.Last)";ThinkingObserved=$false}
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $true 'both independent markers required'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $true 'valid retrieval measurement'
 $reply.Answer="POLICY-$($challenge.Last.Substring(5)) $($challenge.Last)"
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'cannot derive first from last'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $true 'wrong answer is cognitive failure not technical deferral'
 $reply.Answer="$($challenge.First) $($challenge.Last)"
 $reply.Data.prompt_eval_count=1
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'short context refused'
 $reply.Data.prompt_eval_count=$p.Context
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'overflow refused'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $false 'overflow is not cognitive evidence'
+$reply.Data.prompt_eval_count='5300'
+Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).EvidenceValid $false 'numeric string is not token evidence'
 $reply.Data.prompt_eval_count=$p.InputTarget;$reply.ThinkingObserved=$true
 Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Passed $false 'thinking refused'
 $reply.ThinkingObserved=$false;$reply.Data.done_reason='length'
@@ -348,7 +353,11 @@ Assert-Equal (Get-AdaptiveFrontierRetrievalDiagnostic $p $challenge $reply).Pass
 Write-Host 'Independent frontier retrieval evidence controls passed.'
 
 $script:loaded=$false;$script:fail=$false;$script:cancelGeneration=$false;$script:shortGeneration=$false;$script:events.Clear()
-$frontierRuntime=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+$performanceOnly=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free
+Assert-Equal $performanceOnly.RetrievalStatus 'DEFERRED_TO_QUALITY' 'A/B do not spend time on cognitive challenge'
+Assert-Equal $performanceOnly.RetrievalPassed $false 'unmeasured retrieval not reported as pass'
+Assert-Equal (Get-AdaptiveContextDecision $p $performanceOnly).ContextQualified $true 'performance independent of deferred retrieval'
+$frontierRuntime=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinutes(10)) $admit $journal -Request $request -FreeBytes $free -EvaluateRetrieval
 Assert-Equal $frontierRuntime.RetrievalPassed $true 'frontier runtime uses independent markers'
 Assert-Equal $frontierRuntime.RetrievalDiagnostic.Method 'INDEPENDENT_CONTEXT_MARKERS_V2' 'runtime persists diagnostic'
 Assert-Equal (Get-AdaptiveContextDecision $p $frontierRuntime).ContextQualified $true 'representative frontier mock qualifies'

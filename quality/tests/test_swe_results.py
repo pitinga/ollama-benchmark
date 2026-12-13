@@ -196,6 +196,17 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(results.ReportContractError) as caught:
             results.jest(self.put(json.dumps(data)),self.root,leaf=True)
         self.assertEqual(caught.exception.code,51)
+        assertion=data["testResults"][0]["assertionResults"][0]
+        del assertion["title"]
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,52)
+        for value,code in ((123,53),(True,53),([],54),({"secret":"value"},54)):
+            assertion["title"]=value
+            with self.assertRaises(results.ReportContractError) as caught:
+                results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+            self.assertEqual(caught.exception.code,code)
+            self.assertNotIn("secret",str(caught.exception))
         with self.assertRaises(results.ReportContractError) as caught:
             results.jest(self.put("{broken"),self.root,leaf=True)
         self.assertEqual(caught.exception.code,50)
@@ -277,3 +288,36 @@ class ReportTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+    def test_dayjs_reviewed_array_titles_follow_jest_verbose_coercion(self):
+        path="test/plugin/arraySupport.test.js"
+        suite={"name":str(self.root/path),"status":"passed","assertionResults":[
+            {"title":[2010,1,14,15,25,50,125],"status":"passed"},
+            {"title":[2010],"status":"passed"},
+            {"title":[2010,6],"status":"passed"},
+            {"title":[2010,6,10],"status":"passed"},
+            {"title":[2010,6],"status":"passed"}]}
+        def parsed():
+            return results.jest(self.put(json.dumps({"testResults":[suite]})),self.root,leaf=True)
+        rows=parsed()
+        self.assertEqual(rows,{results.raw_id(path):"PASS",
+            **{results.raw_id(path,t):"PASS" for t in
+               ("2010,1,14,15,25,50,125","2010","2010,6","2010,6,10")}})
+        self.assertEqual(results.normalize(rows,{results.raw_id(path):path},0),{path:"PASS"})
+        suite["status"]="failed"
+        suite["assertionResults"][-1]["status"]="failed"
+        with self.assertRaises(results.ReportContractError) as caught:
+            parsed()
+        self.assertEqual(caught.exception.code,44)
+        suite["status"]="passed"
+        suite["assertionResults"][-1]["status"]="passed"
+        for title in ([True],[2010,7],[2010.0],[],[{"private":"value"}]):
+            suite["assertionResults"][-1]["title"]=title
+            with self.assertRaises(results.ReportContractError) as caught:
+                parsed()
+            self.assertEqual(caught.exception.code,54)
+        suite["assertionResults"][-1]["title"]=[2010,6]
+        suite["name"]=str(self.root/"test/other.test.js")
+        with self.assertRaises(results.ReportContractError) as caught:
+            parsed()
+        self.assertEqual(caught.exception.code,54)

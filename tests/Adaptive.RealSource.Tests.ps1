@@ -41,6 +41,16 @@ try{
     $receipt.Admitted=@($receipt.Candidates|Where-Object {$_.Status -ceq 'PENDING' -and $_.Weight -ceq $fp.InitialWeight -and $_.MinimumContextAdmitted -and
         $_.Selection.Status -ceq 'SELECTION_CANDIDATE' -and $_.Selection.ActualDeveloper -ceq 'Alibaba / Qwen' -and $_.Selection.Confidence -cin @('PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION','FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT')})
     if(!$receipt.Admitted.Count){$receipt.Status='NO_VERIFIED_QWEN_INITIAL_WEIGHT';throw 'CAT-09: no verified Qwen initial-weight candidate with minimum-context geometry; no inference attempted.'}
+    # Export exactly the immutable inputs that passed the production gate.
+    # The downstream job validates both hashes, source and review linkage,
+    # then repeats its own hardware and full installed-artifact checks.
+    $export=Join-Path $env:RUNNER_TEMP 'verified-source-inputs'
+    $null=[IO.Directory]::CreateDirectory($export)
+    [IO.File]::Copy($inputs.Catalog.Path,(Join-Path $export 'catalog.json'),$false)
+    [IO.File]::Copy($inputs.Review.Path,(Join-Path $export 'review.json'),$false)
+    if((Get-FileHash -LiteralPath (Join-Path $export 'catalog.json') -Algorithm SHA256).Hash -ine $inputs.Catalog.Sha256 -or
+        (Get-FileHash -LiteralPath (Join-Path $export 'review.json') -Algorithm SHA256).Hash -ine $inputs.Review.Sha256){throw 'SOURCE: exported input identity changed.'}
+    [ordered]@{Schema=1;Commit=$env:GITHUB_SHA;PolicySha256=$fp.PolicySha256;CatalogSha256=$inputs.Catalog.Sha256;ReviewSha256=$inputs.Review.Sha256}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $export 'identity.json') -Encoding utf8
     $receipt.Status='SOURCE_ADMISSION_PASSED_NOT_MEASURED'
     Write-Host ("[SOURCE] Verified Qwen admission: {0}; runtime qualification remains mandatory." -f $receipt.Admitted.Count)
 }catch{

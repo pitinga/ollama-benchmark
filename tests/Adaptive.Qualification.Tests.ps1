@@ -255,6 +255,10 @@ Assert-Equal $fa.PolicySha256 $fp.PolicySha256 'exact configuration identity'
 $fb=Invoke-AdaptiveModelQualification $fc 8 -Frontier -Measure {param($candidate,$probe);New-TestMeasurement $probe 12}
 Assert-Equal ($fb.ContextResults.Context -join ',') '8192,65536' 'Phase B only two contexts'
 Assert-Equal $fb.QualityContext 65536 'largest verified quality context'
+$cognitiveFailure=Invoke-AdaptiveModelQualification $fc 8 -Frontier -Measure {param($candidate,$probe);New-TestMeasurement $probe 12 $false}
+Assert-Equal $cognitiveFailure.MaximumQualifiedContext 65536 'cognitive failure does not stop context performance search'
+Assert-Equal $cognitiveFailure.QualityEligible $true 'performance-qualified model admitted for real cognitive evaluation'
+Assert-Equal $cognitiveFailure.ContextResults[-1].Decision.RetrievalStatus 'FAILED' 'cognitive failure remains visible'
 $fbFallback=Invoke-AdaptiveModelQualification $fc 8 -Frontier -Measure {param($candidate,$probe);New-TestMeasurement $probe $(if($probe.Context -eq 8192){12}else{9})}
 Assert-Equal $fbFallback.QualityContext 8192 '64K failure preserves 8K'
 $slow8=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly -Measure {param($candidate,$probe);New-TestMeasurement $probe 9.99}
@@ -296,3 +300,17 @@ $unverifiedScreen=Invoke-AdaptiveModelQualification $fc 8 -Frontier -ScreenOnly 
     $m
 }
 Assert-Equal ($unverifiedScreen.Probes.Count -gt 1) $true 'no early stop on unverified cache'
+
+# Independent replay must not qualify impossible or coerced token counters.
+$boundsProbe=New-AdaptiveProbe 'frontier-counter-bounds' 0 4 $fp.MinimumContext -Frontier
+foreach($invalidInput in @($boundsProbe.Context,'5300',$true,5300.5)){
+    $badMeasurement=New-TestMeasurement $boundsProbe 12
+    $badMeasurement.Samples[0].InputTokens=$invalidInput
+    $boundsDecision=Get-AdaptiveContextDecision $boundsProbe $badMeasurement
+    Assert-Equal $boundsDecision.RateEvidenceValid $false 'invalid frontier input evidence'
+    Assert-Equal $boundsDecision.Prune $false 'invalid evidence never prunes'
+    Assert-Equal $boundsDecision.ContextQualified $false 'invalid evidence never qualifies'
+}
+$badMeasurement=New-TestMeasurement $boundsProbe 12
+$badMeasurement.Samples[0].Rate='not numeric'
+Assert-Equal (Get-AdaptiveContextDecision $boundsProbe $badMeasurement).ContextQualified $false 'malformed frontier rate fails closed'

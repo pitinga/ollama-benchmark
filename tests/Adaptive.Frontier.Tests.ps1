@@ -72,23 +72,37 @@ Assert-Equal $partialResult.PhaseA[0].Status 'UNCONFIRMED' 'partial A receipt ca
 Assert-Equal $partialResult.MaximumAchieved $false 'partial B receipt cannot stop search'
 Assert-Equal $partialResult.Finalists.Count 0 'partial B receipt cannot authorize functional evaluation'
 Assert-Equal $partialResult.Completed $false 'partial receipts require resume'
-# A completed retrieval failure is not a speed cut and must not be
-# reported as entering functional phase with no eligible configuration.
+# Cognitive retrieval failure is neither a speed cut nor a reason to
+# fabricate a functional score. Keep measured finalists for Phase C.
 $script:events.Clear()
 $noRetrieval={param($variant,$cache,$stage,$screen,$deadline)
     $r=& $service $variant $cache $stage $screen $deadline
     foreach($m in $r.Qualification.Measurements){$m.RetrievalPassed=$false}
-    foreach($rung in $r.Qualification.ContextResults){$rung.Outcome='NOT_QUALIFIED'}
     $r.Qualification.Prune=$false
     $r
 }
 $onlySmall=@($variants|Where-Object {$_.ParametersB -eq 0.5})
 $noRetrievalResult=Invoke-AdaptiveFrontierSearch $onlySmall $noRetrieval ([datetime]::UtcNow.AddMinutes(5))
-Assert-Equal $noRetrievalResult.PhaseA[0].Status 'NOT_QUALIFIED' 'completed retrieval failure distinct from speed cut'
-Assert-Equal $noRetrievalResult.Phase 'A' 'no false phase C'
-Assert-Equal $noRetrievalResult.StopReason 'NO_QUALIFIED_SIZE' 'no survivor explicit'
-Assert-Equal $noRetrievalResult.Finalists.Count 0 'no invalid quality finalist'
+Assert-Equal $noRetrievalResult.PhaseA[0].Status 'PASS' 'retrieval failure does not block performance'
+Assert-Equal $noRetrievalResult.Phase 'C' 'performance finalists proceed to cognitive evaluation'
+Assert-Equal ($noRetrievalResult.Finalists.Count -gt 0) $true 'performance finalists retained'
+Assert-Equal $noRetrievalResult.FunctionalComplete $false 'no synthetic quality score'
+Assert-Equal @($noRetrievalResult.Finalists|Where-Object RetrievalStatus -ne 'FAILED').Count 0 'failed cognitive evidence remains visible'
 $failed=$false;$variants[-1].BranchVerified=$false
 try{Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5))|Out-Null}catch{$failed=$true}
 Assert-Equal $failed $true 'no unreviewed branch proof'
 Write-Host 'Frontier A/B/C scheduling, precision, context, and finalist tests passed.'
+
+# Historical cut never removes equal/smaller sizes or previously attempted digests.
+$script:events.Clear()
+$variants[-1].BranchVerified=$true
+$history=@{BranchKey=$variants[0].BranchKey;ParametersB=1.5;Digest=('a'*64);Receipt=('b'*64);Queue=('c'*64);HistorySha256=('d'*64)}
+$attemptedDigest=(@($variants|Where-Object {$_.ParametersB -eq 7 -and $_.Quantization -ceq 'Q2_K'}))[0].Digest
+$cross=Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5)) -HistoricalCut $history -PreviouslyAttemptedDigests @($attemptedDigest)
+Assert-Equal ($cross.PhaseA.Status -join ',') 'PASS,PASS,PASS,PRUNED_COMPARABLE_DESCENDANT,PRUNED_COMPARABLE_DESCENDANT' 'historical cut preserves equal and attempted sizes'
+Assert-Equal $cross.PhaseA[3].AncestorQueue $history.Queue 'historical queue locator retained'
+Assert-Equal $cross.PhaseA[3].HistorySha256 $history.HistorySha256 'historical immutable locator retained'
+$history.BranchKey='other'
+$failed=$false
+try{Invoke-AdaptiveFrontierSearch $variants $service ([datetime]::UtcNow.AddMinutes(5)) -HistoricalCut $history|Out-Null}catch{$failed=$true}
+Assert-Equal $failed $true 'historical proof cannot cross branch'

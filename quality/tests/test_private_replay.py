@@ -98,6 +98,14 @@ class PrivateReplayTests(unittest.TestCase):
                 options, provenance = run.adaptive_settings(args, "a" * 64)
                 self.assertEqual(options["num_ctx"], target)
                 self.assertEqual(provenance["qualified_context"], target)
+                sample = q["Measurements"][-1]["Samples"][0]
+                original_input = sample["InputTokens"]
+                for invalid_input in (target, str(original_input), True, float(original_input)):
+                    sample["InputTokens"] = invalid_input
+                    path.write_text(json.dumps(data))
+                    with self.assertRaises(run.InfrastructureError):
+                        run.adaptive_settings(args, "a" * 64)
+                sample["InputTokens"] = original_input
                 q["PolicySha256"] = "f" * 64
                 path.write_text(json.dumps(data))
                 with self.assertRaises(run.InfrastructureError):

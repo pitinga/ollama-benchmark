@@ -1,11 +1,6 @@
 name: Copilot Static Review
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/overnight-benchmark]
-    paths:
-      - '.github/workflows/copilot-review.yml'
-      - 'docs/review/copilot-static-review.md'
 permissions:
   contents: read
   copilot-requests: write

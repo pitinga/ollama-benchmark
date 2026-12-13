@@ -40,6 +40,16 @@ function Get-AdaptiveContextDecision {
     $valid=$Measurement.Status -ceq 'OK' -and $Measurement.Id -ceq $Probe.Id -and
         $Measurement.Context -eq $Probe.Context -and $Measurement.Stable -eq $true -and $samples.Count -ge $Probe.Repeats
     foreach ($sample in $samples) {
+        if($isFrontierProbe){
+            # Independently reject malformed or over-context counters on replay.
+            $inputCount=$sample.InputTokens;$outputCount=$sample.OutputTokens
+            if(($inputCount -isnot [int] -and $inputCount -isnot [long]) -or
+                ($outputCount -isnot [int] -and $outputCount -isnot [long]) -or
+                $inputCount -lt 0 -or $outputCount -lt 0 -or
+                $inputCount -gt $Probe.Context -or $outputCount -gt ($Probe.Context-$inputCount) -or
+                ($sample.Rate -isnot [int] -and $sample.Rate -isnot [long] -and $sample.Rate -isnot [double] -and
+                 $sample.Rate -isnot [single] -and $sample.Rate -isnot [decimal])){$valid=$false;continue}
+        }
         if ($sample.Status -cne 'OK' -or $sample.InputTokens -lt [math]::Floor($Probe.InputTarget*0.8) -or
             $sample.OutputTokens -lt $Probe.OutputTarget -or $sample.DoneReason -cnotin @('stop','length')) {$valid=$false}
         if ($Probe.DraftNumPredict -gt 0 -and ($null -eq $sample.DraftObservations -or $sample.DraftObservations -lt 1 -or
@@ -54,10 +64,19 @@ function Get-AdaptiveContextDecision {
             if (($samples|ForEach-Object {$_.$counter}|Measure-Object -Sum).Sum -gt $Measurement.EffectiveProfile.$counter){$valid=$false}
         }
     }
+    if($isFrontierProbe -and !$valid){
+        return [ordered]@{Status='UNCONFIRMED';ValidSamples=0;MinimumRate=$null;MaximumRate=$null;Prune=$false;QualityEligible=$false
+            RateEvidenceValid=$false;ContextEvidenceValid=$false;ContextQualified=$false;RetrievalStatus='UNCONFIRMED';RetrievalPassed=$false}
+    }
     $retrieval=(!$Probe.Retrieval -or $Measurement.RetrievalPassed -eq $true)
-    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrieval -Stable:$valid -ContextTokens $Probe.Context -Frontier:$isFrontierProbe
+    $retrievalGate=(!$decisionPolicy.RetrievalDecisionEnabled -or $retrieval)
+    $d=Get-AdaptiveRateDecision -Samples $samples -ScreeningComplete -RepresentativeContext:$valid -RetrievalPassed:$retrievalGate -Stable:$valid -ContextTokens $Probe.Context -Frontier:$isFrontierProbe
     $d.RateEvidenceValid=[bool]($valid -and $d.ValidSamples -eq $samples.Count)
-    $d.ContextEvidenceValid=[bool]($d.RateEvidenceValid -and $retrieval)
+    $d.ContextEvidenceValid=[bool]($d.RateEvidenceValid -and $retrievalGate)
+    if($isFrontierProbe){
+        $d.RetrievalStatus=if($Measurement.RetrievalStatus){$Measurement.RetrievalStatus}elseif($retrieval){'PASSED'}else{'FAILED'}
+        $d.RetrievalPassed=[bool]$retrieval
+    }
     $d.ContextQualified=[bool]($d.ContextEvidenceValid -and $d.MinimumRate -ge $decisionPolicy.QualityMinTokensPerSecond)
     $d.QualityEligible=[bool]($d.QualityEligible -and $d.ContextQualified)
     if (!$d.RateEvidenceValid) {$d.Prune=$false;$d.Status='UNCONFIRMED'}
@@ -71,7 +90,7 @@ function Invoke-AdaptiveRungProbe {
 }
 function Get-AdaptiveRungBest {
     param([object[]]$Rows)
-    # Prefer a retrieval-valid workload, then the greatest confirmed minimum
+    # Prefer a workload that passes the applicable policy, then the greatest confirmed minimum
     # generation speed; failed measurements never replace a valid baseline.
     $Rows|Sort-Object -Property @{Expression={[int]$_.Decision.ContextEvidenceValid};Descending=$true},
         @{Expression={[int]$_.Decision.RateEvidenceValid};Descending=$true},

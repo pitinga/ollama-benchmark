@@ -408,7 +408,7 @@ try {
     $profileStart={param($c,$p) New-AdaptiveLogCursor $session}
     $profileVerify={param($c,$p,$cursor) Get-AdaptiveRunnerLaunchEvidence (Read-AdaptiveFreshLog $session $cursor) $cache -Probe $p}
     $measure={param($c,$p)
-        Invoke-AdaptiveRuntimeProbe $c $p $deadline $admit $journal -Request $request -ProfileStart $profileStart -ProfileVerify $profileVerify}
+        Invoke-AdaptiveRuntimeProbe $c $p $deadline $admit $journal -Request $request -ProfileStart $profileStart -ProfileVerify $profileVerify -EvaluateRetrieval:($cache -ceq 'q4_0')}
     Write-Host 'REAL_CI: starting real CPU runtime probe.'
     $result=Invoke-AdaptiveCheckpointedProbe $store $local $probe $measure
     [ordered]@{Stage='RUNTIME_PROBE';Status=$result.Status;ProfileStatus=$result.EffectiveProfile.Status;

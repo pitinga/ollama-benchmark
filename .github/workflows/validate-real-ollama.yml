@@ -2,7 +2,7 @@ name: Validate Real Ollama Integration
 on:
   workflow_dispatch:
   push:
-    branches: ['feature/**']
+    branches: [main]
     paths:
       - '.github/workflows/validate-real-ollama.yml'
       - 'tests/Adaptive.RealOllama.Tests.ps1'
@@ -32,7 +32,7 @@ on:
       - 'LICENSE'
       - 'docs/V3.8-RC-RUNBOOK.md'
   pull_request:
-    branches: [main]
+    branches: [main, develop]
     types: [ready_for_review]
 permissions:
   contents: read
@@ -68,6 +68,13 @@ jobs:
           path: ${{ runner.temp }}/qwen-source-admission.json
           if-no-files-found: ignore
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success()
+        with:
+          name: verified-source-inputs
+          path: ${{ runner.temp }}/verified-source-inputs
+          if-no-files-found: error
+          retention-days: 7
   real-cpu-smoke:
     needs: source-admission
     runs-on: windows-latest
@@ -76,6 +83,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-source-inputs
+          path: ${{ runner.temp }}/verified-source-inputs
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
@@ -195,6 +206,12 @@ jobs:
           $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
           $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
           $root=Join-Path $dir 'ollama-benchmark-adaptive/state/ollama-benchmark-adaptive'
+          $sourceInputs=Join-Path $env:RUNNER_TEMP 'verified-source-inputs'
+          $sourceIdentity=Get-Content -LiteralPath (Join-Path $sourceInputs 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
+          . (Join-Path $PWD 'adaptive/Policy.ps1')
+          if($sourceIdentity.Schema -ne 1 -or $sourceIdentity.Commit -cne $env:GITHUB_SHA -or $sourceIdentity.PolicySha256 -cne (Get-AdaptiveFrontierPolicy).PolicySha256){throw 'E2E: verified input source/policy mismatch.'}
+          $pinned=@{CatalogPath=(Join-Path $sourceInputs 'catalog.json');CatalogSha256=$sourceIdentity.CatalogSha256;ReviewPath=(Join-Path $sourceInputs 'review.json');ReviewSha256=$sourceIdentity.ReviewSha256}
+          if((Get-FileHash -LiteralPath $pinned.CatalogPath -Algorithm SHA256).Hash -ine $pinned.CatalogSha256 -or (Get-FileHash -LiteralPath $pinned.ReviewPath -Algorithm SHA256).Hash -ine $pinned.ReviewSha256){throw 'E2E: verified input hash mismatch.'}
           $savedPath=$env:PATH
           $budgetMinutes=15
           $campaignTimer=[Diagnostics.Stopwatch]::StartNew()
@@ -203,7 +220,7 @@ jobs:
           $foreign.Start()
           try {
             $env:PATH="$([IO.Path]::GetDirectoryName($pwsh));$env:SystemRoot\System32;$env:SystemRoot"
-            & $pwsh -NoProfile -NonInteractive -File $script -Hours 0.25 -OllamaExecutable $ollama
+            & $pwsh -NoProfile -NonInteractive -File $script -Hours 0.25 -OllamaExecutable $ollama -CatalogPath $pinned.CatalogPath -CatalogSha256 $pinned.CatalogSha256 -ReviewPath $pinned.ReviewPath -ReviewSha256 $pinned.ReviewSha256
             if ($LASTEXITCODE -ne 0){throw 'E2E: distributed benchmark failed.'}
             $other=@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object LocalPort -eq 11435)
             if ($other.Count -ne 1 -or $other[0].OwningProcess -ne $PID){throw 'E2E: foreign listener was not preserved.'}

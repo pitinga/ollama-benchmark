@@ -2,12 +2,20 @@
 # Generated single-file Ollama Benchmark V3.8 distribution.
 [CmdletBinding()]
 param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,[switch]$WithFunctional,
-    [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12)
+    [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12,
+    [string]$CatalogPath,[string]$CatalogSha256,[string]$ReviewPath,[string]$ReviewSha256)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference=$false
 if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cnotin @('7.6.10','7.7.0')){throw 'Windows and PowerShell 7.6.10 (LTS) or the previously tested 7.7.0 required.'}
 if (@(@($ExtractOnly,$CheckOnly,$PrepareOnly)|Where-Object {$_}).Count -gt 1){throw 'Choose one preparation/check mode.'}
+$pinned=@(@($CatalogPath,$CatalogSha256,$ReviewPath,$ReviewSha256)|Where-Object {$_}).Count
+if($pinned -notin @(0,4) -or ($pinned -and ($ExtractOnly -or $CheckOnly -or $PrepareOnly))){throw 'PACKAGE: supply all four pinned input parameters only for execution.'}
+$pinnedInputs=@{}
+if($pinned){
+    if($CatalogSha256 -cnotmatch '^[a-f0-9]{64}$' -or $ReviewSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'PACKAGE: invalid pinned input SHA256.'}
+    $pinnedInputs=@{CatalogPath=$CatalogPath;CatalogSha256=$CatalogSha256;ReviewPath=$ReviewPath;ReviewSha256=$ReviewSha256}
+}
 $expected='__BUNDLE_SHA256__'
 $payload=@'
 __BUNDLE_BASE64__
@@ -188,7 +196,7 @@ try {
         if ($Python){Write-Warning 'Python is not used in the default performance/heuristic mode.'}
         $OllamaExecutable=Resolve-PackageOllama $OllamaExecutable
         Assert-PackageTree $runtime $manifest $manifestBytes
-        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:($CheckOnly -or $PrepareOnly)
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:($CheckOnly -or $PrepareOnly) @pinnedInputs
         return
     }
     # Optional legacy isolated evaluator: fail before any expensive installs
@@ -238,7 +246,7 @@ try {
         }
         Assert-PackageTree $runtime $manifest $manifestBytes
         if ($PrepareOnly){return}
-        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly -WithFunctional
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly -WithFunctional @pinnedInputs
     }finally{
         foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')}
     }

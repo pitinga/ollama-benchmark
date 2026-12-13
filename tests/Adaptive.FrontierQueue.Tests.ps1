@@ -43,3 +43,18 @@ $script:attemptedNames.Clear()
 Invoke-AdaptiveFrontierQueue 'unused' ('a'*64) $nodes ([datetime]::UtcNow.AddMinutes(5)) $deny {throw 'unexpected inference'} $save {throw 'unexpected quality'} {throw 'unexpected Q5'}
 Assert-FrontierQueue $script:attemptedNames[0] $nodes[1].Name 'unattempted comparable-priority branch first'
 Write-Host 'Frontier branch fairness controls passed.'
+
+# Current frontier history must vary only by catalog/review identity.
+$fp=Get-AdaptiveFrontierPolicy
+$scopeFixture=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder=$fp.Methodology;PolicySha256=$fp.PolicySha256
+    CatalogSha256=('1'*64);ReviewSha256=('2'*64);SourceSha256=('3'*64);ExecutableSha256=('4'*64)
+    Hardware=@{RamBytes=8GB};Workload=(Get-AdaptivePolicy -Frontier);EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1'
+    SelectionPolicy='REVIEWED_SOURCE_V1';Caches=$fp.Caches;FrontierPolicy=$fp;OllamaVersion='0.40.21'}
+$firstScope=Get-AdaptivePrivateBranchHistoryScope $scopeFixture
+Assert-FrontierQueue ($firstScope -cmatch '^[a-f0-9]{64}$') $true 'current frontier has a valid history scope'
+$scopeFixture.CatalogSha256='5'*64;$scopeFixture.ReviewSha256='6'*64
+Assert-FrontierQueue (Get-AdaptivePrivateBranchHistoryScope $scopeFixture) $firstScope 'compatible batches share history'
+$scopeFixture.ExecutableSha256='7'*64
+Assert-FrontierQueue ((Get-AdaptivePrivateBranchHistoryScope $scopeFixture) -cne $firstScope) $true 'changed executable invalidates inherited history'
+$scopeFixture.PolicySha256='8'*64
+Assert-FrontierQueue ($null -eq (Get-AdaptivePrivateBranchHistoryScope $scopeFixture)) $true 'incompatible benchmark policy cannot inherit history'

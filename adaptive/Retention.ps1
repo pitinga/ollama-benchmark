@@ -198,8 +198,8 @@ function Invoke-AdaptiveStageReclamationLocked {
         $free=[long](& $DiskFreeBytes $Root)
         if ($candidate.Priority -ge 2 -and $free -ge $floor -and $AdditionalBytes -le $free-$floor) {break}
         & $SafetyGuard
-        $event=Invoke-AdaptiveStageEvictionLocked $Root $candidate.Digest $candidate.Decision $DeadlineUtc $DiskFreeBytes $SafetyGuard $RemoveFile
-        if ($event) {$events.Add($event)}
+        $evictionEvent=Invoke-AdaptiveStageEvictionLocked $Root $candidate.Digest $candidate.Decision $DeadlineUtc $DiskFreeBytes $SafetyGuard $RemoveFile
+        if ($evictionEvent) {$events.Add($evictionEvent)}
     }
     $free=[long](& $DiskFreeBytes $Root)
     [ordered]@{Status=if($free -ge $floor -and $AdditionalBytes -le $free-$floor){'SPACE_AVAILABLE'}else{'DISK_ADMISSION_DEFERRED'}
