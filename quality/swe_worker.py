@@ -307,7 +307,8 @@ def evaluate(payload):
                         44:"SWE_JEST_CONFLICTING_OUTCOMES",45:"SWE_REPORT_AGGREGATE_BUDGET",
                         46:"SWE_MAVEN_SYMBOL_UNRESOLVED",47:"SWE_JAVA_COMPILER_INCOMPATIBLE",
                         48:"SWE_NATIVE_BUILD_EXECUTION_BLOCKED",49:"SWE_TEST_EXECUTION_SKIPPED",50:"SWE_JEST_JSON_INVALID",
-                        51:"SWE_JEST_ASSERTION_ID_INVALID"}.get(
+                        51:"SWE_JEST_ASSERTION_ID_INVALID",52:"SWE_JEST_ASSERTION_ID_MISSING",
+                        53:"SWE_JEST_ASSERTION_ID_SCALAR",54:"SWE_JEST_ASSERTION_ID_STRUCTURED"}.get(
                             proc.returncode,"SWE_RECIPE_RUNNER_FAILED")
             raise HarnessError(diagnostic)
         if not output.is_file() or output.is_symlink() or output.stat().st_size>16*1024**2:

@@ -399,6 +399,11 @@ try {
     $context=@{Root=$root;Nodes=$rows;QueueIdentity=$queueId}
     Assert-Equal ($null -eq (Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review)) $true 'no durable permission'
     Assert-Equal $ref.Profiles.Count 2 'two Q4 profile fixtures'
+    $validReferences=@($ref.Profiles)
+    $ref.Profiles+=@($validReferences[0])
+    Assert-Throws {Get-AdaptivePrivateQ5Headroom $root $rows $queueId} 'duplicate cache cannot provide headroom'
+    Assert-Throws {Get-AdaptivePrivateQ5AuthorizationRecord $root $rows $queueId $q5} 'duplicate cache cannot authorize Q5'
+    $ref.Profiles=$validReferences
     Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $true 'headroom still confirmed after second cache'
     $headroom=Get-AdaptivePrivateQ5Headroom $root $rows $queueId
     Assert-Equal $headroom.PairKey (Get-AdaptiveReviewedPairKey $q5) 'exact structural key'

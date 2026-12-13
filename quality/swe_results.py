@@ -185,7 +185,15 @@ def jest(path, root, leaf=False):
                 failed+=state=="FAIL"
                 if state=="FAIL" and suite_state!="FAIL":
                     raise ReportContractError("Jest assertion contradicts suite status",42)
-            title=test.get("title" if leaf else "fullName")
+            field="title" if leaf else "fullName"
+            # Distinguish malformed JSON shape without logging any raw
+            # assertion name or accepting a fabricated identity.
+            if field not in test:
+                raise ReportContractError("Missing Jest assertion identity field",52)
+            title=test[field]
+            if title is not None and not isinstance(title,str):
+                code=53 if type(title) in (int,float,bool) else 54
+                raise ReportContractError("Non-string Jest assertion identity",code)
             # Upstream's verbose regex cannot identify an empty leaf title.
             # Count it for suite/exit consistency, but never manufacture an ID.
             if leaf and isinstance(title,str):

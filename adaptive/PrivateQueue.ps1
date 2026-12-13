@@ -710,6 +710,13 @@ function Get-AdaptivePrivateWeightComparisons {
 function Get-AdaptivePrivateQ5Headroom {
     param([string]$Root,$Nodes,[string]$QueueIdentity)
     $policy=Get-AdaptivePolicy
+    $fp=Get-AdaptiveFrontierPolicy
+    $queueIdentityPath=Join-Path $Root "private-queues/$QueueIdentity/identity.json"
+    $queueRecord=if([IO.File]::Exists($queueIdentityPath)){
+        Read-AdaptivePrivateBranchHistoryJson $queueIdentityPath $QueueIdentity
+    }
+    $isFrontier=($queueRecord.EvaluationOrder -ceq $fp.Methodology)
+    if($isFrontier -and $queueRecord.PolicySha256 -cne $fp.PolicySha256){throw 'Q5: queue policy mismatch.'}
     foreach($group in @(Get-AdaptivePrivateWeightComparisons $Nodes)){
         $ref=@($Nodes|Where-Object {$_.Digest -ceq $group.ReferenceDigest -and $_.Name -ceq $group.ReferenceName})[0]
         $q5=@($group.Variants|Where-Object {$_.Quantization -ceq 'Q5_K_M'})
@@ -720,14 +727,17 @@ function Get-AdaptivePrivateQ5Headroom {
         if ($delta -le 0){$decision.Reason='INVALID_WEIGHT_DELTA';$decision;continue}
         $decision.RequiredFreeBytes=[long][math]::Ceiling($delta*1.10+$policy.ReserveRamBytes+$policy.ConditionalWeightMarginBytes)
         $bestMinimum=-1L
+        Assert-AdaptiveUniqueCacheEvidence @($ref.Profiles) -Scope 'Q4 headroom'
         foreach($profileReceipt in @($ref.Profiles|Sort-Object Cache)){
             $data=Get-AdaptivePrivateQueueProfileEvidence $Root $profileReceipt $ref.Digest $QueueIdentity
             if ($data.Completed -ne $true -or $data.TraversalFinished -ne $true -or @($data.Qualifications).Count -ne 1){continue}
             $qual=$data.Qualifications[0]
-            if($qual.Methodology -ceq (Get-AdaptiveFrontierPolicy).Methodology){
+            # Current queues must never authorize a Q5 using a legacy
+            # qualification (or vice versa), even if RAM evidence is valid.
+            if(($qual.Methodology -ceq $fp.Methodology) -ne $isFrontier){continue}
+            if($isFrontier){
                 # Stable first-cache authorization, same-size Q4 reference,
                 # and conservative measured free RAM. Q5 rechecks live RAM.
-                $fp=Get-AdaptiveFrontierPolicy
                 if($profileReceipt.Cache -cne $fp.InitialCache -or $data.EvaluationStage -cne $fp.PhaseB){continue}
                 $exact=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $ref $profileReceipt 'B'
                 if(!$exact -or !$exact.Terminal){continue}

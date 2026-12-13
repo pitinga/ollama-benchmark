@@ -196,6 +196,17 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(results.ReportContractError) as caught:
             results.jest(self.put(json.dumps(data)),self.root,leaf=True)
         self.assertEqual(caught.exception.code,51)
+        assertion=data["testResults"][0]["assertionResults"][0]
+        del assertion["title"]
+        with self.assertRaises(results.ReportContractError) as caught:
+            results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+        self.assertEqual(caught.exception.code,52)
+        for value,code in ((123,53),(True,53),([],54),({"secret":"value"},54)):
+            assertion["title"]=value
+            with self.assertRaises(results.ReportContractError) as caught:
+                results.jest(self.put(json.dumps(data)),self.root,leaf=True)
+            self.assertEqual(caught.exception.code,code)
+            self.assertNotIn("secret",str(caught.exception))
         with self.assertRaises(results.ReportContractError) as caught:
             results.jest(self.put("{broken"),self.root,leaf=True)
         self.assertEqual(caught.exception.code,50)
