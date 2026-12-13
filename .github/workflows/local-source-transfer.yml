@@ -7,7 +7,8 @@ permissions:
   contents: read
 jobs:
   transfer:
-    if: ${{ github.run_attempt == 1 && github.event.head_commit.message == 'chore: one-shot local source transfer 8455366' }}
+    if: >-
+      ${{ github.run_attempt == 1 && github.event.head_commit.message == 'chore: repair one-shot local source transfer 8455366' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
