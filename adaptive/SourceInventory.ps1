@@ -731,7 +731,7 @@ function Get-AdaptiveDocumentedRegistryEvidence {
     param($Catalog,[datetime]$Deadline,
         [scriptblock]$DocumentFetcher={param($doc,$until) Get-AdaptiveRegistryPublicationDocumentBytes $doc $until},
         [scriptblock]$ManifestFetcher={param($family,$tag,$until) Get-AdaptiveRegistryManifest $family $tag $until -IncludeRaw},
-        $PreviousSelection)
+        $PreviousSelection,[string]$PreferredWeight='Q2_K')
     if($PreviousSelection){Assert-AdaptiveDocumentedRegistryEvidence $PreviousSelection}
     $previousProof=$PreviousSelection.RegistryPublicationEvidence
     $docs=[Collections.Generic.List[object]]::new();$bindings=[Collections.Generic.List[object]]::new();$receipts=[Collections.Generic.List[object]]::new()
@@ -749,14 +749,13 @@ function Get-AdaptiveDocumentedRegistryEvidence {
             $tags=@(Get-AdaptiveDocumentedRegistryTags $doc $raw)
             $sourceSha=Get-AdaptiveSha256 $raw
             $docs.Add([ordered]@{Id=$doc.Id;Sha256=$sourceSha;GitBlob=$doc.GitBlob;BytesBase64=[Convert]::ToBase64String($raw)})
-            $initialWeight=(Get-AdaptiveFrontierPolicy).InitialWeight
             $targets=@(foreach($candidate in $Catalog.Candidates){
                 if($candidate.Status -cne 'REMOTE_REVIEW_REQUIRED' -or $candidate.DraftConfig){continue}
                 if($candidate.Name -cin $tags){[ordered]@{Candidate=$candidate;PublisherTag=$null};continue}
                 $publisherTag=Get-AdaptiveDocumentedVariantParent $doc $candidate
                 if($publisherTag -and $publisherTag -cin $tags){[ordered]@{Candidate=$candidate;PublisherTag=$publisherTag}}
             })
-            foreach($entry in @($targets|Sort-Object @{Expression={if($_.PublisherTag -and $_.Candidate.Quantization -ceq $initialWeight){0}elseif(!$_.PublisherTag){1}else{2}}},@{Expression={$_.Candidate.SizeBytes}},@{Expression={$_.Candidate.Name}})){
+            foreach($entry in @($targets|Sort-Object @{Expression={if($_.PublisherTag -and $_.Candidate.Quantization -ceq $PreferredWeight){0}elseif(!$_.PublisherTag){1}else{2}}},@{Expression={$_.Candidate.SizeBytes}},@{Expression={$_.Candidate.Name}})){
                 $target=$entry.Candidate;$name=$target.Name
                 if(@($Catalog.Candidates|Where-Object Name -ceq $name).Count -ne 1){continue}
                 $savedBindings=@($previousProof.Bindings|Where-Object {$_.DocumentId -ceq $doc.Id -and $_.DocumentedTag -ceq $name -and $_.ManifestDigest -ceq $target.Digest -and [string]$_.PublisherTag -ceq [string]$entry.PublisherTag})
@@ -872,7 +871,7 @@ function Set-AdaptiveAutomaticReviewedSelection {
         [scriptblock]$Fetcher={param($repo,$kind,$revision,$until) Get-AdaptiveHuggingFaceSourceBytes $repo $kind $revision $until},
         $Claims=(Get-AdaptiveReviewedSourceClaims),[switch]$EnablePublisherDiscovery,[switch]$EnableHistoricalSources,
         [switch]$EnablePagination,$PreviousSelection,[switch]$EnableDocumentedRegistry,
-        [ValidateRange(1,64)][int]$MaximumDynamicRepositories=16,[ValidateRange(1,64)][int]$SourceThrottleLimit=16)
+        [ValidateRange(1,64)][int]$MaximumDynamicRepositories=16,[ValidateRange(1,64)][int]$SourceThrottleLimit=16,[string]$PreferredWeight='Q2_K')
     $reviewed=[Collections.Generic.List[object]]::new()
     $observations=[Collections.Generic.List[object]]::new()
     $conflicts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -933,7 +932,7 @@ function Set-AdaptiveAutomaticReviewedSelection {
         # receive their own bounded review instead of inheriting a prior receipt.
         $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
         $docDeadline=[datetime]::UtcNow.AddSeconds([math]::Max(0,[math]::Min(25,$remaining/2)))
-        $publication=Get-AdaptiveDocumentedRegistryEvidence $Catalog $docDeadline -PreviousSelection $PreviousSelection
+        $publication=Get-AdaptiveDocumentedRegistryEvidence $Catalog $docDeadline -PreviousSelection $PreviousSelection -PreferredWeight $PreferredWeight
     }
     if($EnablePublisherDiscovery){
         $batch=if($PSBoundParameters.ContainsKey('Fetcher')){

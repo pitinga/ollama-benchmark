@@ -44,14 +44,12 @@ try {
     $frontierPolicy=Get-AdaptiveFrontierPolicy
     $hardware=Get-AdaptivePilotHardware
     if ($AutoReview) {
-        $inputSources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
-            [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
-        })
-        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_STRICT_SOURCE_V1';PolicySha256=$frontierPolicy.PolicySha256;TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
+        $inputSources=@(Get-AdaptiveStageSourceRecords $PSScriptRoot 'Catalog')
+        $inputIdentity=[ordered]@{Schema=1;Policy='AUTO_INPUTS_STRICT_SOURCE_V1';PolicySha256=$frontierPolicy.PolicySha256;PreferredWeight=$frontierPolicy.InitialWeight;TotalRamBytes=$hardware.RamBytes;Hardware=$hardware
             SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $inputSources));LicenseReferenceSha256=(Get-AdaptiveLicenseReferenceIdentity)
             ExecutableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
             PinnedCatalogSha256=$CatalogSha256;OllamaVersion='0.40.21'}
-        $inputs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Refresh:$RefreshInputs -PinnedCatalogPath $CatalogPath -PinnedCatalogSha256 $CatalogSha256 -PrefetchNext:$Discover -AlternateBatches:$Discover
+        $inputs=Get-AdaptiveAutomaticQueueInputs $root $inputIdentity $deadline -Refresh:$RefreshInputs -PinnedCatalogPath $CatalogPath -PinnedCatalogSha256 $CatalogSha256 -PrefetchNext:$Discover -AlternateBatches:$Discover -PreferredWeight $frontierPolicy.InitialWeight
         $CatalogPath=$inputs.Catalog.Path;$CatalogSha256=$inputs.Catalog.Sha256
         $ReviewPath=$inputs.Review.Path;$ReviewSha256=$inputs.Review.Sha256
         Write-Host "Automatic batch: $($inputs.BatchRole) | Catalog: $CatalogSha256 | Review: $ReviewSha256"
@@ -69,9 +67,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     $initialAdmitted=@($nodes|Where-Object InitialStatus -ceq 'PENDING').Count
     Write-Host ("[{0:HH:mm:ss}] [QUEUE] {1} discovered; {2} admitted; {3} waiting for Q4 evidence" -f (Get-Date),$nodes.Count,$initialAdmitted,@($nodes|Where-Object InitialStatus -ceq 'WAITING_Q4_EVIDENCE').Count)
     foreach($statusGroup in @($nodes|Group-Object -Property { [string]$_['Status'] }|Sort-Object Count -Descending)){Write-Host ("[QUEUE] {0}: {1}" -f $statusGroup.Name,$statusGroup.Count)}
-    $sources=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
-        [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
-    })
+    $sources=@(Get-AdaptiveStageSourceRecords $PSScriptRoot 'Queue')
     $sources+=@([ordered]@{Name='queue-entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $sources+=@([ordered]@{Name='license-references';Hash=(Get-AdaptiveLicenseReferenceIdentity)})
     $identity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder=$frontierPolicy.Methodology;PolicySha256=$frontierPolicy.PolicySha256;CatalogSha256=$CatalogSha256;ReviewSha256=$ReviewSha256;Hardware=$hardware

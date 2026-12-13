@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Scheduler','Qualification','Checkpoint','Download','OwnedServer','RemoteCatalog','PrivateQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
+foreach($module in @('Policy','Metadata','Scheduler','Qualification','Checkpoint','Download','OwnedServer','RemoteCatalog','PrivateQueue','Advanced','Frontier','FrontierQueue')) {. (Join-Path $PSScriptRoot "../adaptive/$module.ps1")}
 function Assert-Equal($Actual,$Expected,[string]$Label){if($Actual -cne $Expected){throw "$Label : expected $Expected got $Actual"}}
 function Candidate($Family,$Tag,$Digest,$Size,$Quant='Q4_K_M'){
     [ordered]@{Name="$Family"+':'+$Tag;Family=$Family;Tag=$Tag;Digest=$Digest;ParametersB=$Size;SizeBytes=$Size*1GB
@@ -102,6 +102,30 @@ function Make-Profile([string]$Cache,[double]$Rate,[bool]$Complete=$true,[string
     $data=Get-AdaptiveJsonBytes $summary
     Write-AdaptiveAtomicBytes (Join-Path $dir 'performance-summary.json') $data -Replace
     @{Cache=$Cache;Campaign=$id;SummarySha256=(Get-AdaptiveSha256 $data)}
+}
+# Construct actual hash-linked current frontier evidence using synthetic observations.
+function New-FrontierFileProfile {
+    param([string]$FixtureRoot,[string]$FixtureQueue,[string]$FixtureDigest,[string]$FixtureCache,
+        [ValidateSet('A','B')][string]$FixturePhase,[double]$FixtureRate,[long]$FixtureRam,$FixtureQueueRecord)
+    $fp=Get-AdaptiveFrontierPolicy
+    $identity=[ordered]@{Protocol='3.8';Mode='PRIVATE_STAGED_MODEL_PILOT';QueueIdentity=$FixtureQueue;ManifestDigest=$FixtureDigest
+        RuntimeProfile=[ordered]@{RequestedKvCache=$FixtureCache;ExecutableSha256=$FixtureQueueRecord.ExecutableSha256}
+        Methodology=$fp.Methodology;PolicySha256=$fp.PolicySha256;Hardware=$FixtureQueueRecord.Hardware;Workload=$FixtureQueueRecord.Workload;OllamaVersion=$FixtureQueueRecord.OllamaVersion}
+    $identityBytes=Get-AdaptiveJsonBytes $identity;$id=Get-AdaptiveSha256 $identityBytes
+    $dir=Join-Path $FixtureRoot $id;$null=[IO.Directory]::CreateDirectory($dir)
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'identity.json') $identityBytes -Replace
+    $candidate=@{Name='benchmark-model:latest';Digest=$FixtureDigest;MaxContext=$fp.TargetContext;Blocks=24}
+    $qualification=Invoke-AdaptiveModelQualification $candidate 4 -Frontier -ScreenOnly:($FixturePhase -ceq 'A') -Measure {
+        param($measuredCandidate,$measuredProbe)
+        @{Id=$measuredProbe.Id;Context=$measuredProbe.Context;Status='OK';Stable=$true;RetrievalPassed=$false
+          EffectiveProfile=@{Status='VERIFIED';EffectiveKvCache=$FixtureCache;FlashAttention=$true};MinFreeRamBytes=$FixtureRam
+          Samples=@(1..$measuredProbe.Repeats|ForEach-Object {@{Status='OK';InputTokens=$measuredProbe.InputTarget;OutputTokens=$measuredProbe.OutputTarget;DoneReason='length';Rate=$FixtureRate}})}
+    }
+    $summary=[ordered]@{Protocol='3.8';Campaign=$id;Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT';Completed=$true;TraversalFinished=$true
+        PolicySha256=$fp.PolicySha256;EvaluationStage=if($FixturePhase -ceq 'A'){$fp.PhaseA}else{$fp.PhaseB}
+        Candidates=@(@{Name='benchmark-model:latest';Digest=$FixtureDigest;DeferredProbes=0});Qualifications=@($qualification)}
+    Write-AdaptiveAtomicBytes (Join-Path $dir 'performance-summary.json') (Get-AdaptiveJsonBytes $summary) -Replace
+    [ordered]@{Cache=$FixtureCache;Campaign=$id;SummarySha256=(Save-AdaptivePrivateQueueProfileSnapshot $dir)}
 }
 try {
     $null=[IO.Directory]::CreateDirectory($root)
@@ -215,6 +239,42 @@ try {
     $tamperedTarget=New-ReviewedBranchFixture 'fixture:15b' ('5'*64) 15
     Set-AdaptivePrivateBranchPruning $root @($tamperedTarget) $nextQueue -CrossBatchIdentity $nextIdentity
     Assert-Equal $tamperedTarget.Status 'PENDING' 'changed historical review prevents pruning'
+    # Current-method cross-batch A cut: reopen exact catalog, review, queue and profile files.
+    $fp=Get-AdaptiveFrontierPolicy
+    $currentDigest='1'*64
+    $currentNode=New-ReviewedBranchFixture 'fixture:3b-q2' $currentDigest 3 'v1' 'Q2_K'
+    $currentCandidate=Candidate fixture 3b-q2 $currentDigest 3 'Q2_K'
+    $currentReview=Review $currentDigest
+    foreach($field in @('Geometry','BranchEvidence','BranchEvidenceSha256')){$currentReview[$field]=$currentNode.Review[$field]}
+    $catDoc=[ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion='0.40.21';Candidates=@($currentCandidate)}
+    $catData=Get-AdaptiveJsonBytes $catDoc;$currentCatHash=Get-AdaptiveSha256 $catData
+    $revDoc=[ordered]@{Schema=1;CatalogSha256=$currentCatHash;Reviews=@($currentReview)}
+    $revData=Get-AdaptiveJsonBytes $revDoc;$currentRevHash=Get-AdaptiveSha256 $revData
+    Write-AdaptiveAtomicBytes (Join-Path $root "catalogs/$currentCatHash.json") $catData
+    Write-AdaptiveAtomicBytes (Join-Path $root "automatic-reviews/$currentRevHash.json") $revData
+    $currentIdentity=[ordered]@{Schema=1;Protocol='3.8';EvaluationOrder=$fp.Methodology;PolicySha256=$fp.PolicySha256
+        CatalogSha256=$currentCatHash;ReviewSha256=$currentRevHash;Hardware=@{RamBytes=16GB};SourceSha256=('c'*64);ExecutableSha256=('d'*64)
+        Caches=$fp.Caches;FrontierPolicy=$fp;EndpointPolicy='PRIVATE_LOOPBACK_DYNAMIC_V1';ProtectedModelsDirectory='fixture'
+        Workload=(Get-AdaptivePolicy -Frontier);SelectionPolicy='LEGACY_UNFILTERED';OllamaVersion='0.40.21'}
+    $currentQueue=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $currentIdentity)
+    $currentQueuePath=Join-Path $root "private-queues/$currentQueue";$null=[IO.Directory]::CreateDirectory($currentQueuePath)
+    Write-AdaptiveAtomicBytes (Join-Path $currentQueuePath 'identity.json') (Get-AdaptiveJsonBytes $currentIdentity)
+    $currentScope=Get-AdaptivePrivateBranchHistoryScope $currentIdentity
+    $currentBranches=@(Get-AdaptiveFrontierQueueVariants (New-AdaptivePrivateQueue $catDoc $revDoc))
+    Assert-Equal $currentBranches.Count 1 'current branch reconstructed'
+    $currentVariant=$currentBranches[0].Variants[0]
+    $lowReceipt=New-FrontierFileProfile $root $currentQueue $currentDigest $fp.InitialCache 'A' ($fp.MinimumRate-1) 4GB $currentIdentity
+    Save-AdaptiveFrontierHistoryCut $root $currentScope $currentQueue $currentVariant $lowReceipt
+    $laterQueue='e'*64
+    $reopened=Get-AdaptiveFrontierHistoricalCut $root $currentScope $currentVariant.BranchKey $laterQueue ([datetime]::UtcNow.AddMinutes(5))
+    Assert-Equal $reopened.Digest $currentDigest 'current A cut reopened from exact bytes'
+    Assert-Equal $reopened.Receipt $lowReceipt.SummarySha256 'historical profile identity retained'
+    Assert-Equal ($null -eq (Get-AdaptiveFrontierHistoricalCut $root $currentScope $currentVariant.BranchKey $currentQueue ([datetime]::UtcNow.AddMinutes(5)))) $true 'same queue cannot inherit own cut'
+    $changedCurrent=[ordered]@{};foreach($field in $currentIdentity.Keys){$changedCurrent[$field]=$currentIdentity[$field]}
+    $changedCurrent.SourceSha256='f'*64
+    Assert-Equal ($null -eq (Get-AdaptiveFrontierHistoricalCut $root (Get-AdaptivePrivateBranchHistoryScope $changedCurrent) $currentVariant.BranchKey $laterQueue ([datetime]::UtcNow.AddMinutes(5)))) $true 'changed source cannot inherit cut'
+    [IO.File]::AppendAllText((Join-Path $root "automatic-reviews/$currentRevHash.json"),' ')
+    Assert-Equal ($null -eq (Get-AdaptiveFrontierHistoricalCut $root $currentScope $currentVariant.BranchKey $laterQueue ([datetime]::UtcNow.AddMinutes(5)))) $true 'tampered current review prevents pruning'
     $queueId=$oldQueue
 
     Write-AdaptivePrivateQueueRejection $root $n $queueId
@@ -424,6 +484,24 @@ try {
     $receipt=Join-Path $root "private-queues/$queueId/q5-authorizations/$($auth.Record.PairKey).json"
     [IO.File]::AppendAllText($receipt,' ')
     Assert-Throws {Assert-AdaptivePrivateQ5Authorization $context $q5.Candidate $q5.Review} 'tampered authorization refused'
+    # Current frontier Q5 uses the exact B receipt for the initial cache, not legacy or q8-only evidence.
+    $fp=Get-AdaptiveFrontierPolicy
+    $q5Identity=[ordered]@{EvaluationOrder=$fp.Methodology;PolicySha256=$fp.PolicySha256;ExecutableSha256=('d'*64);Hardware=@{RamBytes=16GB};Workload=(Get-AdaptivePolicy -Frontier);OllamaVersion='0.40.21'}
+    $queueId=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $q5Identity)
+    $q5QueueDir=Join-Path $root "private-queues/$queueId";$null=[IO.Directory]::CreateDirectory($q5QueueDir)
+    Write-AdaptiveAtomicBytes (Join-Path $q5QueueDir 'identity.json') (Get-AdaptiveJsonBytes $q5Identity)
+    $ref.Profiles=@((New-FrontierFileProfile $root $queueId $ref.Digest $fp.TargetCache 'B' 12 4GB $q5Identity))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'target cache alone cannot authorize current Q5'
+    $ref.Profiles=@((New-FrontierFileProfile $root $queueId $ref.Digest $fp.InitialCache 'B' 12 1GB $q5Identity))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $false 'insufficient measured current Q4 headroom'
+    $ref.Profiles=@((New-FrontierFileProfile $root $queueId $ref.Digest $fp.InitialCache 'B' 12 4GB $q5Identity))
+    Assert-Equal (Get-AdaptivePrivateQ5Headroom $root $rows $queueId).Eligible $true 'verified current B initial cache permits Q5 headroom'
+    Assert-Equal ($null -ne (Get-AdaptivePrivateQ5AuthorizationRecord $root $rows $queueId $q5)) $true 'current Q5 authorization linked to exact profile'
+    $verified=$ref.Profiles[0];$ref.Profiles+=@($verified)
+    Assert-Throws {Get-AdaptivePrivateQ5AuthorizationRecord $root $rows $queueId $q5} 'duplicate current cache rejected'
+    $ref.Profiles=@($verified)
+    [IO.File]::AppendAllText((Join-Path $root "$($verified.Campaign)/performance-summary-$($verified.SummarySha256).json"),' ')
+    Assert-Throws {Get-AdaptivePrivateQ5AuthorizationRecord $root $rows $queueId $q5} 'modified current receipt cannot authorize Q5'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Reviewed private queue controls passed.'
 

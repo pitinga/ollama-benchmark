@@ -230,8 +230,8 @@ function Get-AdaptiveAutomaticQueueInputs {
         [string]$PinnedCatalogPath,[string]$PinnedCatalogSha256,[switch]$PrefetchNext,[switch]$AlternateBatches,
         [scriptblock]$LookaheadFreeBytes={Get-AdaptivePhysicalFreeBytes},
         [scriptblock]$Discover={param($until) Get-OfficialLibraryDiscovery -Deadline $until},
-        [scriptblock]$Enrich={param($discovery,$until,$priorNames) Get-AdaptiveAutomaticRemoteCatalog $discovery $until $priorNames -MetadataCacheDirectory (Join-Path $Root 'metadata-blobs')},
-        [scriptblock]$Review={param($catalog,$sha,$until,$ram) New-AdaptiveAutomaticReviews $catalog $sha $until $ram})
+        [scriptblock]$Enrich={param($discovery,$until,$priorNames) Get-AdaptiveAutomaticRemoteCatalog $discovery $until $priorNames -MetadataCacheDirectory (Join-Path $Root 'metadata-blobs') -PreferredWeight $PreferredWeight},
+        [scriptblock]$Review={param($catalog,$sha,$until,$ram) New-AdaptiveAutomaticReviews $catalog $sha $until $ram -PreferredWeight $PreferredWeight},[string]$PreferredWeight='Q2_K')
     $selection=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Identity)
     $dir=Assert-AdaptiveStagePath (Join-Path $Root 'automatic-inputs') -MayNotExist
     $null=[IO.Directory]::CreateDirectory($dir)

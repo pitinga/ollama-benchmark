@@ -476,7 +476,7 @@ function Get-AdaptiveDiscoveryPriority {
     $rank
 }
 function Get-AdaptiveAutomaticRemoteCatalog {
-    param($Discovery,[datetime]$Deadline,[string[]]$PriorAttemptedNames,[string]$MetadataCacheDirectory)
+    param($Discovery,[datetime]$Deadline,[string[]]$PriorAttemptedNames,[string]$MetadataCacheDirectory,[string]$PreferredWeight='Q2_K')
     $seed=Get-AdaptiveKnownBootstrapReview
     $inputDiscovery=[ordered]@{}
     foreach($key in $Discovery.Keys){$inputDiscovery[$key]=$Discovery[$key]}
@@ -491,7 +491,7 @@ function Get-AdaptiveAutomaticRemoteCatalog {
     $remaining=($Deadline-[datetime]::UtcNow).TotalSeconds
     $metadataDeadline=$Deadline.AddSeconds(-[math]::Min(120.0,[math]::Max(0.0,$remaining/2)))
     $catalog=Get-AdaptiveRemoteCatalog $inputDiscovery '0.40.21' $metadataDeadline 250 -LegacyCompletionReview $seed -PriorAttemptedNames $PriorAttemptedNames -AllowCapabilityPreflight -SkipPriorAttempted -MetadataCacheDirectory $MetadataCacheDirectory -PreferDocumentedDefaults
-    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry -EnableHistoricalSources
+    Set-AdaptiveAutomaticReviewedSelection $catalog $Deadline -EnablePublisherDiscovery -EnableDocumentedRegistry -EnableHistoricalSources -PreferredWeight $PreferredWeight
 }
 function Get-AdaptiveRemoteCatalog {
     param([Parameter(Mandatory)]$Discovery,[Parameter(Mandatory)][string]$OllamaVersion,

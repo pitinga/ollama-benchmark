@@ -74,4 +74,17 @@ try{
 }finally{
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
+# Presentation changes must not invalidate raw stage identity; measurement changes must.
+. (Join-Path $repo 'adaptive/Checkpoint.ps1')
+$scopeRoot=Join-Path ([IO.Path]::GetTempPath()) ('source-scope-'+[guid]::NewGuid())
+try{
+    $scopeDir=Join-Path $scopeRoot 'adaptive';$null=[IO.Directory]::CreateDirectory($scopeDir)
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'ReportFormatting.ps1'),'format 1')
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'Runtime.ps1'),'measure 1')
+    $oldHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Performance'))
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'ReportFormatting.ps1'),'format 2')
+    if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Performance'))) -cne $oldHash){throw 'Presentation invalidated measurement identity.'}
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'Runtime.ps1'),'measure 2')
+    if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Performance'))) -ceq $oldHash){throw 'Changed measurement reused identity.'}
+}finally{Remove-Item -LiteralPath $scopeRoot -Recurse -Force}
 Write-Host 'Single policy alternate-context traversal, floor and identity checks passed.'

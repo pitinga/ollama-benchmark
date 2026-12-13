@@ -21,6 +21,15 @@ function Get-AdaptiveSha256 {
     param([Parameter(Mandatory)][byte[]]$Bytes)
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
 }
+# Conservative stage identity: only independently isolated presentation code is excluded.
+# Do not exclude evidence generation, admission, runtime, policy or shared helpers.
+function Get-AdaptiveStageSourceRecords {
+    param([Parameter(Mandatory)][string]$RepositoryRoot,[Parameter(Mandatory)][ValidateSet('Catalog','Queue','Performance')][string]$Stage)
+    [ordered]@{Name='source-scope-v1';Hash=$Stage}
+    foreach($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $RepositoryRoot 'adaptive') -File -ErrorAction Stop|Where-Object {$_.Extension -in @('.ps1','.cs') -and $_.Name -cne 'ReportFormatting.ps1'}|Sort-Object Name)){
+        [ordered]@{Name=$sourceFile.Name;Hash=(Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash}
+    }
+}
 function Write-AdaptiveAtomicBytes {
     param([string]$Path,[byte[]]$Bytes,[switch]$Replace)
     $temp="$Path.$([guid]::NewGuid().ToString('N')).tmp"

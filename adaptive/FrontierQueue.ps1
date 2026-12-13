@@ -8,17 +8,8 @@ function Get-AdaptiveFrontierQueueVariants {
         if($n.Quantization -cnotin $fp.Weights){$n.Status='FRONTIER_WEIGHT_NOT_SELECTED';continue}
         if($n.Review.ExternalDraft -or $n.Candidate.DraftConfig -or !$n.ParametersB -or $n.ParametersB -le 0){$n.Status='FRONTIER_UNSUPPORTED_COMPARISON';continue}
         $branch=Get-AdaptivePrivateReviewedBranch $n
-        $key=$null
-        if($branch){
-            $e=$branch.Identity
-            $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($e.Family,$e.Release,$e.Architecture,$e.ModelKind,$e.Tuning,$e.BackendProfile,$e.ActiveParametersB))
-        }elseif($n.Family -ceq 'qwen2.5' -and $n.Review.Geometry.Architecture -ceq 'qwen2' -and
-            !$n.Review.Geometry.MemoryGeometry.ExpertGeometry -and !$n.Review.Geometry.MemoryGeometry.HybridGeometry -and
-            $n.SelectionDecision.Confidence -ceq 'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT' -and
-            (Get-AdaptiveModelSelectionDecision $n.Candidate).Status -ceq 'SELECTION_CANDIDATE' -and
-            $n.Candidate.SelectionEvidence.SourceRepository -cmatch '^Qwen/Qwen2\.5-(0\.5|1\.5|3|7|14|32|72)B-Instruct-GGUF$'){
-            $key=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @('qwen2.5','2.5','qwen2','dense','instruct','PRIVATE_ADAPTIVE_DUAL_CACHE_V1',$null))
-        }
+        $identity=if($branch){$branch.Identity}else{Get-AdaptiveFirstPartyComparableIdentity $n.Candidate $n.Review $n.SelectionDecision}
+        $key=Get-AdaptiveFrontierComparisonKey $identity
         [ordered]@{Node=$n;Key=$key;Pair=(Get-AdaptiveReviewedPairKey $n)}
     })
     foreach($entry in $entries){

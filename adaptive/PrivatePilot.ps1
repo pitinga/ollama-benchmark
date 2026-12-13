@@ -73,9 +73,7 @@ function Invoke-AdaptivePrivatePilotLocked {
         if ($externalPair -and !$catalog.Candidates[0].DraftCapability){throw 'EXTERNAL_DRAFT: installed metadata mismatch.'}
         $catalog.Coverage='SINGLE_PRIVATE_STAGED_MODEL_PILOT'
         $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
-        $source=@(Get-ChildItem (Join-Path $RepositoryRoot 'adaptive') -File|Where-Object Extension -in @('.ps1','.cs')|Sort-Object Name|ForEach-Object {
-            [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
-        })
+        $source=@(Get-AdaptiveStageSourceRecords $RepositoryRoot 'Performance')
         $source+=@([ordered]@{Name='private-entry';Hash=(Get-FileHash -LiteralPath (Join-Path $RepositoryRoot 'Invoke-Ollama-PrivatePilot.ps1') -Algorithm SHA256).Hash})
         $identity=[ordered]@{Protocol='3.8';Hardware=$privatePilotHardware;OllamaVersion=$privatePilotSession.Version;CatalogSha256=$catalogHash
             SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy -Frontier:$Frontier)

@@ -147,7 +147,7 @@ function Get-AdaptiveDocumentedVariantParent {
         $Candidate.ModelFormat -cne 'gguf' -or $Candidate.DraftConfig -or $Candidate.Status -cne 'REMOTE_REVIEW_REQUIRED'){return}
     $tagMatch=[regex]::Match([string]$Candidate.Tag,'^(?<size>0\.5|1\.5|3|7|14|32|72)b-instruct-(?<weight>q[2345]_[kK](?:_[mM])?)$')
     if(!$tagMatch.Success -or $tagMatch.Groups['weight'].Value.ToUpperInvariant() -cne $Candidate.Quantization -or
-        $Candidate.Quantization -cnotin (Get-AdaptiveFrontierPolicy).Weights -or
+        $Candidate.Quantization -cnotin @('Q2_K','Q3_K_M','Q4_K_M','Q5_K_M') -or
         ![double]::IsFinite([double]$Candidate.ParametersB) -or $Candidate.ParametersB -le 0){return}
     "qwen2.5:$($tagMatch.Groups['size'].Value)b"
 }
@@ -300,6 +300,24 @@ function Get-AdaptiveDocumentedComparableBranch {
         Family='qwen2.5';ParametersB=$Candidate.ParametersB;Quantization=$Candidate.Quantization
         Release='2.5';Architecture='qwen2';ModelKind='dense';Tuning='instruct';BackendProfile='PRIVATE_ADAPTIVE_DUAL_CACHE_V1'
         SourceRevision=$e.SourceRevision;SourceSha256=$e.SourceSha256;SourceReviewed=$true}
+}
+
+# Verified first-party comparison identity; independent of scheduler order.
+function Get-AdaptiveFirstPartyComparableIdentity {
+    param($Candidate,$Review,$SelectionDecision)
+    if($Candidate.Family -ceq 'qwen2.5' -and $Review.GeometryVerified -eq $true -and
+        $Review.ManifestDigest -ceq $Candidate.Digest -and $Review.Geometry.Architecture -ceq 'qwen2' -and
+        !$Review.Geometry.MemoryGeometry.ExpertGeometry -and !$Review.Geometry.MemoryGeometry.HybridGeometry -and
+        !$Review.ExternalDraft -and !$Candidate.DraftConfig -and
+        $SelectionDecision.Confidence -ceq 'FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT' -and
+        (Get-AdaptiveModelSelectionDecision $Candidate).Status -ceq 'SELECTION_CANDIDATE' -and
+        $Candidate.SelectionEvidence.SourceRepository -cmatch '^Qwen/Qwen2\.5-(0\.5|1\.5|3|7|14|32|72)B-Instruct-GGUF$'){
+        [ordered]@{Family='qwen2.5';Release='2.5';Architecture='qwen2';ModelKind='dense';Tuning='instruct';BackendProfile='PRIVATE_ADAPTIVE_DUAL_CACHE_V1';ActiveParametersB=$null}
+    }
+}
+function Get-AdaptiveFrontierComparisonKey {
+    param($Identity)
+    if($Identity){Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @($Identity.Family,$Identity.Release,$Identity.Architecture,$Identity.ModelKind,$Identity.Tuning,$Identity.BackendProfile,$Identity.ActiveParametersB))}
 }
 
 function Get-AdaptiveLicenseRestrictionRules {
