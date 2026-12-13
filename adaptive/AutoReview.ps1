@@ -580,17 +580,3 @@ function Get-AdaptiveRemotePairEvidence {
     [ordered]@{Key=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $record));Identity=$record
         Confidence='STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF'}
 }
-function Get-AdaptiveReviewedPairKey {
-    param($Node)
-    $r=$Node.Review;$p=$r.PairEvidence
-    if ($r.Method -cne 'BOUNDED_AUTO_REVIEW_V1' -or !$p -or $p.Key -cnotmatch '^[a-f0-9]{64}$' -or
-        $p.Confidence -cne 'STRUCTURE_AND_DECLARED_REVISION_MATCH_NOT_WEIGHT_PROOF' -or
-        $r.ManifestDigest -cne $Node.Digest -or $p.Identity.Method -cne 'GGUF_DECLARED_SOURCE_AND_STRUCTURE_V1' -or
-        $p.Identity.Family -cne $Node.Family -or (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $p.Identity)) -cne $p.Key){return}
-    if ($Node.Quantization -cnotin (Get-AdaptivePolicy).AllowedWeightQuantizations -or
-        $Node.Tag -isnot [string] -or $p.Identity.TagStem -isnot [string] -or
-        $Node.Tag -ine "$($p.Identity.TagStem)-$($Node.Quantization)" -or
-        $p.Identity.ParametersB -ne $Node.ParametersB -or
-        $p.Identity.Architecture -cne $r.Geometry.Architecture){return}
-    $p.Key
-}

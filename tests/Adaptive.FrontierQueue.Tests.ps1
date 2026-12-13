@@ -1,6 +1,6 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
-foreach($module in @('Policy','Metadata','Scheduler','Qualification','Advanced','Checkpoint','PrivateQueue','AutoReview','Frontier','FrontierQueue')){
+foreach($module in @('Policy','Metadata','Scheduler','Qualification','Advanced','Checkpoint','PrivateQueue','Frontier','FrontierQueue')){
     . (Join-Path $PSScriptRoot "../adaptive/$module.ps1")
 }
 function Assert-FrontierQueue($actual,$expected,$label){if($actual -cne $expected){throw "$label : $actual != $expected"}}

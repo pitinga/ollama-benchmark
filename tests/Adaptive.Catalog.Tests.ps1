@@ -533,7 +533,7 @@ try{
         $configBytes=Get-AdaptiveJsonBytes @{model_format='gguf';model_family='qwen2';model_type="$size"+'B';file_type='Q2_K'}
         $configDigest=Get-AdaptiveSha256 $configBytes
         $weightDigest=if($size -eq '0.5'){'b'*64}else{'c'*64}
-        $manifestBytes=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
+        [byte[]]$manifestBytes=Get-AdaptiveJsonBytes @{schemaVersion=2;mediaType='application/vnd.docker.distribution.manifest.v2+json'
             config=@{digest="sha256:$configDigest";size=$configBytes.Length;mediaType='application/vnd.docker.container.image.v1+json'}
             layers=@(@{digest="sha256:$weightDigest";size=2GB;mediaType='application/vnd.ollama.image.model'})}
         $parsedManifest=ConvertFrom-AdaptiveRegistryManifest $manifestBytes ''
@@ -558,6 +558,11 @@ try{
     Assert-Equal $script:publicationFixtureFetchCount 2 'only the new manifest is fetched on resume'
     $expired=Get-AdaptiveDocumentedRegistryEvidence @{Candidates=$publicationRows} ([datetime]::UtcNow.AddSeconds(-1)) -PreviousSelection $priorCatalog -DocumentFetcher {throw 'unexpected fetch'} -ManifestFetcher {throw 'unexpected fetch'}
     Assert-Equal $expired.Receipts.Count 1 'expired budget retains only exact prior binding'
+    # The fetch contract must preserve byte[]; never coerce malformed evidence.
+    $invalidType=Get-AdaptiveDocumentedRegistryEvidence @{Candidates=@($publicationRows[0])} ([datetime]::UtcNow.AddMinutes(1)) -DocumentFetcher {,$script:publicationFixtureBytes} -ManifestFetcher {@{RawBytes=[object[]]$script:publicationFixtureManifests[$publicationRows[0].Tag].RawBytes}}
+    Assert-Equal $invalidType.Receipts.Count 0 'non-byte-array registry evidence rejected'
+    $changedManifest=Get-AdaptiveDocumentedRegistryEvidence @{Candidates=@($publicationRows[0])} ([datetime]::UtcNow.AddMinutes(1)) -DocumentFetcher {,$script:publicationFixtureBytes} -ManifestFetcher {@{RawBytes=$script:publicationFixtureManifests[$publicationRows[1].Tag].RawBytes}}
+    Assert-Equal $changedManifest.Receipts.Count 0 'different valid manifest cannot authorize documented tag'
 }finally{
     Set-Item Function:\Get-AdaptiveRegistryPublicationDocuments -Value $originalPublicationDocuments
 }
