@@ -255,7 +255,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
         Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
-    Invoke-AdaptiveFrontierQueue $root $queueId $nodes $deadline $prepare $run $save $runQuality $resolveQ5
+    Invoke-AdaptiveFrontierQueue $root $queueId $nodes $deadline $prepare $run $save $runQuality $resolveQ5 -QueueIdentityRecord $identity
     # Bounded batches are not complete family catalogs. No legacy advance
     # or cross-batch pruning using old performance receipts.
     $attemptedCount=@($nodes|Where-Object Attempted).Count

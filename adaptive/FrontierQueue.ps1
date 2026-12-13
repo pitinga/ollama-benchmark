@@ -89,8 +89,18 @@ function Get-AdaptiveFrontierFamilyRanking {
 function Invoke-AdaptiveFrontierQueue {
     param([string]$Root,[string]$QueueIdentity,[object[]]$Nodes,[datetime]$DeadlineUtc,
         [scriptblock]$PrepareProfile,[scriptblock]$ExecuteProfile,[scriptblock]$PersistQueue,[scriptblock]$ExecuteQuality,
-        [scriptblock]$ResolveQ5)
+        [scriptblock]$ResolveQ5,$QueueIdentityRecord)
     $frontierQueuePolicy=Get-AdaptiveFrontierPolicy
+    $historyScope=$null
+    if($QueueIdentityRecord){
+        if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $QueueIdentityRecord)) -cne $QueueIdentity){throw 'FRONTIER: history queue identity mismatch.'}
+        $historyScope=Get-AdaptivePrivateBranchHistoryScope $QueueIdentityRecord
+        if(!$historyScope){throw 'FRONTIER: invalid history scope.'}
+        foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){
+            if($n.EverAttempted){Save-AdaptivePrivateBranchAttempt $Root $historyScope $n.Digest $QueueIdentity}
+            if(Test-AdaptivePrivatePriorBranchAttempt $Root $historyScope $n.Digest){$n.EverAttempted=$true}
+        }
+    }
     $frontierBranches=@(Get-AdaptiveFrontierQueueVariants $Nodes|Sort-Object @{Expression={$_.HasQ2};Descending=$true},@{Expression={$_.Preferred};Descending=$true},@{Expression={$_.Attempted}},@{Expression={$_.MinimumInitialParametersB}},@{Expression={$_.Key}})
     $frontierStates=[ordered]@{};$frontierQuality=[Collections.Generic.List[object]]::new();$byDigest=@{}
     foreach($n in @($Nodes|Where-Object {$_.InitialStatus -cin @('PENDING','WAITING_Q4_EVIDENCE')})){$byDigest[$n.Digest]=$n}
@@ -113,6 +123,7 @@ function Invoke-AdaptiveFrontierQueue {
             if([datetime]::UtcNow.AddSeconds(90) -ge $until){return}
             if($n.Quantization -ceq 'Q5_K_M'){& $ResolveQ5 $Nodes}
             if($n.InitialStatus -ceq 'WAITING_Q4_EVIDENCE' -and !$n.Q5AuthorizationSha256){return}
+            if($historyScope){Save-AdaptivePrivateBranchAttempt $Root $historyScope $n.Digest $QueueIdentity}
             $n.Attempted=$true;$n.EverAttempted=$true
             Write-Host "[FRONTIER $phase] $($n.Name) | $cache | $(if($screen){$frontierQueuePolicy.MinimumContext}else{"$($frontierQueuePolicy.MinimumContext) -> $($frontierQueuePolicy.TargetContext) if qualified"})"
             & $flushFrontier

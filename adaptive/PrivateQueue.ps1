@@ -195,7 +195,13 @@ function Get-AdaptivePrivateBranchHistoryScope {
         $Identity.SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or $Identity.ExecutableSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         !$Identity.Hardware -or !$Identity.Workload -or $Identity.EndpointPolicy -cne 'PRIVATE_LOOPBACK_DYNAMIC_V1' -or
         $Identity.SelectionPolicy -cnotin @('REVIEWED_SOURCE_V1','OBSERVE_REVIEWED_SOURCE_V1','LEGACY_UNFILTERED') -or
-        ($Identity.Caches -join ',') -cne 'q8_0,q4_0' -or $Identity.OllamaVersion -cne '0.40.21'){return}
+        $Identity.OllamaVersion -cne '0.40.21'){return}
+    $fp=Get-AdaptiveFrontierPolicy
+    if($Identity.EvaluationOrder -ceq $fp.Methodology){
+        if($Identity.PolicySha256 -cne $fp.PolicySha256 -or
+            ($Identity.Caches -join ',') -cne ($fp.Caches -join ',') -or
+            (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $Identity.FrontierPolicy)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $fp))){return}
+    }elseif(($Identity.Caches -join ',') -cne 'q8_0,q4_0'){return}
     $scope=[ordered]@{}
     foreach($key in @($Identity.Keys|Sort-Object -CaseSensitive)){
         if($key -cnotin @('CatalogSha256','ReviewSha256')){$scope[$key]=$Identity[$key]}
