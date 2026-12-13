@@ -1,5 +1,4 @@
 """Fetch pinned auxiliary archives without installing or executing them."""
-import base64
 import hashlib
 import hmac
 import json
@@ -8,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 MAX_PACKAGE = 100 * 1024 * 1024
@@ -44,23 +44,19 @@ def main():
             ps_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         if p.stat().st_size != ps["size_bytes"] or not hmac.compare_digest(ps_sha, ps["sha256"]):
             raise ValueError("PowerShell published SHA-256 or size mismatch")
-        meta = work / "gallery-package.xml"
-        fetch(psa["metadata_url"], meta, 1024 * 1024)
-        root = ET.fromstring(meta.read_bytes())
-        ns = {"d": "http://schemas.microsoft.com/ado/2007/08/dataservices"}
-        def field(name):
-            return root.findtext(".//d:" + name, namespaces=ns)
-        if field("Id") != "PSScriptAnalyzer" or field("Version") != psa["version"] or field("PackageHashAlgorithm") != "SHA512":
-            raise ValueError("PowerShell Gallery identity or hash algorithm mismatch")
-        expected = base64.b64decode(field("PackageHash"), validate=True)
-        if len(expected) != 64:
-            raise ValueError("Invalid Gallery SHA-512")
         a = work / psa["filename"]
         fetch(psa["url"], a, MAX_PACKAGE)
-        with a.open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha512").digest()
-        if not hmac.compare_digest(actual, expected):
-            raise ValueError("PSScriptAnalyzer Gallery SHA-512 mismatch")
+        if a.stat().st_size != psa["size_bytes"]:
+            raise ValueError("PSScriptAnalyzer official release size mismatch")
+        with zipfile.ZipFile(a) as package:
+            descriptors = [i for i in package.infolist()
+                           if "/" not in i.filename and i.filename.lower().endswith(".nuspec")]
+            if len(descriptors) != 1 or not 0 < descriptors[0].file_size <= 1024 * 1024:
+                raise ValueError("Invalid package descriptor")
+            root = ET.fromstring(package.read(descriptors[0]))
+            metadata = root.find("{*}metadata")
+            if metadata is None or metadata.findtext("{*}id") != "PSScriptAnalyzer" or metadata.findtext("{*}version") != psa["version"]:
+                raise ValueError("PSScriptAnalyzer package identity mismatch")
         with a.open("rb") as stream:
             a_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         receipt = {"schema": 1, "source_commit": subprocess.check_output(
@@ -68,7 +64,9 @@ def main():
             "archives": [{"name": p.name, "size_bytes": p.stat().st_size, "sha256": ps_sha,
                           "verification": "GitHub release SHA-256"},
                          {"name": a.name, "size_bytes": a.stat().st_size, "sha256": a_sha,
-                          "sha512": actual.hex(), "verification": "PowerShell Gallery metadata SHA-512"}]}
+                          "release_id": psa["release_id"], "asset_id": psa["asset_id"],
+                          "publisher_digest_verified": False,
+                          "verification": "official GitHub release size and nuspec identity; observed SHA-256 only"}]}
         (work / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         (work / "SHA256SUMS").write_text(f"{ps_sha}  {p.name}\n{a_sha}  {a.name}\n", encoding="ascii")
         work.rename(target)

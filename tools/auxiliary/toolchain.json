@@ -6,13 +6,19 @@
     "filename": "powershell-7.6.10-linux-x64.tar.gz",
     "url": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/powershell-7.6.10-linux-x64.tar.gz",
     "size_bytes": 73423947,
-    "sha256": "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d"
+    "sha256": "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d",
+    "path": "powershell/powershell-7.6.10-linux-x64.tar.gz"
   },
   "psscriptanalyzer": {
     "version": "1.24.0",
     "filename": "PSScriptAnalyzer.1.24.0.nupkg",
-    "url": "https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.24.0",
-    "metadata_url": "https://www.powershellgallery.com/api/v2/Packages(Id='PSScriptAnalyzer',Version='1.24.0')",
-    "verification": "Gallery SHA-512 PackageHash, exact package ID and version"
-  }
+    "url": "https://github.com/PowerShell/PSScriptAnalyzer/releases/download/1.24.0/PSScriptAnalyzer.1.24.0.nupkg",
+    "release_id": 206396400,
+    "asset_id": 238362530,
+    "size_bytes": 14619371,
+    "publisher_sha256": null,
+    "verification": "official GitHub release asset; exact size and nuspec identity; record observed SHA-256 (publisher digest absent)",
+    "path": "psscriptanalyzer/PSScriptAnalyzer.1.24.0.nupkg"
+  },
+  "storage": "git-lfs"
 }
