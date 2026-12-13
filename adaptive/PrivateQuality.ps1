@@ -35,10 +35,11 @@ function Get-AdaptivePrivateQualityPlan {
         throw 'QUALITY: selected probe differs from exact quality settings.'
     }
     # Immutable replay identity. Include the source performance summary,
-    # all settings and the exact original lexical workload definition.
+    # exact quality code, all settings and the original lexical workload definition.
+    $qualitySourceHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords (Split-Path -Parent $PSScriptRoot) 'Quality'))
     $replay=[ordered]@{Schema=1;Protocol='3.8';Queue=$QueueIdentity;ManifestDigest=$Node.Digest;Cache=$winner.Cache
         Campaign=$winner.Campaign;PerformanceSha256=$winner.SummarySha256;Probe=$winner.Probe
-        FixtureSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveReviewCases)))}
+        FixtureSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveReviewCases)));QualitySourceSha256=$qualitySourceHash}
     if($FinalistEvidence){$replay.PolicySha256=$fp.PolicySha256}
     [ordered]@{Replay=$replay;ReplaySha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $replay));Identity=$identity
         Qualification=$qualification;Performance=$data;Directory=$directory}
@@ -121,6 +122,8 @@ function Get-AdaptivePrivateQualityCompletion {
     if (!$Plan){return}
     $heuristic=Get-AdaptivePrivateHeuristicReceipt $Plan
     if (!$heuristic -or $heuristic.Status -cne 'HEURISTIC_COMPLETED'){return}
+    $currentQualitySource=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $RepositoryRoot 'Quality'))
+    if($Plan.Replay.QualitySourceSha256 -cne $currentQualitySource){throw 'QUALITY: source identity changed.'}
     $admission=Write-AdaptivePrivateFunctionalAdmission $Plan
     $functional=Get-AdaptivePrivateFunctionalCompletion $Plan $admission @{Name='benchmark-model:latest';Digest=$Plan.Replay.ManifestDigest} $TaskBundle $RepositoryRoot
     if (!$functional){return}
@@ -241,6 +244,8 @@ function Invoke-AdaptivePrivateHeuristicReplayLocked {
             $receipt.Functional=Invoke-AdaptivePrivateFunctionalChild $Python $RepositoryRoot $TaskBundle $plan $functionalAdmission $catalog.Candidates[0] $plan.Replay.Probe $DeadlineUtc $privateQualityRequest $qualityAdmit $qualityJournal $qualityProfileStart $qualityProfileVerify ('thinking' -cin @($session.Show.capabilities))
             $receipt.FunctionalComplete=$receipt.Functional.Complete -eq $true
         }
+        $currentQualitySource=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $RepositoryRoot 'Quality'))
+        if($plan.Replay.QualitySourceSha256 -cne $currentQualitySource){throw 'QUALITY: source changed during evaluation.'}
         $receipt
     } finally {if($session){Stop-AdaptiveOwnedServer $session}}
 }

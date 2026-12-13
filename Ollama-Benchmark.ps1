@@ -346,8 +346,9 @@ function Get-NvidiaMemory {
         $info.RedirectStandardError=$true
         $process=[Diagnostics.Process]::Start($info)
         $output=$process.StandardOutput.ReadToEndAsync()
-        $errors=$process.StandardError.ReadToEndAsync()
+        $stderrTask=$process.StandardError.ReadToEndAsync()
         if (!$process.WaitForExit(5000)) {$process.Kill();return}
+        $null=$stderrTask.GetAwaiter().GetResult() # Drain without exporting host diagnostics.
         if ($process.ExitCode -ne 0) {return}
         foreach ($line in ($output.GetAwaiter().GetResult() -split '\r?\n')) {
             $parts=$line -split ',\s*'

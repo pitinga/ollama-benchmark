@@ -4,8 +4,10 @@ param([Parameter(Mandatory)][string]$OllamaVersion,[ValidateRange(1,60)][int]$Mi
     [ValidateRange(1,100000)][int]$MaximumManifests=100000,[ValidateRange(1,64)][int]$ThrottleLimit=16,
     [ValidatePattern('^[a-f0-9]{64}$')][string]$ResumeCatalogSha256,
     [string]$SelectionEvidencePath,[ValidatePattern('^[a-f0-9]{64}$')][string]$SelectionEvidenceSha256,
-    [switch]$EnforceReviewedSelection=$true,[switch]$PassThru)
+    [switch]$EnforceReviewedSelection,[switch]$PassThru)
 $ErrorActionPreference='Stop'
+# Preserve strict selection by default, including explicit -EnforceReviewedSelection:$false.
+if(!$PSBoundParameters.ContainsKey('EnforceReviewedSelection')){$EnforceReviewedSelection=$true}
 foreach($module in @('Policy','Catalog','Metadata','Checkpoint','RemoteCatalog','Download','SourceInventory')) {. (Join-Path $PSScriptRoot "adaptive/$module.ps1")}
 $base=Assert-AdaptiveStagePath (Join-Path $PSScriptRoot 'ollama-benchmark-adaptive') -MayNotExist
 $root=Assert-AdaptiveStagePath (Join-Path $base 'catalogs') -MayNotExist

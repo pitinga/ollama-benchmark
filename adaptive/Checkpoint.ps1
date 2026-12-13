@@ -4,12 +4,21 @@
 # old V3.7 records or automatically clear an interrupted ownership journal.
 . (Join-Path $PSScriptRoot 'Identity.ps1')
 
-# Conservative stage identity: only independently isolated presentation code is excluded.
-# Do not exclude evidence generation, admission, runtime, policy or shared helpers.
+# Stage source identities are conservative by default: unknown/new sources
+# affect every stage. Exclude only modules whose effects cross a separately
+# verified artifact/receipt boundary. Shared admission, ownership, metadata,
+# policy, evidence readers and writers remain bound.
 function Get-AdaptiveStageSourceRecords {
-    param([Parameter(Mandatory)][string]$RepositoryRoot,[Parameter(Mandatory)][ValidateSet('Catalog','Queue','Performance')][string]$Stage)
-    [ordered]@{Name='source-scope-v1';Hash=$Stage}
-    foreach($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $RepositoryRoot 'adaptive') -File -ErrorAction Stop|Where-Object {$_.Extension -in @('.ps1','.cs') -and $_.Name -cne 'ReportFormatting.ps1'}|Sort-Object Name)){
+    param([Parameter(Mandatory)][string]$RepositoryRoot,[Parameter(Mandatory)][ValidateSet('Catalog','Queue','Performance','Quality')][string]$Stage)
+    $excluded=@('ReportFormatting.ps1')
+    switch($Stage){
+        'Catalog' {$excluded+=@('PrivateQuality.ps1','PrivateBroker.ps1','Heuristic.ps1','FrontierQueue.ps1','PrivatePilot.ps1','Campaign.ps1','Reports.ps1')}
+        'Queue' {$excluded+=@('AutoInputs.ps1','PrivateQuality.ps1','PrivateBroker.ps1','Heuristic.ps1')}
+        'Performance' {$excluded+=@('AutoInputs.ps1','PrivateQuality.ps1','PrivateBroker.ps1','Heuristic.ps1','FrontierQueue.ps1')}
+        'Quality' {$excluded+=@('AutoInputs.ps1')}
+    }
+    [ordered]@{Name='source-scope-v2';Hash=$Stage}
+    foreach($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $RepositoryRoot 'adaptive') -File -ErrorAction Stop|Where-Object {$_.Extension -in @('.ps1','.cs') -and $_.Name -cnotin $excluded}|Sort-Object Name)){
         [ordered]@{Name=$sourceFile.Name;Hash=(Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash}
     }
 }

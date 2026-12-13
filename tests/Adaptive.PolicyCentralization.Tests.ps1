@@ -85,10 +85,30 @@ try{
     $scopeDir=Join-Path $scopeRoot 'adaptive';$null=[IO.Directory]::CreateDirectory($scopeDir)
     [IO.File]::WriteAllText((Join-Path $scopeDir 'ReportFormatting.ps1'),'format 1')
     [IO.File]::WriteAllText((Join-Path $scopeDir 'Runtime.ps1'),'measure 1')
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'PrivateQuality.ps1'),'quality 1')
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'AutoInputs.ps1'),'catalog 1')
+    $oldQuality=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Quality'))
+    $oldQueue=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Queue'))
+    $oldCatalog=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Catalog'))
     $oldHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Performance'))
     [IO.File]::WriteAllText((Join-Path $scopeDir 'ReportFormatting.ps1'),'format 2')
     if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Performance'))) -cne $oldHash){throw 'Presentation invalidated measurement identity.'}
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'PrivateQuality.ps1'),'quality 2')
+    foreach($stageName in @('Catalog','Queue','Performance')){
+        $expectedHash=switch($stageName){'Catalog'{$oldCatalog};'Queue'{$oldQueue};'Performance'{$oldHash}}
+        if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot $stageName))) -cne $expectedHash){throw "Quality-only change invalidated $stageName."}
+    }
+    if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Quality'))) -ceq $oldQuality){throw 'Quality source change reused quality identity.'}
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'AutoInputs.ps1'),'catalog 2')
+    if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Catalog'))) -ceq $oldCatalog){throw 'Catalog source change reused catalog identity.'}
+    if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Queue'))) -cne $oldQueue){throw 'Catalog acquisition-only change invalidated queue identity.'}
     [IO.File]::WriteAllText((Join-Path $scopeDir 'Runtime.ps1'),'measure 2')
     if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Performance'))) -ceq $oldHash){throw 'Changed measurement reused identity.'}
+    foreach($stageName in @('Catalog','Queue','Performance','Quality')){
+        $before=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot $stageName))
+        $unknown=Join-Path $scopeDir 'NewSharedSource.ps1';[IO.File]::WriteAllText($unknown,'new source')
+        if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot $stageName))) -ceq $before){throw "Unclassified source not bound to $stageName."}
+        Remove-Item -LiteralPath $unknown -Force
+    }
 }finally{Remove-Item -LiteralPath $scopeRoot -Recurse -Force}
 Write-Host 'Single policy alternate-context traversal, floor and identity checks passed.'

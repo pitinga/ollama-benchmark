@@ -40,6 +40,8 @@ def validate_replay(data, model, model_digest):
             or any(not valid_digest(replay.get(k)) for k in
                    ("Queue", "ManifestDigest", "Campaign", "PerformanceSha256", "FixtureSha256"))):
         raise BrokerError("Invalid private replay identity.")
+    if "QualitySourceSha256" in replay and not valid_digest(replay["QualitySourceSha256"]):
+        raise BrokerError("Invalid quality source identity.")
     q = data.get("qualification")
     if not isinstance(q, dict) or replay.get("Probe") != q.get("QualitySettings"):
         raise BrokerError("Private replay settings do not match qualification.")

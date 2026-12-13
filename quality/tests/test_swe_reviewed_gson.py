@@ -1,4 +1,6 @@
+import hashlib
 import json
+from unittest import mock
 from pathlib import Path
 import sys
 import tempfile
@@ -9,6 +11,25 @@ import swe_reviewed_gson as reviewed
 import swe_results
 
 class ReviewedGsonTests(unittest.TestCase):
+    def test_rocketmq_symbol_conflict_requires_exact_input(self):
+        base = b"class Validators { public static final int CHARACTER_MAX_LENGTH = 255; }"
+        blob = hashlib.sha1(b"blob " + str(len(base)).encode("ascii") + b"\x00" + base).hexdigest()
+        row = dict(reviewed.REVIEWS["apache__rocketmq-1636"],
+                   source={"dataset": reviewed.swe_catalog.POLY_DATASET,
+                           "revision": reviewed.swe_catalog.POLY_REVISION,
+                           "asset_path": "test.csv", "asset_sha256": reviewed.swe_catalog.POLY_SHA256},
+                   test_patch="+assertEquals(Validators.TOPIC_MAX_LENGTH, n);")
+        with mock.patch.object(reviewed, "ROCKETMQ_1636_BASE_BLOB", blob):
+            self.assertTrue(reviewed.rocketmq_1636_symbol_conflict(row, base))
+            self.assertFalse(reviewed.rocketmq_1636_symbol_conflict(
+                dict(row, test_patch="+assertEquals(Validators.CHARACTER_MAX_LENGTH, n);"), base))
+            self.assertFalse(reviewed.rocketmq_1636_symbol_conflict(
+                dict(row, id="another-case"), base))
+            with self.assertRaises(ValueError):
+                reviewed.rocketmq_1636_symbol_conflict(row, base + b" ")
+            with self.assertRaises(ValueError):
+                reviewed.rocketmq_1636_symbol_conflict(dict(row, source={}), base)
+
     def test_maven_exact_mapping(self):
         a="com.google.gson.FooTest.testCase"
         b="com.google.gson.FooTest.testParameter[java.lang.String]"

@@ -4,6 +4,7 @@ No model inference, arbitrary dataset command, gold-derived context, or
 publication of upstream source/patches. A green run requires real controls.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -265,6 +266,43 @@ def fetch_reviewed_base(checkout, commit, repo="google/gson"):
     if commits != [commit] or any(line.endswith(" tag") for line in objects):
         raise ValueError("Unexpected additional Git commits or tags in base image input")
 
+# Exact, case-specific preflight. An unresolved symbol in the original test
+# patch is a control-input defect, never a model failure or a passing control.
+ROCKETMQ_1636_VALIDATORS = "client/src/main/java/org/apache/rocketmq/client/Validators.java"
+ROCKETMQ_1636_BASE_BLOB = "1b96cd058ff129dc01d1d18aff44c0f0a6e8da1c"
+
+
+def rocketmq_1636_symbol_conflict(row, base_source):
+    if (row.get("id") != "apache__rocketmq-1636"
+            or row.get("base_commit") != REVIEWS["apache__rocketmq-1636"]["base_commit"]):
+        return False
+    source = row.get("source", {})
+    if (source.get("dataset"), source.get("revision"), source.get("asset_path"), source.get("asset_sha256")) != (
+            swe_catalog.POLY_DATASET, swe_catalog.POLY_REVISION, "test.csv", swe_catalog.POLY_SHA256):
+        raise ValueError("RocketMQ control input provenance mismatch")
+    blob = hashlib.sha1(b"blob " + str(len(base_source)).encode("ascii") + b"\x00" + base_source).hexdigest()
+    if blob != ROCKETMQ_1636_BASE_BLOB:
+        raise ValueError("RocketMQ Validators base blob mismatch")
+    added = "\n".join(line[1:] for line in row["test_patch"].splitlines()
+                      if line.startswith("+") and not line.startswith("+++"))
+    # Require a qualified reference or exact static import, not a comment-only
+    # occurrence; the exact original patch is never modified.
+    referenced = re.search(r"\bValidators\s*\.\s*TOPIC_MAX_LENGTH\b", added)
+    declared = re.search(r"\b(?:int|long)\s+TOPIC_MAX_LENGTH\b", added)
+    return bool(referenced and not declared
+                and not re.search(rb"\bTOPIC_MAX_LENGTH\b", base_source)
+                and re.search(rb"\bCHARACTER_MAX_LENGTH\b", base_source))
+
+
+def check_rocketmq_1636_base(row, checkout):
+    if row.get("id") != "apache__rocketmq-1636":
+        return False
+    source = subprocess.check_output(
+        ["git", "-C", str(checkout), "cat-file", "blob", "HEAD:" + ROCKETMQ_1636_VALIDATORS],
+        timeout=30)
+    return rocketmq_1636_symbol_conflict(row, source)
+
+
 def fetch_catalog(output,review=REVIEW):
     if review.get("layout")=="dayjs":
         catalog=swe_dayjs.fetch_catalog()
@@ -337,10 +375,18 @@ def main():
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + 2 * preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Insufficient disk for isolated derived image")
             pin = review["pinned_reference"]
-            checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
-            report["upstream_image_id"] = image_contract(pin,review)
             checkout = work / "checkout"
             fetch_reviewed_base(checkout, review["base_commit"], review["repo"])
+            if check_rocketmq_1636_base(row, checkout):
+                report["control_input_conflict"] = {
+                    "phase": "BASE", "reason": "BASE_VALIDATORS_SYMBOL_REFERENCE_CONFLICT",
+                    "asset_sha256": row["source"]["asset_sha256"],
+                    "base_blob": ROCKETMQ_1636_BASE_BLOB,
+                    "test_patch_sha256": hashlib.sha256(row["test_patch"].encode("utf-8")).hexdigest()}
+                record("CONTROL_INPUT_INCOMPATIBLE")
+                raise RuntimeError("Pinned test patch references symbol absent from exact base")
+            checked_command("docker", "pull", "--platform=linux/amd64", pin, timeout=900)
+            report["upstream_image_id"] = image_contract(pin,review)
             context, report["recipe_sha256"] = build_recipe(row, work, checkout, review)
             record("RECIPE_PREPARED")
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
@@ -423,7 +469,7 @@ def main():
             report["gold"] = "PASS"
             record("VERIFIED")
         except Exception as exc:
-            if report["status"] not in ("CONTROL_MISMATCH_OR_INFRASTRUCTURE","PYTEST_RUNTIME_UNAVAILABLE"):
+            if report["status"] not in ("CONTROL_MISMATCH_OR_INFRASTRUCTURE","PYTEST_RUNTIME_UNAVAILABLE","CONTROL_INPUT_INCOMPATIBLE"):
                 report["error_type"] = type(exc).__name__
                 record("PREPARATION_OR_INFRASTRUCTURE_FAILED")
             raise
