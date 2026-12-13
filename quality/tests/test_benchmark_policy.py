@@ -15,6 +15,8 @@ class BenchmarkPolicyTests(unittest.TestCase):
         self.assertEqual(default["Contexts"], (8192, 65536))
         self.assertEqual(default["MinimumTokensPerSecond"], 10)
         self.assertIs(default["RetrievalDecisionEnabled"], False)
+        self.assertEqual(default["RamReserveBytes"], 2**30)
+        self.assertEqual(default["RamEmergencyBytes"], 2**29)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "benchmark-policy.json"
             data = json.loads(benchmark_policy.DEFAULT_PATH.read_text(encoding="utf-8"))
@@ -25,6 +27,17 @@ class BenchmarkPolicyTests(unittest.TestCase):
             self.assertEqual(changed["MinimumTokensPerSecond"], 11)
             self.assertEqual(changed["PolicySha256"], hashlib.sha256(path.read_bytes()).hexdigest())
             self.assertNotEqual(default["PolicySha256"], changed["PolicySha256"])
+            data["RamReserveBytes"] = 2 * 2**30
+            data["RamEmergencyBytes"] = 2**30
+            path.write_text(json.dumps(data), encoding="utf-8")
+            changed_safety = benchmark_policy.load_policy(path)
+            self.assertEqual(changed_safety["RamReserveBytes"], 2 * 2**30)
+            self.assertNotEqual(changed_safety["PolicySha256"], changed["PolicySha256"])
+            data["RamEmergencyBytes"] = 1
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                benchmark_policy.load_policy(path)
+            data["RamEmergencyBytes"] = 2**29
             data["TargetContext"] = 8192
             path.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(ValueError):

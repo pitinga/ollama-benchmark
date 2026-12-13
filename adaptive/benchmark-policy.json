@@ -18,5 +18,7 @@
   "RetrievalDecisionEnabled": false,
   "PromptFraction": 0.65,
   "OutputTokens": 192,
-  "Repeats": 2
+  "Repeats": 2,
+  "RamReserveBytes": 1073741824,
+  "RamEmergencyBytes": 536870912
 }

@@ -1,5 +1,6 @@
 #requires -Version 7.2
 # Pure V3.8 policy. No API calls, filesystem mutation or historical migration.
+. (Join-Path $PSScriptRoot 'Identity.ps1')
 # Canonical current benchmark configuration. The raw file hash binds
 # PowerShell, Python, campaign and queue receipts to the same configuration.
 $script:AdaptiveBenchmarkPolicyPath=Join-Path $PSScriptRoot 'benchmark-policy.json'
@@ -10,9 +11,9 @@ function Read-AdaptiveFrontierPolicy {
     if(!$bytes.Length -or $bytes.Length -gt 16384){throw 'POLICY: invalid configuration size.'}
     $raw=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
     $c=ConvertFrom-Json -InputObject $raw -AsHashtable -ErrorAction Stop
-    $keys=@('MinimumContext','TargetContext','MinimumTokensPerSecond','KvCaches','WeightQuantizations','DesiredWeight','TuningAlternatives','TtftDecisionEnabled','RetrievalDecisionEnabled','PromptFraction','OutputTokens','Repeats')
+    $keys=@('MinimumContext','TargetContext','MinimumTokensPerSecond','KvCaches','WeightQuantizations','DesiredWeight','TuningAlternatives','TtftDecisionEnabled','RetrievalDecisionEnabled','PromptFraction','OutputTokens','Repeats','RamReserveBytes','RamEmergencyBytes')
     if($c -isnot [Collections.IDictionary] -or $c.Count -ne $keys.Count -or @($keys|Where-Object {$_ -cnotin @($c.Keys)}).Count){throw 'POLICY: unexpected configuration fields.'}
-    foreach($key in @('MinimumContext','TargetContext','TuningAlternatives','OutputTokens','Repeats')){
+    foreach($key in @('MinimumContext','TargetContext','TuningAlternatives','OutputTokens','Repeats','RamReserveBytes','RamEmergencyBytes')){
         if($c[$key] -isnot [int] -and $c[$key] -isnot [long]){throw "POLICY: invalid integer $key."}
     }
     foreach($key in @('MinimumTokensPerSecond','PromptFraction')){
@@ -22,7 +23,8 @@ function Read-AdaptiveFrontierPolicy {
         $c.MinimumTokensPerSecond -le 0 -or $c.TuningAlternatives -lt 1 -or $c.TuningAlternatives -gt 8 -or
         $c.PromptFraction -lt 0.5 -or $c.PromptFraction -gt 0.8 -or $c.OutputTokens -lt 64 -or
         $c.OutputTokens -gt ($c.MinimumContext*(1-$c.PromptFraction)-128) -or $c.Repeats -lt 2 -or $c.Repeats -gt 10 -or
-        $c.TtftDecisionEnabled -isnot [bool] -or $c.TtftDecisionEnabled -or $c.RetrievalDecisionEnabled -isnot [bool]){throw 'POLICY: unsupported or unsafe benchmark configuration.'}
+        $c.TtftDecisionEnabled -isnot [bool] -or $c.TtftDecisionEnabled -or $c.RetrievalDecisionEnabled -isnot [bool] -or
+        $c.RamReserveBytes -lt 1GB -or $c.RamReserveBytes -gt 64GB -or $c.RamEmergencyBytes -lt 512MB -or $c.RamEmergencyBytes -ge $c.RamReserveBytes){throw 'POLICY: unsupported or unsafe benchmark configuration.'}
     # Supported ordered prefixes preserve the first-cache Q4 proof required
     # for Q5 authorization. Extending supported algorithms needs engineering.
     $supportedCaches=@('q4_0','q8_0')
@@ -39,6 +41,7 @@ function Read-AdaptiveFrontierPolicy {
         InitialWeight=$weights[0];InitialCache=$caches[0];TuningAlternatives=[int]$c.TuningAlternatives;TtftDecisionEnabled=$false;RetrievalDecisionEnabled=$c.RetrievalDecisionEnabled
         DesiredWeight=$c.DesiredWeight;TargetWeight=$weights[-1];TargetCache=$caches[-1]
         PromptFraction=[double]$c.PromptFraction;OutputTokens=[int]$c.OutputTokens;Repeats=[int]$c.Repeats
+        RamReserveBytes=[long]$c.RamReserveBytes;RamEmergencyBytes=[long]$c.RamEmergencyBytes
         PhaseA='FRONTIER_A';PhaseB='FRONTIER_B'}
 }
 function Get-AdaptiveFrontierPolicy {
@@ -50,11 +53,11 @@ function Get-AdaptiveFrontierPolicy {
 
 function Get-AdaptivePolicy {
     param([switch]$Frontier)
-    $frontierPolicy=if($Frontier){Get-AdaptiveFrontierPolicy}
+    $frontierPolicy=Get-AdaptiveFrontierPolicy
     [ordered]@{
         Protocol = '3.8'
-        ReserveRamBytes = [long]1GB
-        EmergencyRamBytes = [long](0.5GB)
+        ReserveRamBytes = $frontierPolicy.RamReserveBytes
+        EmergencyRamBytes = $frontierPolicy.RamEmergencyBytes
         ModelDiskReserveBytes = [long]15GB
         ReportDiskReserveBytes = [long]5GB
         PruneBelowTokensPerSecond = if($Frontier){$frontierPolicy.MinimumRate}else{5.0}

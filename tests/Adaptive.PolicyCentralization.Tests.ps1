@@ -29,14 +29,18 @@ $tmp=Join-Path ([IO.Path]::GetTempPath()) ("frontier-policy-"+[guid]::NewGuid().
 $null=New-Item -ItemType Directory -Path $tmp
 try{
     Copy-Item -LiteralPath (Join-Path $repo 'adaptive/Policy.ps1') -Destination $tmp
+    Copy-Item -LiteralPath (Join-Path $repo 'adaptive/Identity.ps1') -Destination $tmp
     $path=Join-Path $tmp 'benchmark-policy.json'
     $fixture=Get-Content -LiteralPath (Join-Path $repo 'adaptive/benchmark-policy.json') -Raw|ConvertFrom-Json -AsHashtable
     $fixture.MinimumContext=16384;$fixture.TargetContext=32768
     $fixture.MinimumTokensPerSecond=11
+    $fixture.RamReserveBytes=2GB;$fixture.RamEmergencyBytes=1GB
     $fixture|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $path -Encoding utf8
     . (Join-Path $tmp 'Policy.ps1')
     foreach($module in @('Scheduler','Qualification','Advanced','Frontier','Functional','Hardware','AutoReview')){. (Join-Path $repo "adaptive/$module.ps1")}
     $p=Get-AdaptiveFrontierPolicy
+    $resourcePolicy=Get-AdaptivePolicy
+    if($resourcePolicy.ReserveRamBytes -ne 2GB -or $resourcePolicy.EmergencyRamBytes -ne 1GB){throw 'Resource safety policy did not propagate.'}
     if($p.PolicySha256 -ceq $default.PolicySha256 -or ($p.Contexts -join ',') -cne '16384,32768'){throw 'Alternate configuration not independently identified.'}
     $variant=@{Name='fixture:1b';Digest=('a'*64);MaxContext=65536;Blocks=24;BranchKey='fixture';BranchVerified=$true;SizeKey='1';ParametersB=1;Quantization='Q2_K'}
     $passingPolicyFixture={param($model,$probe) New-CentralPolicyTestMeasurement -Probe $probe -Rate 12}

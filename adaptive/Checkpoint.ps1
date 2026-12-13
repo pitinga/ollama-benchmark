@@ -2,25 +2,8 @@
 # Campaign identity, exclusive Windows locks and immutable probe evidence.
 # Caller must hold both locks throughout performance work. Never migrate
 # old V3.7 records or automatically clear an interrupted ownership journal.
-function Get-AdaptiveJsonBytes {
-    param([Parameter(Mandatory)]$Value)
-    [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $Value -Depth 60 -Compress))
-}
-function ConvertFrom-AdaptiveJson {
-    param([Parameter(Mandatory)][string]$Json)
-    # PowerShell 7.5+ defaults to interpreting ISO timestamps. This
-    # changes string identity and can change hashes on reserialization.
-    # Older supported hosts have no DateKind parameter.
-    if ($PSVersionTable.PSVersion -ge [version]'7.5.0') {
-        ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -ErrorAction Stop
-    } else {
-        ConvertFrom-Json -InputObject $Json -AsHashtable -ErrorAction Stop
-    }
-}
-function Get-AdaptiveSha256 {
-    param([Parameter(Mandatory)][byte[]]$Bytes)
-    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
-}
+. (Join-Path $PSScriptRoot 'Identity.ps1')
+
 # Conservative stage identity: only independently isolated presentation code is excluded.
 # Do not exclude evidence generation, admission, runtime, policy or shared helpers.
 function Get-AdaptiveStageSourceRecords {

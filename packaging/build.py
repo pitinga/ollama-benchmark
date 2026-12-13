@@ -16,7 +16,8 @@ REQUIRED={"Start-Ollama-V38RC.ps1","Invoke-Ollama-PrivateQueue.ps1",
           "Invoke-Ollama-PrivatePilot.ps1","adaptive/OwnedServer.ps1",
           "adaptive/OwnedServerChild.ps1","adaptive/OwnedJob.cs",
           "quality/run.py","quality/prepare.py","quality/rc_preflight.py",
-          "adaptive/benchmark-policy.json","quality/benchmark_policy.py",
+          "adaptive/benchmark-policy.json","adaptive/Identity.ps1","adaptive/ReportFormatting.ps1",
+          "quality/benchmark_policy.py","quality/evaluator-sources.json",
           "quality/rc_prepare.py","tests/Adaptive.RealOllama.Tests.ps1"}
 MAX_FILE=16*1024*1024
 MAX_TOTAL=64*1024*1024

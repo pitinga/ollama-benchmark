@@ -47,8 +47,9 @@ MAX_WORKER_OUTPUT = 64 * 1024
 BASE = "http://127.0.0.1:11434"
 _PRIVATE_BROKER = None
 _PRIVATE_SANDBOX_SESSION = None
-RAM_RESERVE_GIB = 1.0
-RAM_EMERGENCY_GIB = 0.5
+_SAFETY_POLICY = benchmark_policy.load_policy()
+RAM_RESERVE_GIB = _SAFETY_POLICY["RamReserveBytes"] / 2**30
+RAM_EMERGENCY_GIB = _SAFETY_POLICY["RamEmergencyBytes"] / 2**30
 # 768 MiB container limit plus a provisional 256 MiB host/engine allowance.
 EVALUATOR_BUDGET_GIB = 1.0
 GRADLE_EVALUATOR_BUDGET_GIB = 2.0
@@ -462,7 +463,9 @@ def adaptive_settings(args, model_digest):
             policy = benchmark_policy.load_policy()
         except (OSError, ValueError) as exc:
             raise InfrastructureError("Cannot load benchmark policy.") from exc
-        if (q.get("PolicySha256") != policy["PolicySha256"]
+        if (policy["RamReserveBytes"] != _SAFETY_POLICY["RamReserveBytes"]
+                or policy["RamEmergencyBytes"] != _SAFETY_POLICY["RamEmergencyBytes"]
+                or q.get("PolicySha256") != policy["PolicySha256"]
                 or private and (replay.get("PolicySha256") != policy["PolicySha256"]
                                 or replay.get("Cache") not in policy["KvCaches"])):
             raise InfrastructureError("Benchmark policy identity mismatch.")
