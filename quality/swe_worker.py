@@ -175,6 +175,51 @@ def test_patch_diagnostic(raw):
         return "SWE_TEST_PATCH_PERMISSION"
     return "SWE_TEST_PATCH_FAILED"
 
+def trusted_crlf_test_patch(root, patch, path, expected_blob):
+    """Restore CRLF in a reviewed LF-only test diff against an exact base blob.
+
+    Only hunk payload line endings change. No whitespace matching flags,
+    context edits, new paths, or changes to the pinned dataset record.
+    The ordinary git apply --check remains mandatory.
+    """
+    if not regular_source(root,path):
+        return patch
+    source=root/path
+    if source.stat().st_size>MAX_PATCH:
+        return patch
+    raw=source.read_bytes()
+    blob=hashlib.sha1(b"blob "+str(len(raw)).encode("ascii")+b"\0"+raw).hexdigest()
+    if (blob!=expected_blob or not raw.endswith(b"\r\n")
+            or b"\n" in raw.replace(b"\r\n",b"")
+            or b"\r" in raw.replace(b"\r\n",b"")):
+        return patch
+    header=f"diff --git a/{path} b/{path}\n"
+    lines=patch.splitlines(keepends=True)
+    if lines.count(header)!=1:
+        return patch
+    start=lines.index(header)
+    end=next((i for i in range(start+1,len(lines))
+              if lines[i].startswith("diff --git ")),len(lines))
+    section=lines[start:end]
+    if (f"--- a/{path}\n" not in section or f"+++ b/{path}\n" not in section
+            or any("\r" in line for line in section)
+            or any(line.startswith(("new file mode","deleted file mode","old mode",
+                                    "new mode","rename ","copy ","GIT binary patch"))
+                   for line in section)):
+        return patch
+    in_hunk=False
+    for i,line in enumerate(section):
+        if line.startswith("@@ "):
+            in_hunk=True
+        elif in_hunk:
+            if not line.endswith("\n") or line[0] not in " +-":
+                return patch
+            section[i]=line[:-1]+"\r\n"
+    if not in_hunk:
+        return patch
+    return "".join(lines[:start]+section+lines[end:])
+
+
 def apply(root,patch, trusted_test=False):
     for opts in (["--check"],[]):
         result=subprocess.run(["git","apply","--whitespace=nowarn",*opts,"-"],cwd=root,input=patch.encode(),
@@ -214,6 +259,15 @@ def evaluate(payload):
                 raise HarnessError("SWE_CONTEXT_MISMATCH")
         test_patch=task["test_patch"]
         protected=paths_in_patch(root,test_patch)
+        # PolyBench Gson 2479 stores LF hunks against one CRLF test blob.
+        # Restore its original EOL only for the independently reviewed base.
+        if (task.get("id")=="google__gson-2479"
+                and task["base_commit"]=="4dfae77af3d543bea2782f85a154cc070290f086"):
+            test_patch=trusted_crlf_test_patch(
+                root,test_patch,"gson/src/test/java/com/google/gson/GsonBuilderTest.java",
+                "0dfa92b790434f9924d5080c26bdca40ef19b5cd")
+            if paths_in_patch(root,test_patch)!=protected:
+                raise HarnessError("SWE_TEST_PATCH_TARGET_CHANGED")
         if not apply(root,test_patch,trusted_test=True):
             raise HarnessError("SWE_TEST_PATCH_FAILED")
         protected_before=protected_fingerprints(root,protected)

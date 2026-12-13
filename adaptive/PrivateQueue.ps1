@@ -721,8 +721,11 @@ function Get-AdaptivePrivateQ5Headroom {
             if($qual.Methodology -ceq (Get-AdaptiveFrontierPolicy).Methodology){
                 # Stable first-cache authorization, same-size Q4 reference,
                 # and conservative measured free RAM. Q5 rechecks live RAM.
-                if($profileReceipt.Cache -cne 'q4_0' -or $data.EvaluationStage -cne (Get-AdaptiveFrontierPolicy).PhaseB){continue}
-                $proof=Get-AdaptiveFrontierProfileDecision $ref $profileReceipt.Cache $qual
+                $fp=Get-AdaptiveFrontierPolicy
+                if($profileReceipt.Cache -cne $fp.InitialCache -or $data.EvaluationStage -cne $fp.PhaseB){continue}
+                $exact=Get-AdaptiveFrontierReceipt $Root $QueueIdentity $ref $profileReceipt 'B'
+                if(!$exact -or !$exact.Terminal){continue}
+                $proof=$exact.Decision
                 if($proof.StatusMinimum -cne 'PASS' -or $proof.StatusTarget -cnotin @('PASS','BELOW_FLOOR','UNSUPPORTED_CONTEXT','RESOURCE_INELIGIBLE','NOT_QUALIFIED')){continue}
                 $free=@($proof.Rungs|Where-Object Status -ceq 'PASS'|ForEach-Object MinFreeRamBytes)
                 if(!$free.Count -or @($free|Where-Object {$null -eq $_ -or $_ -lt $policy.ReserveRamBytes -or ![double]::IsFinite([double]$_)}).Count){continue}
@@ -780,6 +783,9 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     }
     if ($referenceNodes.Count -ne 1){Write-Verbose "Q5: expected one Q4 reference, found $($referenceNodes.Count).";return}
     $referenceProfiles=@($referenceNodes[0].Profiles)
+    # Validate all references before choosing the initial cache. A malformed
+    # or duplicated non-selected cache must never be hidden by filtering.
+    Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $queueIdentityPath=Join-Path $Root "private-queues/$QueueIdentity/identity.json"
     $queueIdentityRecord=if([IO.File]::Exists($queueIdentityPath)){
         if((Get-FileHash -LiteralPath $queueIdentityPath -Algorithm SHA256).Hash -ine $QueueIdentity){throw 'Q5: queue identity hash mismatch.'}
@@ -793,7 +799,7 @@ function Get-AdaptivePrivateQ5AuthorizationRecord {
     }
     Assert-AdaptiveUniqueCacheEvidence $referenceProfiles -Scope 'Q4 reference'
     $referenceCaches=@(foreach($rp in $referenceProfiles){$rp.Cache})
-    $invalidCaches=if($isFrontier){$referenceProfiles.Count -ne 1 -or $referenceCaches[0] -cne 'q4_0'}else{$referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'}
+    $invalidCaches=if($isFrontier){$referenceProfiles.Count -ne 1 -or $referenceCaches[0] -cne $fp.InitialCache}else{$referenceProfiles.Count -ne 2 -or (@($referenceCaches|Sort-Object) -join ',') -cne 'q4_0,q8_0'}
     if ($invalidCaches){
         Write-Verbose "Q5: incomplete dual-cache evidence: $($referenceCaches -join ',').";return
     }

@@ -131,3 +131,43 @@ class SnapshotTests(unittest.TestCase):
                     self.assertIn("--check",run.call_args.args[0])
                 with patch.object(worker.subprocess,"run",return_value=reply):
                     self.assertFalse(worker.apply(Path(temp),"patch"))
+
+    def test_reviewed_crlf_test_diff_only_restores_exact_blob_hunks(self):
+        import hashlib
+        import subprocess
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            raw=b"first\r\nold\r\nlast\r\n"
+            (root/"one.java").write_bytes(raw)
+            (root/"two.java").write_bytes(b"old\n")
+            blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+            first=("diff --git a/one.java b/one.java\n--- a/one.java\n+++ b/one.java\n"
+                   "@@ -1,3 +1,3 @@\n first\n-old\n+new\n last\n")
+            second=("diff --git a/two.java b/two.java\n--- a/two.java\n+++ b/two.java\n"
+                    "@@ -1 +1 @@\n-old\n+new\n")
+            original=first+second
+            adjusted=worker.trusted_crlf_test_patch(root,original,"one.java",blob)
+            self.assertEqual(adjusted,first.replace(" first\n-old\n+new\n last\n",
+                             " first\r\n-old\r\n+new\r\n last\r\n")+second)
+            self.assertEqual(worker.trusted_crlf_test_patch(root,original,"one.java","0"*40),original)
+            self.assertEqual(worker.trusted_crlf_test_patch(root,adjusted,"one.java",blob),adjusted)
+            self.assertEqual(worker.paths_in_patch(root,original),worker.paths_in_patch(root,adjusted))
+            self.assertNotEqual(subprocess.run(["git","apply","--check","-"],cwd=root,
+                                               input=original.encode(),capture_output=True).returncode,0)
+            self.assertTrue(worker.apply(root,adjusted,trusted_test=True))
+            self.assertEqual((root/"one.java").read_bytes(),b"first\r\nnew\r\nlast\r\n")
+            self.assertEqual((root/"two.java").read_bytes(),b"new\n")
+
+    def test_reviewed_crlf_conversion_does_not_fix_wrong_context(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            raw=b"actual\r\n"
+            (root/"one.java").write_bytes(raw)
+            blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+            patch=("diff --git a/one.java b/one.java\n--- a/one.java\n+++ b/one.java\n"
+                   "@@ -1 +1 @@\n-wrong\n+new\n")
+            adjusted=worker.trusted_crlf_test_patch(root,patch,"one.java",blob)
+            with self.assertRaisesRegex(worker.HarnessError,"SWE_TEST_PATCH_CONTEXT_MISMATCH"):
+                worker.apply(root,adjusted,trusted_test=True)
+            self.assertEqual((root/"one.java").read_bytes(),raw)
