@@ -1,0 +1,29 @@
+name: Auxiliary tool acquisition (one shot)
+on:
+  push:
+    branches: [feature/v3.8-adaptive]
+    paths:
+      - 'tools/auxiliary/toolchain.json'
+permissions:
+  contents: read
+jobs:
+  acquire:
+    if: github.run_attempt == 1 && github.event.head_commit.message == 'chore: acquire auxiliary validation archives once'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify official archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/auxiliary/fetch_toolchain.py "${RUNNER_TEMP}/auxiliary-toolchain"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: auxiliary-toolchain-ps7.6.10-pssa1.24.0-linux-x64
+          path: ${{ runner.temp }}/auxiliary-toolchain/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

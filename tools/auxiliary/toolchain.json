@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "powershell": {
+    "version": "7.6.10",
+    "platform": "linux-x64",
+    "filename": "powershell-7.6.10-linux-x64.tar.gz",
+    "url": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/powershell-7.6.10-linux-x64.tar.gz",
+    "size_bytes": 73423947,
+    "sha256": "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d"
+  },
+  "psscriptanalyzer": {
+    "version": "1.24.0",
+    "filename": "PSScriptAnalyzer.1.24.0.nupkg",
+    "url": "https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.24.0",
+    "metadata_url": "https://www.powershellgallery.com/api/v2/Packages(Id='PSScriptAnalyzer',Version='1.24.0')",
+    "verification": "Gallery SHA-512 PackageHash, exact package ID and version"
+  }
+}
