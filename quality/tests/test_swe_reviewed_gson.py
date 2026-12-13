@@ -23,6 +23,12 @@ class ReviewedGsonTests(unittest.TestCase):
             self.assertTrue(reviewed.rocketmq_1636_symbol_conflict(row, base))
             self.assertFalse(reviewed.rocketmq_1636_symbol_conflict(
                 dict(row, test_patch="+assertEquals(Validators.CHARACTER_MAX_LENGTH, n);"), base))
+            for patch in ("+// assertEquals(Validators.TOPIC_MAX_LENGTH, n);",
+                          '+assertEquals("Validators.TOPIC_MAX_LENGTH", n);',
+                          "+/* assertEquals(Validators.TOPIC_MAX_LENGTH, n); */",
+                          "+int TOPIC_MAX_LENGTH = 255;\n+assertEquals(Validators.TOPIC_MAX_LENGTH, n);"):
+                self.assertFalse(reviewed.rocketmq_1636_symbol_conflict(
+                    dict(row, test_patch=patch), base))
             self.assertFalse(reviewed.rocketmq_1636_symbol_conflict(
                 dict(row, id="another-case"), base))
             with self.assertRaises(ValueError):

@@ -285,10 +285,13 @@ def rocketmq_1636_symbol_conflict(row, base_source):
         raise ValueError("RocketMQ Validators base blob mismatch")
     added = "\n".join(line[1:] for line in row["test_patch"].splitlines()
                       if line.startswith("+") and not line.startswith("+++"))
-    # Require a qualified reference or exact static import, not a comment-only
-    # occurrence; the exact original patch is never modified.
-    referenced = re.search(r"\bValidators\s*\.\s*TOPIC_MAX_LENGTH\b", added)
-    declared = re.search(r"\b(?:int|long)\s+TOPIC_MAX_LENGTH\b", added)
+    # Match only a narrow executable assertion or static import. Strip
+    # comments and quoted literals; ambiguous forms go to real BASE/GOLD.
+    code = re.sub(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", added)
+    referenced = re.search(
+        r"(?m)^\s*(?:assert\w+\s*\([^;\n]*\bValidators\s*\.\s*TOPIC_MAX_LENGTH\b"
+        r"|import\s+static\s+org\.apache\.rocketmq\.client\.Validators\.TOPIC_MAX_LENGTH\s*;)", code)
+    declared = re.search(r"\b(?:int|long)\s+TOPIC_MAX_LENGTH\b", code)
     return bool(referenced and not declared
                 and not re.search(rb"\bTOPIC_MAX_LENGTH\b", base_source)
                 and re.search(rb"\bCHARACTER_MAX_LENGTH\b", base_source))
