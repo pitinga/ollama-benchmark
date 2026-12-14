@@ -66,3 +66,7 @@ Finish V3.8 using its current approved approach. In V3.9, inventory and migrate 
 ## V3.8 — Phase C independent functional evaluation review (2026-12-14)
 
 **Status:** REV-05 suspended by owner; architecture proposal under review, implementation and release scope not approved. See [Phase C architecture](docs/V3.8-PHASE-C-ARCHITECTURE.md). Retain the default local PowerShell/Ollama-only contract. Proposed separate generation and isolated test execution with versioned local file jobs and verified returned receipts; preserve adaptive screening, highest qualified context, independent retrieval/heuristics, corpus provenance and no scoring of deferred tasks. No external transport, worker or new infrastructure selected. Do not resume RocketMQ repair until design and relevant scope decided. Existing release gates remain unchanged.
+
+### Native sandbox provider POC (owner approved 2026-12-14)
+
+[Design and qualification plan](docs/V3.8-NATIVE-SANDBOX-POC.md). Cross-platform native Windows and Linux candidate providers, no mandatory Docker; keep evaluator independent from generation and provider selection. Increment 1 is read-only prerequisite inventory and contract tests, not isolation approval. Actual provider enforcement, runtime equivalence, RAM budget and packaging remain pending. No unsafe execution fallback, no weakening release gates, REV-05 remains suspended.
