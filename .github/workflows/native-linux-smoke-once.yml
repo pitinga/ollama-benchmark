@@ -1,0 +1,37 @@
+name: Native Linux combined smoke (one shot)
+on:
+  push:
+    branches: [feature/v3.8-adaptive]
+    paths: ['.github/workflows/native-linux-smoke-once.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: >-
+      ${{ github.event.head_commit.message == 'test: validate combined native Linux sandbox smoke once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm source and distro package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(id -u)" -ne 0
+          sudo -n timeout 90 apt-get update -qq
+          sudo -n timeout 90 apt-get install -y --no-install-recommends bubblewrap
+          version=$(dpkg-query -W -f='${Version}' bubblewrap)
+          dpkg --compare-versions "$version" ge '0.6.1-1ubuntu0.3'
+          test ! -u /usr/bin/bwrap
+          printf 'bubblewrap package %s\n' "$version"
+          /usr/bin/bwrap --version
+          bash -n tests/Sandbox.Linux.Smoke.sh
+      - name: Combined cgroup and Bubblewrap trusted smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=3s 65s systemd-run --user --wait --pipe --collect --property=MemoryMax=134217728 --property=MemorySwapMax=0 --property=TasksMax=32 --property=CPUQuota=100% --property=RuntimeMaxSec=45s /usr/bin/bash "$GITHUB_WORKSPACE/tests/Sandbox.Linux.Smoke.sh"

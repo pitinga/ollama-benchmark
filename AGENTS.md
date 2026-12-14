@@ -2,6 +2,10 @@
 
 Read [HANDOFF.md](HANDOFF.md), current main, active PRs, current workflow definitions and the owner's global engineering policy in the private repository `pitinga/pitinga-development`, `docs/CI-DEVELOPMENT-CYCLES.md`, before making changes. If the private policy is not accessible, follow the rules below; do not assume other private access.
 
+## KISS — simplicity first (owner, 2026-12-14)
+
+Prefer the simplest design that meets the verified requirements. Reuse existing native platform mechanisms and cohesive project modules. Avoid speculative frameworks, daemons, duplicated orchestration and premature abstraction; prove the smallest useful end-to-end fixture before broad integration. KISS never removes security, correctness, reproducibility or release gates.
+
 ## Mandatory work-continuation checkpoints (owner, 2026-12-09, revised)
 
 HANDOFF.md is a work-resumption checkpoint, not a chat transcript. Before responding, persist and verify a checkpoint when code/configuration changes, project decisions, scope/plan changes, or technical milestones materially change the work-resumption state (e.g. a newly accepted gate or a failure requiring a different next action). During long work, checkpoint those material milestones without waiting for the end of the cycle or context exhaustion. Record only the branch/reference SHA, relevant changes, decisions, verified evidence, blockers, remaining work and concrete next action needed for resumption. Status-only inquiries, explanations, questions, discussions without decisions and checks with no material change are read-only: no HANDOFF edit, commit or extra readback is required. If a required checkpoint cannot be persisted, disclose the blocker and provide a recoverable checkpoint without claiming success. Preserve historical evidence, canonical issues, CI budget and merge/release authorization; do not record chat history or replicate lengthy logs.
