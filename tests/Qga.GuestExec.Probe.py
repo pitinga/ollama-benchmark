@@ -10,9 +10,12 @@ from pathlib import Path
 
 class Agent:
     def __init__(self, path):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(8)
-        self.sock.connect(path)
+        if path.startswith('tcp:127.0.0.1:'):
+            self.sock = socket.create_connection(('127.0.0.1', int(path.rsplit(':', 1)[1])), timeout=8)
+        else:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(8)
+            self.sock.connect(path)
         self.stream = self.sock.makefile('rwb', buffering=0)
 
     def close(self):
@@ -58,7 +61,7 @@ class Agent:
 
 
 def main():
-    path = str(Path(sys.argv[1]).resolve())
+    path = sys.argv[1] if sys.argv[1].startswith('tcp:127.0.0.1:') else str(Path(sys.argv[1]).resolve())
     end = time.monotonic() + 300
     agent = None
     last_error = None
