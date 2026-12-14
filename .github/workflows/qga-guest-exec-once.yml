@@ -8,7 +8,7 @@ permissions:
 jobs:
   probe:
     if: >-
-      ${{ github.event.head_commit.message == 'test: prepare Debian QGA with offline signed apt packages' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+      ${{ github.event.head_commit.message == 'test: install offline Debian guest agent directly with dpkg' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -41,7 +41,7 @@ jobs:
           # Resolve Debian packages using signed Debian APT metadata on the runner.
           timeout --kill-after=10s 5m docker run --rm --platform linux/amd64 -v "$PWD/qga-debs:/packages" debian:13-slim sh -ec 'apt-get update; apt-get -y --no-install-recommends --download-only install qemu-guest-agent; cp /var/cache/apt/archives/*.deb /packages/'
           test -n "$(find qga-debs -name 'qemu-guest-agent_*.deb' -print -quit)"
-          sudo -n env LIBGUESTFS_BACKEND=direct LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 timeout --kill-after=10s 10m virt-customize -v -x --no-network -a "$image" --mkdir /opt/qga-debs --copy-in "$PWD/qga-debs:/opt" --run-command 'DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends install /opt/qga-debs/*.deb' --run-command 'dpkg-query -W qemu-guest-agent' --delete /opt/qga-debs --touch /etc/cloud/cloud-init.disabled
+          sudo -n env LIBGUESTFS_BACKEND=direct LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 timeout --kill-after=10s 10m virt-customize -v -x --no-network -a "$image" --mkdir /opt/qga-debs --copy-in "$PWD/qga-debs:/opt" --run-command 'DEBIAN_FRONTEND=noninteractive dpkg -i /opt/qga-debs/qemu-guest-agent_*.deb && test -z "$(dpkg --audit)" && apt-get check' --run-command 'dpkg-query -W qemu-guest-agent' --delete /opt/qga-debs --touch /etc/cloud/cloud-init.disabled
           sudo -n chown "$(id -u):$(id -g)" "$image"
       - name: Boot offline guest and validate guest-exec protocol
         shell: bash
