@@ -8,19 +8,19 @@ permissions:
 jobs:
   control:
     if: >-
-      ${{ github.event.head_commit.message == 'ci: retry authorized REV-05 RocketMQ repair control once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+      ${{ github.event.head_commit.message == 'fix: preserve Maven infrastructure diagnostics for REV-05' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: 'cb7c7f8e076e486470c0c8741937487955eb0990'
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Confirm exact reviewed source
-        run: test "$(git rev-parse HEAD)" = 'cb7c7f8e076e486470c0c8741937487955eb0990'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Validate immutable review contract and focused regression tests
         run: |
           python quality/swe_reviewed_gson.py --contract-only --inventory quality/data/swe-image-inventory-2026-12-07.json

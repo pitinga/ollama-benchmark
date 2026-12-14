@@ -48,13 +48,35 @@ DIAGNOSTIC_PATTERNS=(
     (32,rb"compilation failure|compilation error|failed to compile|syntaxerror|syntax error"),
 )
 
-def diagnostic_code(raw):
+# Additional fixed Maven diagnostics. Goal patterns are deliberately last:
+# a more specific cause (symbol, dependency, permission, JVM) wins first.
+MAVEN_DIAGNOSTIC_PATTERNS=(
+    (59,rb"unable to create (?:new )?native thread|pthread_create failed|resource temporarily unavailable|cannot fork"),
+    (58,rb"outofmemoryerror|java heap space|gc overhead limit exceeded|cannot allocate memory"),
+    (60,rb"no space left on device|disk quota exceeded"),
+    (61,rb"processing of -javaagent failed|error while instrumenting|agent library failed to init|\$jacocoaccess"),
+    (69,rb"could not create the java virtual machine|could not reserve enough space|error occurred during initialization of vm"),
+    (71,rb"noclassdeffounderror|classnotfoundexception|could not find or load main class"),
+    (57,rb"forked vm terminated|error occurred in starting fork|error in the forked process|surefirebooterforkexception|forked process.{0,120}(?:crashed|terminated)"),
+    (68,rb"disablexmlreport\s*=\s*true"),
+    (62,rb"failed to execute goal [^\r\n]{0,160}maven-surefire-plugin:"),
+    (63,rb"failed to execute goal [^\r\n]{0,160}maven-compiler-plugin:"),
+    (64,rb"failed to execute goal [^\r\n]{0,160}(?:license-maven-plugin|maven-license-plugin):"),
+    (65,rb"failed to execute goal [^\r\n]{0,160}maven-checkstyle-plugin:"),
+    (66,rb"failed to execute goal [^\r\n]{0,160}jacoco-maven-plugin:"),
+    (73,rb"failed to execute goal [^\r\n]{0,160}maven-resources-plugin:"),
+    (67,rb"failed to execute goal "),
+)
+SUCCESS_DIAGNOSTIC_CODES={49,68}
+
+def diagnostic_code(raw,patterns=DIAGNOSTIC_PATTERNS):
     lower=raw[-MAX_DIAGNOSTIC_BYTES:].lower()
-    return next((code for code,pattern in DIAGNOSTIC_PATTERNS
+    return next((code for code,pattern in patterns
                  if re.search(pattern,lower)),0)
 
 def command_result(argv,cwd,env,timeout):
     """Drain a command pipe, retain only a bounded diagnostic tail, never log it."""
+    patterns=DIAGNOSTIC_PATTERNS+MAVEN_DIAGNOSTIC_PATTERNS if argv[0]=="mvn" else DIAGNOSTIC_PATTERNS
     proc=subprocess.Popen(argv,cwd=cwd,env=env,stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     tail=bytearray()
@@ -69,8 +91,8 @@ def command_result(argv,cwd,env,timeout):
                 tail.extend(chunk)
                 # Scan while draining, not only the final Maven summary.
                 # Keep bounded categories, never unbounded log content.
-                lower=bytes(tail[-(len(chunk)+256):]).lower()
-                for code,pattern in DIAGNOSTIC_PATTERNS:
+                lower=bytes(tail[-(len(chunk)+1024):]).lower()
+                for code,pattern in patterns:
                     if re.search(pattern,lower):
                         categories.add(code)
                 if len(tail)>MAX_DIAGNOSTIC_BYTES:
@@ -90,15 +112,16 @@ def command_result(argv,cwd,env,timeout):
             proc.stdout.close()
     if reader.is_alive() or failures:
         raise RecipeFailure("Reviewed command output did not close",37)
-    last=diagnostic_code(bytes(tail))
+    last=diagnostic_code(bytes(tail),patterns)
     categories.add(last)
-    diagnostic=next((code for code,_ in DIAGNOSTIC_PATTERNS
-                     if code in categories and (proc.returncode or code==49)),0)
+    diagnostic=next((code for code,_ in patterns
+                     if code in categories and (proc.returncode or code in SUCCESS_DIAGNOSTIC_CODES)),0)
     return SimpleNamespace(returncode=proc.returncode,diagnostic=diagnostic)
 
 def failure_code(result,default):
     code=getattr(result,"diagnostic",0)
-    return code if code in (29,30,31,32,33,34,46,47,48,49) and (result.returncode or code==49) else default
+    known={value for value,_ in DIAGNOSTIC_PATTERNS+MAVEN_DIAGNOSTIC_PATTERNS}
+    return code if code in known and (result.returncode or code in SUCCESS_DIAGNOSTIC_CODES) else default
 
 def no_duplicates(pairs):
     result = {}
@@ -206,7 +229,10 @@ def execute(recipe, root):
         raise RecipeFailure("Reviewed command unavailable", 23) from exc
     reports = find_reports(root, recipe["report_globs"])
     if not reports:
-        raise RecipeFailure("Command produced no test reports",failure_code(result,24))
+        default=24
+        if recipe["argv"][0]=="mvn":
+            default=55 if exit_code==0 else 70 if exit_code<0 else 56
+        raise RecipeFailure("Command produced no test reports",failure_code(result,default))
     if recipe.get("layout")=="dayjs" and {p.name for p in reports}!=set(recipe["report_globs"]):
         raise RecipeFailure("A reviewed Day.js phase report is missing",failure_code(result,24))
     try:

@@ -109,6 +109,59 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(caught.exception.code,29)
         self.assertFalse(self.report.exists())
 
+    def test_maven_missing_reports_distinguishes_exit_and_specific_failure(self):
+        recipe={"schema":1,"argv":["mvn","-B","-o","test"],"report_format":"junit",
+                "report_globs":["**/target/surefire-reports/TEST-*.xml"],
+                "test_ids":{results.raw_id("a.B","testA"):"upstream"}}
+        for rc,diagnostic,want in ((0,0,55),(1,0,56),(-9,0,70),(1,57,57),
+                                   (1,29,29),(0,68,68),(1,46,46)):
+            with self.subTest(rc=rc,diagnostic=diagnostic),patch.object(
+                    runner,"command_result",return_value=type("P",(),{"returncode":rc,"diagnostic":diagnostic})()):
+                with self.assertRaises(runner.RecipeFailure) as caught:
+                    runner.execute(recipe,self.root)
+                self.assertEqual(caught.exception.code,want)
+
+    @unittest.skipIf(sys.platform=="win32","POSIX process fixture")
+    def test_maven_diagnostics_are_bounded_streamed_and_do_not_leak(self):
+        import os
+        fake=self.root/"mvn"
+        fake.write_text('#!'+sys.executable+'\nimport sys\nprint(sys.argv[1])\nprint("x"*200000)\nraise SystemExit(1)\n')
+        fake.chmod(0o755)
+        env=dict(os.environ,PATH=str(self.root)+os.pathsep+os.environ.get("PATH",""))
+        cases=(
+            ("The forked VM terminated without properly saying goodbye",57),
+            ("java.lang.OutOfMemoryError: Java heap space",58),
+            ("unable to create native thread: hidden-secret",59),
+            ("No space left on device",60),
+            ("FATAL ERROR in native method: processing of -javaagent failed",61),
+            ("Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:2.19.1:test",62),
+            ("Failed to execute goal maven-compiler-plugin:3.1:testCompile",63),
+            ("Failed to execute goal com.mycila:license-maven-plugin:3.0:check",64),
+            ("Failed to execute goal maven-checkstyle-plugin:2.17:check",65),
+            ("Failed to execute goal org.jacoco:jacoco-maven-plugin:0.7.8:prepare-agent",66),
+            ("Failed to execute goal org.example:other-plugin:1.0:run",67),
+            ("disableXmlReport = true",68),
+            ("Could not create the Java Virtual Machine",69),
+            ("java.lang.NoClassDefFoundError: hidden-secret",71),
+            ("Failed to execute goal maven-resources-plugin:3.0.2:resources",73),
+            ("Failed to execute goal maven-surefire-plugin:2.19.1:test: cannot find symbol",46),
+        )
+        for msg,want in cases:
+            with self.subTest(want=want):
+                value=runner.command_result(["mvn",msg],self.root,env,10)
+                self.assertEqual(value.returncode,1)
+                self.assertEqual(value.diagnostic,want)
+                self.assertNotIn("hidden-secret",repr(value))
+
+    def test_maven_real_xml_still_requires_consistent_result(self):
+        recipe={"schema":1,"argv":["mvn","test"],"report_format":"junit",
+                "report_globs":["result.xml"],"test_ids":{results.raw_id("a.B","testA"):"upstream"}}
+        def fake(*args,**kwargs):
+            self.put('<testsuite><testcase classname="a.B" name="testA"><failure/></testcase></testsuite>')
+            return type("P",(),{"returncode":1,"diagnostic":62})()
+        with patch.object(runner,"command_result",side_effect=fake):
+            self.assertEqual(runner.execute(recipe,self.root),{"tests":{"upstream":"FAIL"}})
+
     def test_dayjs_leaf_suite_mapping_and_repeated_phases(self):
         data={"testResults":[{"name":str(self.root/"test/sample.test.js"),
             "status":"failed","assertionResults":[

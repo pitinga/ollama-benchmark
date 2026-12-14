@@ -308,7 +308,16 @@ def evaluate(payload):
                         46:"SWE_MAVEN_SYMBOL_UNRESOLVED",47:"SWE_JAVA_COMPILER_INCOMPATIBLE",
                         48:"SWE_NATIVE_BUILD_EXECUTION_BLOCKED",49:"SWE_TEST_EXECUTION_SKIPPED",50:"SWE_JEST_JSON_INVALID",
                         51:"SWE_JEST_ASSERTION_ID_INVALID",52:"SWE_JEST_ASSERTION_ID_MISSING",
-                        53:"SWE_JEST_ASSERTION_ID_SCALAR",54:"SWE_JEST_ASSERTION_ID_STRUCTURED"}.get(
+                        53:"SWE_JEST_ASSERTION_ID_SCALAR",54:"SWE_JEST_ASSERTION_ID_STRUCTURED",
+                        55:"SWE_MAVEN_SUCCESS_WITHOUT_REPORTS",56:"SWE_MAVEN_FAILED_WITHOUT_REPORTS",
+                        57:"SWE_MAVEN_FORK_FAILURE",58:"SWE_MAVEN_JVM_MEMORY",59:"SWE_MAVEN_THREAD_LIMIT",
+                        60:"SWE_MAVEN_STORAGE_EXHAUSTED",61:"SWE_MAVEN_JAVA_AGENT_FAILURE",
+                        62:"SWE_MAVEN_SUREFIRE_GOAL_FAILED",63:"SWE_MAVEN_COMPILER_GOAL_FAILED",
+                        64:"SWE_MAVEN_LICENSE_GOAL_FAILED",65:"SWE_MAVEN_CHECKSTYLE_GOAL_FAILED",
+                        66:"SWE_MAVEN_JACOCO_GOAL_FAILED",67:"SWE_MAVEN_OTHER_GOAL_FAILED",
+                        68:"SWE_MAVEN_XML_DISABLED",69:"SWE_MAVEN_JVM_START_FAILURE",
+                        70:"SWE_MAVEN_PROCESS_SIGNAL",71:"SWE_MAVEN_CLASS_LOADING_FAILURE",
+                        73:"SWE_MAVEN_RESOURCE_GOAL_FAILED"}.get(
                             proc.returncode,"SWE_RECIPE_RUNNER_FAILED")
             raise HarnessError(diagnostic)
         if not output.is_file() or output.is_symlink() or output.stat().st_size>16*1024**2:
