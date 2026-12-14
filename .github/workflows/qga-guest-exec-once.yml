@@ -8,7 +8,7 @@ permissions:
 jobs:
   probe:
     if: >-
-      ${{ github.event.head_commit.message == 'test: retry QGA image preparation with privileged libguestfs' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+      ${{ github.event.head_commit.message == 'test: retry QGA preparation with libguestfs slirp networking' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -38,7 +38,7 @@ jobs:
           printf '%s  %s\n' '5edd7292735159fc16780bd3a4316e35a3efd1cfd0bf4f8696ebb59142c764d793a4b274bbae704c7cf63b8de8dc8bff03ac8ec2c4f6e1d5e7bd0d13607afb9b' "$image" | sha512sum --check --strict
           qemu-img resize -f qcow2 "$image" 6G
           export LIBGUESTFS_BACKEND=direct
-          sudo -n env LIBGUESTFS_BACKEND=direct LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 timeout --kill-after=10s 10m virt-customize -v -x -a "$image" --install qemu-guest-agent --touch /etc/cloud/cloud-init.disabled --run-command 'dpkg-query -W qemu-guest-agent'
+          sudo -n env LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=network_backend=slirp LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 timeout --kill-after=10s 10m virt-customize -v -x -a "$image" --install qemu-guest-agent --touch /etc/cloud/cloud-init.disabled --run-command 'dpkg-query -W qemu-guest-agent'
           sudo -n chown "$(id -u):$(id -g)" "$image"
       - name: Boot offline guest and validate guest-exec protocol
         shell: bash
