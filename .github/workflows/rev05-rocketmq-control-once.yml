@@ -7,7 +7,8 @@ permissions:
   contents: read
 jobs:
   control:
-    if: ${{ github.event.head_commit.message == 'ci: run authorized REV-05 RocketMQ repair control once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+    if: >-
+      ${{ github.event.head_commit.message == 'ci: retry authorized REV-05 RocketMQ repair control once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
