@@ -28,6 +28,7 @@ if ($RefreshInputs -and !$AutoReview){throw 'QUEUE: refresh requires automatic i
 if ($AutoReview -and ($ReviewPath -or $ReviewSha256)){throw 'QUEUE: choose automatic or explicit review.'}
 if (!$AutoReview -and (!$ReviewPath -or !$ReviewSha256)){throw 'QUEUE: explicit review or -AutoReview required.'}
 $locks=Enter-AdaptiveCampaignLocks $StateParent
+$queueError=$null
 try {
     $logDirectory=Assert-AdaptiveStagePath (Join-Path $root 'operational-logs') -MayNotExist
     $null=[IO.Directory]::CreateDirectory($logDirectory)
@@ -281,5 +282,5 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     throw $queueError
 } finally {
     $script:AdaptiveOperationLogPath=$null
-    foreach($lock in $locks){$lock.Dispose()}
+    Exit-AdaptiveCampaignLocks $locks -PrimaryException $queueError.Exception
 }

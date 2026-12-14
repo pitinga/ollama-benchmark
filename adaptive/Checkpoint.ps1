@@ -9,16 +9,17 @@
 # verified artifact/receipt boundary. Shared admission, ownership, metadata,
 # policy, evidence readers and writers remain bound.
 function Get-AdaptiveStageSourceRecords {
-    param([Parameter(Mandatory)][string]$RepositoryRoot,[Parameter(Mandatory)][ValidateSet('Catalog','Queue','Performance','Quality')][string]$Stage)
+    param([Parameter(Mandatory)][string]$RepositoryRoot,[Parameter(Mandatory)][ValidateSet('Catalog','Queue','Performance','Quality','Pilot')][string]$Stage)
     $excluded=@('ReportFormatting.ps1')
     switch($Stage){
         'Catalog' {$excluded+=@('PrivateQuality.ps1','PrivateBroker.ps1','Heuristic.ps1','FrontierQueue.ps1','PrivatePilot.ps1','Campaign.ps1','Reports.ps1')}
         'Queue' {$excluded+=@('AutoInputs.ps1','PrivateQuality.ps1','PrivateBroker.ps1','Heuristic.ps1')}
         'Performance' {$excluded+=@('AutoInputs.ps1','PrivateQuality.ps1','PrivateBroker.ps1','Heuristic.ps1','FrontierQueue.ps1')}
         'Quality' {$excluded+=@('AutoInputs.ps1')}
+        'Pilot' {$excluded=@()}
     }
     [ordered]@{Name='source-scope-v2';Hash=$Stage}
-    foreach($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $RepositoryRoot 'adaptive') -File -ErrorAction Stop|Where-Object {$_.Extension -in @('.ps1','.cs') -and $_.Name -cnotin $excluded}|Sort-Object Name)){
+    foreach($sourceFile in @(Get-ChildItem -LiteralPath (Join-Path $RepositoryRoot 'adaptive') -File -ErrorAction Stop|Where-Object {($_.Extension -in @('.ps1','.cs') -or ($Stage -ceq 'Pilot' -and $_.Name -ceq 'benchmark-policy.json')) -and $_.Name -cnotin $excluded}|Sort-Object Name)){
         [ordered]@{Name=$sourceFile.Name;Hash=(Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash}
     }
 }
@@ -42,6 +43,17 @@ function Write-AdaptiveOperationalEvent {
     $file=[IO.FileStream]::new([string]$configured.Value,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try {$file.Write($bytes,0,$bytes.Length);$file.Flush($true)} finally {$file.Dispose()}
 }
+function Exit-AdaptiveCampaignLocks {
+    param([object[]]$Locks,[Exception]$PrimaryException)
+    $failures=[Collections.Generic.List[Exception]]::new()
+    foreach ($campaignLock in $Locks) {
+        try {$campaignLock.Dispose()} catch {$failures.Add($_.Exception)}
+    }
+    if ($failures.Count) {
+        if ($PrimaryException) {$failures.Insert(0,$PrimaryException)}
+        throw [AggregateException]::new('LOCK: campaign lock cleanup failed.',$failures.ToArray())
+    }
+}
 function Enter-AdaptiveCampaignLocks {
     param([Parameter(Mandatory)][string]$RepositoryRoot)
     # Same lock order as functional Python companion. Do not break a lock.
@@ -56,7 +68,7 @@ function Enter-AdaptiveCampaignLocks {
         }
         return ,$locks.ToArray()
     } catch {
-        foreach ($lock in $locks) {$lock.Dispose()}
+        Exit-AdaptiveCampaignLocks $locks.ToArray() -PrimaryException $_.Exception
         throw 'LOCK: another benchmark owns the lock, or lock path is inaccessible.'
     }
 }

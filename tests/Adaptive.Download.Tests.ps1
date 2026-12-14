@@ -50,7 +50,7 @@ try {
     $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {$script:stagingRam} -RamAdmissionDelay {$script:stagingWaits++;$script:stagingRam=10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
     Assert-Equal $script:stagingWaits 1 'temporary staging pressure recovered without duplicate transfer'
     Assert-Equal $out.Status 'STAGED_NOT_INSTALLED' 'no installed claim'
-    Assert-Equal $out.CumulativeAttemptedBytes $m.SizeBytes 'precharged entire transfer'
+    Assert-Equal $out.CumulativeAttemptedBytes $m.SizeBytes 'all initiated descriptors charged'
     Assert-Equal $script:calls 3 'one per distinct blob'
     $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
     Assert-Equal $script:calls 3 'verified existing staging reused'
@@ -98,6 +98,20 @@ try {
     $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root3 $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {15GB}
     Assert-Equal $out.Status 'DISK_ADMISSION_DEFERRED' 'live staging volume full despite old inventory'
     Assert-Equal $script:calls $before 'no download when disk reserve insufficient'
+    $lateRoot=Join-Path $root 'late-disk-pressure'
+    $null=[IO.Directory]::CreateDirectory($lateRoot)
+    $script:lateCalls=0
+    $script:lateBytes=0L
+    $lateFetch={param($family,$descriptor,$path,$until,$guard);$script:lateCalls++;$script:lateBytes+=[long]$descriptor.Bytes;[IO.File]::WriteAllBytes($path,$blobMap[$descriptor.Digest])}
+    $late=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $lateRoot $deadline -Fetch $lateFetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {if($script:lateCalls){15GB}else{100GB}}
+    Assert-Equal $late.Status 'DISK_ADMISSION_DEFERRED' 'disk drops between descriptors'
+    Assert-Equal $script:lateCalls 1 'only admitted descriptor transferred'
+    $lateLedger=Get-Content -LiteralPath (Join-Path $lateRoot 'download-staging/ledger.json') -Raw|ConvertFrom-Json
+    Assert-Equal $lateLedger.AttemptedBytes $script:lateBytes 'deferred descriptors not charged'
+    $late=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $lateRoot $deadline -Fetch $lateFetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}
+    Assert-Equal $late.Status 'STAGED_NOT_INSTALLED' 'resume after disk recovers'
+    Assert-Equal $late.CumulativeAttemptedBytes $m.SizeBytes 'retry does not double charge untouched descriptors'
+    Assert-Equal $script:lateCalls 3 'completed blob reused'
     # Simulate a later admission after reclaimed space; no real model deletion.
     $out=Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root3 $deadline -Fetch $fetch -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {16GB}
     Assert-Equal $out.Status 'STAGED_NOT_INSTALLED' 'admission after disk space recovered'
@@ -113,7 +127,7 @@ try {
     $null=[IO.Directory]::CreateDirectory($root2)
     Assert-Throws {Invoke-AdaptiveStagedDownload $c $manifest $review $hw 1GB $root2 $deadline -Fetch {param($family,$descriptor,$path);[IO.File]::WriteAllText($path,'bad')} -FreeBytes {10GB} -ResourceGuard {} -DiskFreeBytes {100GB}} 'corrupt transfer stopped'
     $ledger=Get-Content (Join-Path $root2 'download-staging/ledger.json') -Raw|ConvertFrom-Json
-    Assert-Equal $ledger.AttemptedBytes $m.SizeBytes 'failed attempt retained as telemetry'
+    Assert-Equal $ledger.AttemptedBytes ((New-AdaptiveStagingPlan $c $manifest $review $hw 1GB).Descriptors[0].Bytes) 'failed descriptor retained without charging unstarted blobs'
     Assert-Equal @(Get-ChildItem $root2 -Recurse -Filter '*.partial').Count 0 'only own partial file cleaned'
 } finally {if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
 Write-Host 'Digest-pinned staging tests passed.'

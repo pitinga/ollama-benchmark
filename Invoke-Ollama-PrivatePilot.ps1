@@ -25,6 +25,7 @@ $started=[datetime]::UtcNow;$deadline=$started.AddHours($Hours)
 $digest=ConvertTo-AdaptiveDigest $ManifestDigest
 if (!$digest) {throw 'STORE: exact manifest digest required.'}
 $locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+$campaignFailure=$null
 try {
     Repair-AdaptiveOfflineServerReceipts $root
     Repair-AdaptiveOfflineProbeJournals $root
@@ -32,4 +33,7 @@ try {
     $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $digest $ProtectedModelsDirectory $OllamaExecutable $started $deadline -Cache $Cache -Port $Port -ExportSanitized:$ExportSanitized -EvictConfirmedRejected:$EvictConfirmedRejected -Frontier
     if ($out.Status -cne 'PERFORMANCE_RECORDED') {throw "PILOT: $($out.Status)"}
     Write-Host "Private pilot results: $($out.Store.Directory)"
-} finally {foreach($lock in $locks){$lock.Dispose()}}
+} catch {
+    $campaignFailure=$_.Exception
+    throw
+} finally {Exit-AdaptiveCampaignLocks $locks -PrimaryException $campaignFailure}

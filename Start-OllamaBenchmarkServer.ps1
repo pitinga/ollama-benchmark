@@ -15,6 +15,7 @@ if (![IO.File]::Exists($exe) -or [IO.Path]::GetFileName($exe) -ine 'ollama.exe')
 $environment=Get-AdaptiveControlledServerEnvironment $Cache $ModelsDirectory
 $root=Join-Path $PSScriptRoot 'ollama-benchmark-adaptive'
 $locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+$campaignFailure=$null
 try {
     Assert-AdaptiveNoOutstandingOwnership $root
     if (@(Get-NetTCPConnection -State Listen -LocalPort 11434 -ErrorAction SilentlyContinue).Count) {throw 'PROFILE: port already occupied. No existing process will be stopped.'}
@@ -48,4 +49,7 @@ try {
     Write-Host "Requested cache: $Cache (effective cache must be verified per model)."
     Write-Host "Local evidence manifest: $path"
     Write-Host 'No automatic server shutdown or persistent settings changes.'
-} finally {foreach($lock in $locks){$lock.Dispose()}}
+} catch {
+    $campaignFailure=$_.Exception
+    throw
+} finally {Exit-AdaptiveCampaignLocks $locks -PrimaryException $campaignFailure}

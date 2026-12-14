@@ -15,6 +15,21 @@ try {
         Assert-Equal $parsed.StartedUtc $timestamp 'exact UTC timestamp'
         Assert-Equal (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $parsed)) (Get-AdaptiveSha256 $raw) 'timestamp roundtrip preserves digest'
     }
+    $script:disposedLocks=[Collections.Generic.List[string]]::new()
+    $badLock=[pscustomobject]@{Label='first'}
+    $badLock|Add-Member ScriptMethod Dispose {$script:disposedLocks.Add($this.Label);throw 'fixture disposal failure'}
+    $goodLock=[pscustomobject]@{Label='second'}
+    $goodLock|Add-Member ScriptMethod Dispose {$script:disposedLocks.Add($this.Label)}
+    Assert-Throws {Exit-AdaptiveCampaignLocks @($badLock,$goodLock)} 'cleanup failure visible'
+    Assert-Equal ($script:disposedLocks -join ',') 'first,second' 'all campaign handles attempted after failure'
+    $script:disposedLocks.Clear()
+    $primary=[InvalidOperationException]::new('primary failure')
+    $aggregate=$null
+    try {Exit-AdaptiveCampaignLocks @($badLock,$goodLock) -PrimaryException $primary} catch {$aggregate=$_.Exception}
+    Assert-Equal ($aggregate -is [AggregateException]) $true 'cleanup failure aggregates original error'
+    Assert-Equal $aggregate.InnerExceptions.Count 2 'both primary and cleanup errors retained'
+    Assert-Equal $aggregate.InnerExceptions[0].Message 'primary failure' 'primary failure preserved'
+    Assert-Equal ($script:disposedLocks -join ',') 'first,second' 'cleanup attempts all locks with primary error'
     $identity=[ordered]@{Protocol='3.8';Hardware=@{CPU='mock'};OllamaVersion='0.40.21';CatalogSha256=('a'*64);SourceSha256=('b'*64);Workload=@{Version=1};RuntimeProfile=@{Mode='mock'}}
     $store=New-AdaptiveCampaignStore $root $identity
     $c=@{Name='test:1b';Digest=('c'*64)}

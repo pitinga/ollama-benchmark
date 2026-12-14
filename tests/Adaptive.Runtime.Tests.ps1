@@ -361,3 +361,65 @@ $frontierRuntime=Invoke-AdaptiveRuntimeProbe $c $p ([datetime]::UtcNow.AddMinute
 Assert-Equal $frontierRuntime.RetrievalPassed $true 'frontier runtime uses independent markers'
 Assert-Equal $frontierRuntime.RetrievalDiagnostic.Method 'INDEPENDENT_CONTEXT_MARKERS_V2' 'runtime persists diagnostic'
 Assert-Equal (Get-AdaptiveContextDecision $p $frontierRuntime).ContextQualified $true 'representative frontier mock qualifies'
+
+# Real loopback transport: a final JSON event without a line delimiter must
+# notify the observer exactly once, including when it contains the first text.
+$listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$listener.Start()
+$fixtureJob=$null
+try {
+    $fixturePort=$listener.LocalEndpoint.Port
+    $fixtureJob=Start-ThreadJob -ArgumentList $listener -ScriptBlock {
+        param($testListener)
+        $socket=$testListener.AcceptTcpClient()
+        try {
+            $network=$socket.GetStream()
+            $requestReader=[IO.StreamReader]::new($network)
+            while (($header=$requestReader.ReadLine()) -ne '') {if($null -eq $header){throw 'missing request headers'}}
+            $bodyBytes=[Text.Encoding]::UTF8.GetBytes('{"response":"final text","done":true}')
+            $headerBytes=[Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: $($bodyBytes.Length)`r`nConnection: close`r`n`r`n")
+            $network.Write($headerBytes,0,$headerBytes.Length)
+            $network.Write($bodyBytes,0,$bodyBytes.Length)
+            $network.Flush()
+        } finally {$socket.Dispose()}
+    }
+    $script:observedText=0
+    $reply=Invoke-AdaptiveLocalRequest '/api/generate' @{stream=$true} 15 ([datetime]::UtcNow.AddSeconds(20)) -Port $fixturePort -FirstTextObserver {$script:observedText++}
+    Assert-Equal $reply.Answer 'final text' 'unterminated final line response'
+    Assert-Equal $script:observedText 1 'unterminated final event notifies first text exactly once'
+} finally {
+    $listener.Stop()
+    if($fixtureJob){$fixtureJob|Remove-Job -Force}
+}
+
+# Real stalled response: send first text, then never finish within timeout.
+$listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$listener.Start()
+$fixtureJob=$null
+try {
+    $fixturePort=$listener.LocalEndpoint.Port
+    $fixtureJob=Start-ThreadJob -ArgumentList $listener -ScriptBlock {
+        param($testListener)
+        $socket=$testListener.AcceptTcpClient()
+        try {
+            $network=$socket.GetStream()
+            $requestReader=[IO.StreamReader]::new($network)
+            while (($header=$requestReader.ReadLine()) -ne '') {if($null -eq $header){throw 'missing request headers'}}
+            $bodyBytes=[Text.Encoding]::UTF8.GetBytes('{"response":"first text","done":false}'+"`n")
+            $headerBytes=[Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 1024`r`nConnection: close`r`n`r`n")
+            $network.Write($headerBytes,0,$headerBytes.Length)
+            $network.Write($bodyBytes,0,$bodyBytes.Length)
+            $network.Flush()
+            Start-Sleep -Seconds 12
+        } finally {$socket.Dispose()}
+    }
+    $script:observedText=0
+    $timeoutError=$null
+    try {Invoke-AdaptiveLocalRequest '/api/generate' @{stream=$true} 5 ([datetime]::UtcNow.AddSeconds(30)) -Port $fixturePort -FirstTextObserver {$script:observedText++}|Out-Null}
+    catch {$timeoutError=$_.Exception.Message}
+    Assert-Equal $script:observedText 1 'stalled response observed first text'
+    Assert-Equal $timeoutError 'HTTP_TIMEOUT: bounded request timed out.' 'stalled stream retains timeout classification'
+} finally {
+    $listener.Stop()
+    if($fixtureJob){$fixtureJob|Remove-Job -Force}
+}

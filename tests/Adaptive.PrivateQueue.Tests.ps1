@@ -246,9 +246,14 @@ try {
     $currentCandidate=Candidate fixture 3b-q2 $currentDigest 3 'Q2_K'
     $currentReview=Review $currentDigest
     foreach($field in @('Geometry','BranchEvidence','BranchEvidenceSha256')){$currentReview[$field]=$currentNode.Review[$field]}
-    $catDoc=[ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion='0.40.21';Candidates=@($currentCandidate)}
+    $largeDigest='9'*64
+    $largeNode=New-ReviewedBranchFixture 'fixture:7b-q2' $largeDigest 7 'v1' 'Q2_K'
+    $largeCandidate=Candidate fixture 7b-q2 $largeDigest 7 'Q2_K'
+    $largeReview=Review $largeDigest
+    foreach($field in @('Geometry','BranchEvidence','BranchEvidenceSha256')){$largeReview[$field]=$largeNode.Review[$field]}
+    $catDoc=[ordered]@{SchemaVersion=1;Method='official-remote-metadata-v1';OllamaVersion='0.40.21';Candidates=@($currentCandidate,$largeCandidate)}
     $catData=Get-AdaptiveJsonBytes $catDoc;$currentCatHash=Get-AdaptiveSha256 $catData
-    $revDoc=[ordered]@{Schema=1;CatalogSha256=$currentCatHash;Reviews=@($currentReview)}
+    $revDoc=[ordered]@{Schema=1;CatalogSha256=$currentCatHash;Reviews=@($currentReview,$largeReview)}
     $revData=Get-AdaptiveJsonBytes $revDoc;$currentRevHash=Get-AdaptiveSha256 $revData
     Write-AdaptiveAtomicBytes (Join-Path $root "catalogs/$currentCatHash.json") $catData
     Write-AdaptiveAtomicBytes (Join-Path $root "automatic-reviews/$currentRevHash.json") $revData
@@ -262,13 +267,27 @@ try {
     $currentScope=Get-AdaptivePrivateBranchHistoryScope $currentIdentity
     $currentBranches=@(Get-AdaptiveFrontierQueueVariants (New-AdaptivePrivateQueue $catDoc $revDoc))
     Assert-Equal $currentBranches.Count 1 'current branch reconstructed'
-    $currentVariant=$currentBranches[0].Variants[0]
+    $currentVariant=$currentBranches[0].Variants|Where-Object Digest -ceq $currentDigest
+    $largeVariant=$currentBranches[0].Variants|Where-Object Digest -ceq $largeDigest
     $lowReceipt=New-FrontierFileProfile $root $currentQueue $currentDigest $fp.InitialCache 'A' ($fp.MinimumRate-1) 4GB $currentIdentity
     Save-AdaptiveFrontierHistoryCut $root $currentScope $currentQueue $currentVariant $lowReceipt
     $laterQueue='e'*64
     $reopened=Get-AdaptiveFrontierHistoricalCut $root $currentScope $currentVariant.BranchKey $laterQueue ([datetime]::UtcNow.AddMinutes(5))
     Assert-Equal $reopened.Digest $currentDigest 'current A cut reopened from exact bytes'
     Assert-Equal $reopened.Receipt $lowReceipt.SummarySha256 'historical profile identity retained'
+    $historyDir=Get-AdaptivePrivateBranchHistoryDirectory $root $currentScope $currentVariant.BranchKey
+    $earlierPath=(Get-ChildItem -LiteralPath $historyDir -File -Filter '*.json')[0].FullName
+    [IO.File]::SetLastWriteTimeUtc($earlierPath,[datetime]::UtcNow.AddDays(-1))
+    $largeReceipt=New-FrontierFileProfile $root $currentQueue $largeDigest $fp.InitialCache 'A' ($fp.MinimumRate-1) 4GB $currentIdentity
+    Save-AdaptiveFrontierHistoryCut $root $currentScope $currentQueue $largeVariant $largeReceipt
+    foreach($i in 1..129){
+        $invalidBytes=Get-AdaptiveJsonBytes @{Schema=0;Fixture=$i}
+        $invalidSha=Get-AdaptiveSha256 $invalidBytes
+        [IO.File]::WriteAllBytes((Join-Path $historyDir "$invalidSha.json"),$invalidBytes)
+    }
+    $overflow=Get-AdaptiveFrontierHistoricalCut $root $currentScope $currentVariant.BranchKey $laterQueue ([datetime]::UtcNow.AddMinutes(5))
+    Assert-Equal $overflow.Receipt $lowReceipt.SummarySha256 'overflow retains oldest smaller valid historical cut'
+    Assert-Equal @(Get-ChildItem -LiteralPath $historyDir -File -Filter '*.json').Count 131 'historical evidence preserved'
     Assert-Equal ($null -eq (Get-AdaptiveFrontierHistoricalCut $root $currentScope $currentVariant.BranchKey $currentQueue ([datetime]::UtcNow.AddMinutes(5)))) $true 'same queue cannot inherit own cut'
     $changedCurrent=[ordered]@{};foreach($field in $currentIdentity.Keys){$changedCurrent[$field]=$currentIdentity[$field]}
     $changedCurrent.SourceSha256='f'*64

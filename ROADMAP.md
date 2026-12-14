@@ -53,3 +53,12 @@ Source: [original roadmap entry, 2026-12-05](https://github.com/pitinga/ollama-b
 ### Migration boundary
 
 Finish V3.8 using its current approved approach. In V3.9, inventory and migrate catalog-side code, fixtures and evidence; establish the versioned producer/consumer contract and compatibility tests before removing duplicated discovery/audit responsibilities from the Benchmark. Benchmark performance and quality criteria, model-store safety and release gates remain unchanged. No V3.9 code migration, repository setup, schedule activation or release is authorized by this roadmap entry alone.
+
+## Architecture and Clean Code review backlog (2026-12-14)
+
+**Status:** analysis and prioritization only. Reliability corrections approved and implemented separately: see [review disposition and verification](docs/V3.8-REVIEW-RELIABILITY-CYCLE.md). No blanket refactoring or architecture migration authorized.
+
+- A1: inventory dot-sourcing dependency graph, declare public/internal APIs and isolate callback/logger state; test module ordering, scopes and packaging before any psm1 extraction.
+- A2: unify OLLAMA_MODELS precedence and exact executable identity at appropriate boundaries; preserve protected-store path and live resource rechecks.
+- A3: extract focused platform adapters and hash-verified repository readers, keep acquisition/recovery and ownership transactions intact; test Windows cross-session and non-elevated behavior.
+- A4: separate cohesive responsibilities and improve readability incrementally; coordinate catalog classification and metadata boundaries with V3.9, no duplicate migration effort. Do not split by file size alone, apply global formatting, change acceptance or disable analyzer checks.

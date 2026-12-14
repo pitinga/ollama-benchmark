@@ -359,14 +359,8 @@ function Invoke-AdaptiveStagedDownload {
         Initialize-AdaptiveStageOwnership $directory $staging.ManifestDigest $RawManifest
         $reuse=Find-AdaptiveReusableBlobSources $root $targetDigest $missing.ToArray() $DeadlineUtc $guard $ProtectedModelsDirectory $AssertOffline
         $networkCharge=0L;$reusedBytes=0L
-        foreach($descriptor in $missing){if (!$reuse.ContainsKey([string]$descriptor.Digest)){$networkCharge+=[long]$descriptor.Bytes}}
-        # Full missing bytes remain reserved on disk, even for local copies.
-        # Only bytes planned for network transfer are charged to the ledger.
-        if ($networkCharge -gt 0) {
-            $ledger.AttemptedBytes=[long]$ledger.AttemptedBytes+$networkCharge
-            $ledger.Attempts=@($ledger.Attempts)+@([ordered]@{ManifestDigest=$staging.ManifestDigest;Bytes=$networkCharge;Utc=[datetime]::UtcNow.ToString('o')})
-            Write-AdaptiveAtomicBytes $ledgerPath (Get-AdaptiveJsonBytes $ledger) -Replace
-        }
+        # Reserve all missing disk bytes, but charge network telemetry only
+        # after each descriptor passes its own resource admission.
         foreach($descriptor in $missing) {
             & $guard
             if ([long](& $DiskFreeBytes $root)-[long]$descriptor.Bytes -lt [math]::Max($p.ModelDiskReserveBytes,$p.ReportDiskReserveBytes)) {
@@ -379,7 +373,13 @@ function Invoke-AdaptiveStagedDownload {
                 if ($reuse.ContainsKey([string]$descriptor.Digest)){
                     $source=$reuse[[string]$descriptor.Digest]
                     Copy-AdaptiveReusableBlob $source $descriptor $temp $DeadlineUtc $guard $AssertOffline
-                } else {$null=& $Fetch $Candidate.Family $descriptor $temp $DeadlineUtc $guard}
+                } else {
+                    $networkCharge+=[long]$descriptor.Bytes
+                    $ledger.AttemptedBytes=[long]$ledger.AttemptedBytes+[long]$descriptor.Bytes
+                    $ledger.Attempts=@($ledger.Attempts)+@([ordered]@{ManifestDigest=$staging.ManifestDigest;Bytes=[long]$descriptor.Bytes;Utc=[datetime]::UtcNow.ToString('o')})
+                    Write-AdaptiveAtomicBytes $ledgerPath (Get-AdaptiveJsonBytes $ledger) -Replace
+                    $null=& $Fetch $Candidate.Family $descriptor $temp $DeadlineUtc $guard
+                }
                 $null=Assert-AdaptiveStagePath $temp
                 if ((Get-AdaptiveStagedBlobHash $temp $descriptor.Bytes $DeadlineUtc $guard) -cne $descriptor.Digest) {throw 'DOWNLOAD: staged blob digest mismatch.'}
                 [IO.File]::Move($temp,$path,$false)

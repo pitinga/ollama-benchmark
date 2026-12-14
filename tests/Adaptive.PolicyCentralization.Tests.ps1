@@ -87,6 +87,14 @@ try{
     [IO.File]::WriteAllText((Join-Path $scopeDir 'Runtime.ps1'),'measure 1')
     [IO.File]::WriteAllText((Join-Path $scopeDir 'PrivateQuality.ps1'),'quality 1')
     [IO.File]::WriteAllText((Join-Path $scopeDir 'AutoInputs.ps1'),'catalog 1')
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'OwnedJob.cs'),'native 1')
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'benchmark-policy.json'),'policy 1')
+    $pilotHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Pilot'))
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'OwnedJob.cs'),'native 2')
+    $nativeHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Pilot'))
+    if($pilotHash -ceq $nativeHash){throw 'Native change reused pilot identity.'}
+    [IO.File]::WriteAllText((Join-Path $scopeDir 'benchmark-policy.json'),'policy 2')
+    if((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Pilot'))) -ceq $nativeHash){throw 'Raw policy change reused pilot identity.'}
     $oldQuality=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Quality'))
     $oldQueue=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Queue'))
     $oldCatalog=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes @(Get-AdaptiveStageSourceRecords $scopeRoot 'Catalog'))

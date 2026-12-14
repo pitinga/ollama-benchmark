@@ -33,6 +33,25 @@ function Assert-AdaptiveGenerationEvent {
     if ($GenerationEvent.done -isnot [bool]){throw 'HTTP_ERROR: generation event missing Boolean done.'}
     if ($FinalLine -and !$GenerationEvent.done){throw 'HTTP_ERROR: incomplete stream.'}
 }
+function Receive-AdaptiveGenerationStreamEvent {
+    param([string]$EventText,[hashtable]$StreamState,[Diagnostics.Stopwatch]$StreamWatch,
+        [scriptblock]$StreamFirstTextObserver,[scriptblock]$StreamRequestGuard,[switch]$FinalLine)
+    if ($null -ne $StreamState.Final) {throw 'HTTP_ERROR: unexpected data after final event.'}
+    $generationEvent=ConvertFrom-Json -InputObject $EventText -AsHashtable -ErrorAction Stop
+    Assert-AdaptiveGenerationEvent $generationEvent -FinalLine:$FinalLine
+    if ($generationEvent.thinking) {$StreamState.ThinkingObserved=$true}
+    if ($generationEvent.response) {
+        if ($null -eq $StreamState.FirstTextSec) {
+            $StreamState.FirstTextSec=$StreamWatch.Elapsed.TotalSeconds
+            if ($StreamFirstTextObserver) {
+                $null=& $StreamFirstTextObserver
+                if ($StreamRequestGuard) {& $StreamRequestGuard}
+            }
+        }
+        $null=$StreamState.Answer.Append([string]$generationEvent.response)
+    }
+    if ($generationEvent.done) {$StreamState.Final=$generationEvent}
+}
 # Bounded local-only transport, with no proxy or redirects.
 function Wait-AdaptiveHttpTask {
     param([System.Threading.Tasks.Task]$Task,[System.Threading.CancellationTokenSource]$Cancellation,
@@ -66,17 +85,18 @@ function Invoke-AdaptiveLocalRequest {
     $client=[Net.Http.HttpClient]::new($handler)
     $client.Timeout=[Threading.Timeout]::InfiniteTimeSpan
     $req=[Net.Http.HttpRequestMessage]::new($(if($null -eq $Body){[Net.Http.HttpMethod]::Get}else{[Net.Http.HttpMethod]::Post}),"http://127.0.0.1:$Port$Path")
-    $resp=$null;$reader=$null;$stream=$null
+    $resp=$null;$reader=$null;$stream=$null;$readTask=$null
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    $answer=[Text.StringBuilder]::new();$line=[Text.StringBuilder]::new()
-    $first=$null;$thinking=$false;$final=$null;$total=0
+    $line=[Text.StringBuilder]::new()
+    $generationState=@{Answer=[Text.StringBuilder]::new();FirstTextSec=$null;ThinkingObserved=$false;Final=$null}
+    $total=0
     $streaming=($null -ne $Body -and $Body.stream -eq $true)
     if ($GenerationWallBudgetSec -gt 0 -and (!$streaming -or $Path -cne '/api/generate')) {
         $req.Dispose();$client.Dispose();$cts.Dispose()
         throw 'WALL_BUDGET: permitted only for streamed generation.'
     }
     $budgetGuard={
-        if (Test-AdaptiveGenerationWallBudgetExceeded $first $watch.Elapsed.TotalSeconds $GenerationWallBudgetSec ($null -ne $final)) {
+        if (Test-AdaptiveGenerationWallBudgetExceeded $generationState.FirstTextSec $watch.Elapsed.TotalSeconds $GenerationWallBudgetSec ($null -ne $generationState.Final)) {
             throw [System.OperationCanceledException]::new('ADAPTIVE_GENERATION_WALL_BUDGET')
         }
     }
@@ -88,7 +108,8 @@ function Invoke-AdaptiveLocalRequest {
         $reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true))
         $buffer=[char[]]::new(4096)
         while ($true) {
-            $count=Wait-AdaptiveHttpTask ($reader.ReadAsync($buffer,0,$buffer.Length)) $cts $HttpRequestGuard $budgetGuard
+            $readTask=$reader.ReadAsync([Memory[char]]::new($buffer),$cts.Token).AsTask()
+            $count=Wait-AdaptiveHttpTask $readTask $cts $HttpRequestGuard $budgetGuard
             if (!$count) {break}
             $total+=$count
             if ($total -gt 4MB) {throw 'HTTP_ERROR: response exceeds character limit.'}
@@ -100,40 +121,24 @@ function Invoke-AdaptiveLocalRequest {
                 if ($i -eq $parts.Length-1) {continue}
                 $text=$line.ToString().Trim();$null=$line.Clear()
                 if (!$text) {continue}
-                if ($null -ne $final) {throw 'HTTP_ERROR: unexpected data after final event.'}
-                $part=ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop
-                Assert-AdaptiveGenerationEvent $part
-                if ($part.thinking) {$thinking=$true}
-                if ($part.response) {
-                    if ($null -eq $first) {
-                        $first=$watch.Elapsed.TotalSeconds
-                        if ($FirstTextObserver){$null=& $FirstTextObserver; if ($HttpRequestGuard){& $HttpRequestGuard}}
-                    }
-                    $null=$answer.Append([string]$part.response)
-                }
-                if ($part.done) {$final=$part}
+                Receive-AdaptiveGenerationStreamEvent -EventText $text -StreamState $generationState -StreamWatch $watch -StreamFirstTextObserver $FirstTextObserver -StreamRequestGuard $HttpRequestGuard
             }
             & $budgetGuard
         }
         if (!$streaming) {
-            $final=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop
-            if ($final -isnot [System.Collections.IDictionary]) {throw 'HTTP_ERROR: invalid response.'}
-            if($Path -ceq '/api/generate' -and $final.Contains('error')){Assert-AdaptiveGenerationEvent $final}
-            if($final.error){throw 'HTTP_ERROR: invalid response.'}
+            $generationState.Final=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop
+            if ($generationState.Final -isnot [System.Collections.IDictionary]) {throw 'HTTP_ERROR: invalid response.'}
+            if($Path -ceq '/api/generate' -and $generationState.Final.Contains('error')){Assert-AdaptiveGenerationEvent $generationState.Final}
+            if($generationState.Final.error){throw 'HTTP_ERROR: invalid response.'}
         } elseif ($line.ToString().Trim()) {
-            if ($null -ne $final) {throw 'HTTP_ERROR: unexpected trailing data.'}
-            $part=ConvertFrom-Json -InputObject $line.ToString() -AsHashtable -ErrorAction Stop
-            Assert-AdaptiveGenerationEvent $part -FinalLine
-            if ($part.thinking) {$thinking=$true}
-            if ($part.response) {if ($null -eq $first) {$first=$watch.Elapsed.TotalSeconds};$null=$answer.Append([string]$part.response)}
-            $final=$part
+            Receive-AdaptiveGenerationStreamEvent -EventText $line.ToString() -StreamState $generationState -StreamWatch $watch -StreamFirstTextObserver $FirstTextObserver -StreamRequestGuard $HttpRequestGuard -FinalLine
         }
-        if ($null -eq $final -or ($streaming -and $final.done -ne $true)) {throw 'HTTP_ERROR: missing final metrics.'}
-        [pscustomobject]@{Data=$final;Answer=$answer.ToString();ThinkingObserved=$thinking;FirstTextSec=$first;WallSec=$watch.Elapsed.TotalSeconds}
+        if ($null -eq $generationState.Final -or ($streaming -and $generationState.Final.done -ne $true)) {throw 'HTTP_ERROR: missing final metrics.'}
+        [pscustomobject]@{Data=$generationState.Final;Answer=$generationState.Answer.ToString();ThinkingObserved=$generationState.ThinkingObserved;FirstTextSec=$generationState.FirstTextSec;WallSec=$watch.Elapsed.TotalSeconds}
     } catch {
         if ($_.Exception -is [System.OperationCanceledException] -and $_.Exception.Message -ceq 'ADAPTIVE_GENERATION_WALL_BUDGET') {
             # No partial token count, speed or answer is returned as evidence.
-            return [pscustomobject]@{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=$first
+            return [pscustomobject]@{Cancelled=$true;CancellationReason='GENERATION_WALL_BUDGET';FirstTextSec=$generationState.FirstTextSec
                 WallSec=$watch.Elapsed.TotalSeconds;GenerationWallBudgetSec=$GenerationWallBudgetSec}
         }
         # Only actual cancellation of this bounded request is classified as
@@ -147,6 +152,11 @@ function Invoke-AdaptiveLocalRequest {
         throw
     } finally {
         $cts.Cancel()
+        # Observe an abandoned read after cancellation without replacing the
+        # original protocol/guard/timeout error or waiting indefinitely.
+        if ($readTask) {
+            try {$null=$readTask.Wait(1000)} catch [AggregateException] {Write-Verbose 'HTTP_READ: abandoned read completion observed during cleanup.'}
+        }
         if ($reader) {$reader.Dispose()} elseif ($stream) {$stream.Dispose()}
         if ($resp) {$resp.Dispose()}
         $req.Dispose();$client.Dispose();$cts.Dispose()

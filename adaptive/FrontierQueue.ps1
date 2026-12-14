@@ -85,12 +85,13 @@ function Get-AdaptiveFrontierHistoricalCut {
     if($BranchKey -cnotmatch '^[a-f0-9]{64}$'){return}
     $dir=Get-AdaptivePrivateBranchHistoryDirectory $Root $Scope $BranchKey
     if(![IO.Directory]::Exists($dir)){return}
-    $files=@(Get-ChildItem -LiteralPath $dir -File -Filter '*.json'|Select-Object -First 129)
-    if($files.Count -gt 128){Write-Warning '[FRONTIER] Historical cut budget exceeded; no inherited cut.';return}
-    $cuts=[Collections.Generic.List[object]]::new()
-    foreach($file in @($files|Sort-Object Name)){
+    # Keep only the best fully revalidated locator. Large histories no
+    # longer disable pruning; the existing deadline remains the work bound.
+    $bestCut=$null
+    foreach($historyPath in [IO.Directory]::EnumerateFiles($dir,'*.json')){
         if($Deadline -le [datetime]::UtcNow.AddSeconds(90)){break}
-        if($file.BaseName -cnotmatch '^[a-f0-9]{64}$'){continue}
+        $file=Get-Item -LiteralPath $historyPath -ErrorAction SilentlyContinue
+        if(!$file -or $file.BaseName -cnotmatch '^[a-f0-9]{64}$'){continue}
         try{
             $record=Read-AdaptivePrivateBranchHistoryJson $file.FullName $file.BaseName
             if($record.Schema -ne 1 -or $record.Method -cne 'FRONTIER_A_HISTORY_V1' -or
@@ -114,13 +115,15 @@ function Get-AdaptiveFrontierHistoricalCut {
                 $pilot.RuntimeProfile.ExecutableSha256 -cne $identity.ExecutableSha256 -or
                 (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pilot.Hardware)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity.Hardware)) -or
                 (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $pilot.Workload)) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $identity.Workload))){continue}
-            $cuts.Add([ordered]@{BranchKey=$BranchKey;ParametersB=$variant.ParametersB;Digest=$variant.Digest
-                Receipt=$receipt.EvidenceSha256;Queue=$record.Queue;HistorySha256=$file.BaseName})
+            $validatedCut=[ordered]@{BranchKey=$BranchKey;ParametersB=$variant.ParametersB;Digest=$variant.Digest
+                Receipt=$receipt.EvidenceSha256;Queue=$record.Queue;HistorySha256=$file.BaseName}
+            if ($null -eq $bestCut) {$bestCut=$validatedCut}
+            else {$bestCut=@($bestCut,$validatedCut)|Sort-Object ParametersB,Digest,Queue|Select-Object -First 1}
         }catch{
             Write-AdaptiveOperationalEvent 'FRONTIER_HISTORY_INVALID' @{EvidenceSha256=$file.BaseName;ErrorSha256=(Get-AdaptiveSha256 ([Text.Encoding]::UTF8.GetBytes($_.Exception.Message)))}
         }
     }
-    $cuts.ToArray()|Sort-Object ParametersB,Digest,Queue|Select-Object -First 1
+    $bestCut
 }
 # Report batch evidence separately from global catalog completeness.
 function Get-AdaptiveFrontierBatchProgress {

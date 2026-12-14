@@ -23,6 +23,7 @@ if (!$ModelsDirectory) {
 }
 $ModelsDirectory=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($ModelsDirectory))
 $locks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+$campaignFailure=$null
 try {
     Assert-AdaptiveNoOutstandingOwnership $root
     $server=Get-AdaptivePilotServerIdentity
@@ -48,9 +49,7 @@ try {
         $catalog=Merge-AdaptiveRemoteCatalog $catalog $remote $RemoteCatalogSha256
     }
     $catalogHash=Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $catalog)
-    $source=@(Get-ChildItem (Join-Path $PSScriptRoot 'adaptive') -Filter '*.ps1' -File|Sort-Object Name|ForEach-Object {
-        [ordered]@{Name=$_.Name;Hash=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
-    })
+    $source=@(Get-AdaptiveStageSourceRecords $PSScriptRoot 'Pilot')
     $source+=@([ordered]@{Name='entry';Hash=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash})
     $identity=[ordered]@{Protocol='3.8';Hardware=$hardware;OllamaVersion=$version;CatalogSha256=$catalogHash
         SourceSha256=(Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $source));Workload=(Get-AdaptivePolicy)
@@ -97,8 +96,11 @@ try {
         Invoke-AdaptiveHeuristicReviews $performance.Qualifications $catalog $store $version $deadline $reviewMeasure
         Write-AdaptiveCampaignReport $store $performance $deadline $sessionStartUtc -ExportSanitized:$ExportSanitized
     }
+} catch {
+    $campaignFailure=$_.Exception
+    throw
 } finally {
-    foreach ($lock in $locks) {$lock.Dispose()}
+    Exit-AdaptiveCampaignLocks $locks -PrimaryException $campaignFailure
 }
 Write-Host "Performance results: $($store.Directory)"
 # Functional companion takes both locks itself. Do not launch automatically
@@ -109,14 +111,16 @@ if ($EnableFunctionalPilot -and $performance.TraversalFinished) {
     foreach ($q in @($performance.Qualifications|Where-Object {$_.QualityEligible -eq $true})) {
         $remaining=($deadline-[datetime]::UtcNow).TotalHours
         if ($remaining -le 0.05) {break}
-        if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptivePilotServerIdentity))) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $server))) {throw 'PROFILE: server changed before functional handoff.'}
+        if ((Get-AdaptiveSha256 (Get-AdaptiveJsonBytes (Get-AdaptivePilotServerIdentity))) -cne (Get-AdaptiveSha256 (Get-AdaptiveJsonBytes $serverProcessIdentity))) {throw 'PROFILE: server changed before functional handoff.'}
         $result=Invoke-AdaptiveFunctionalBenchmarks $q $version $store.Directory $Python $bundle ([math]::Min(12,$remaining))
         Write-Host "$($q.Name) | functional $($result.Status)"
         # The Python companion has released its locks. Reacquire both before
         # reading or updating the shared campaign report.
         $reportLocks=Enter-AdaptiveCampaignLocks $PSScriptRoot
+        $reportFailure=$null
         try {Write-AdaptiveCampaignReport $store $performance $deadline $sessionStartUtc -ExportSanitized:$ExportSanitized}
-        finally {foreach($lock in $reportLocks){$lock.Dispose()}}
+        catch {$reportFailure=$_.Exception;throw}
+        finally {Exit-AdaptiveCampaignLocks $reportLocks -PrimaryException $reportFailure}
         if ($result.ExitCode -ne 0) {break}
     }
 }
