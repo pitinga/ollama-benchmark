@@ -62,3 +62,7 @@ Finish V3.8 using its current approved approach. In V3.9, inventory and migrate 
 - A2: unify OLLAMA_MODELS precedence and exact executable identity at appropriate boundaries; preserve protected-store path and live resource rechecks.
 - A3: extract focused platform adapters and hash-verified repository readers, keep acquisition/recovery and ownership transactions intact; test Windows cross-session and non-elevated behavior.
 - A4: separate cohesive responsibilities and improve readability incrementally; coordinate catalog classification and metadata boundaries with V3.9, no duplicate migration effort. Do not split by file size alone, apply global formatting, change acceptance or disable analyzer checks.
+
+## V3.8 — Phase C independent functional evaluation review (2026-12-14)
+
+**Status:** REV-05 suspended by owner; architecture proposal under review, implementation and release scope not approved. See [Phase C architecture](docs/V3.8-PHASE-C-ARCHITECTURE.md). Retain the default local PowerShell/Ollama-only contract. Proposed separate generation and isolated test execution with versioned local file jobs and verified returned receipts; preserve adaptive screening, highest qualified context, independent retrieval/heuristics, corpus provenance and no scoring of deferred tasks. No external transport, worker or new infrastructure selected. Do not resume RocketMQ repair until design and relevant scope decided. Existing release gates remain unchanged.
