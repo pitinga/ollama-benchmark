@@ -1,0 +1,80 @@
+name: Debian 13 QEMU Guest Agent guest-exec (one shot)
+on:
+  push:
+    branches: [feature/v3.8-adaptive]
+    paths: ['.github/workflows/qga-guest-exec-once.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: >-
+      ${{ github.event.head_commit.message == 'test: validate QGA guest-exec on Debian 13 VM once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install QEMU and libguestfs tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -m py_compile tests/Qga.GuestExec.Probe.py
+          sudo -n timeout 120 apt-get update -qq
+          sudo -n timeout 300 apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils libguestfs-tools
+          qemu-system-x86_64 --version
+          virt-customize --version
+      - name: Verify Debian 13 image and preinstall QEMU Guest Agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qga-vm"
+          cd "$RUNNER_TEMP/qga-vm"
+          origin=https://cdimage.debian.org/cdimage/cloud/trixie/latest
+          image=debian-13-genericcloud-amd64.qcow2
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 1073741824 "$origin/$image" -o "$image"
+          printf '%s  %s\n' '5edd7292735159fc16780bd3a4316e35a3efd1cfd0bf4f8696ebb59142c764d793a4b274bbae704c7cf63b8de8dc8bff03ac8ec2c4f6e1d5e7bd0d13607afb9b' "$image" | sha512sum --check --strict
+          qemu-img resize -f qcow2 "$image" 6G
+          export LIBGUESTFS_BACKEND=direct
+          timeout --kill-after=10s 10m virt-customize -a "$image" --install qemu-guest-agent --touch /etc/cloud/cloud-init.disabled --run-command 'dpkg-query -W qemu-guest-agent'
+      - name: Boot offline guest and validate guest-exec protocol
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/qga-vm"
+          accel=tcg,thread=multi
+          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
+          printf 'QEMU acceleration: %s\n' "$accel"
+          qemu-system-x86_64 -accel "$accel" -m 2048 -smp 2 -display none -monitor none -no-reboot \
+            -serial "file:$PWD/serial.log" -drive file=debian-13-genericcloud-amd64.qcow2,format=qcow2,if=virtio \
+            -nic none -device virtio-serial-pci \
+            -chardev "socket,id=qga0,path=$PWD/qga.sock,server=on,wait=off" \
+            -device virtserialport,chardev=qga0,name=org.qemu.guest_agent.0 >qemu.log 2>&1 &
+          qemu_pid=$!
+          finish() {
+            rc=$?
+            trap - EXIT
+            if (( rc != 0 )); then
+              printf 'Guest serial log (last 100 lines):\n'
+              tail -n 100 serial.log || true
+              printf 'QEMU process log:\n'
+              cat qemu.log || true
+            fi
+            if kill -0 "$qemu_pid" 2>/dev/null; then kill "$qemu_pid" 2>/dev/null || true; fi
+            wait "$qemu_pid" 2>/dev/null || true
+            exit "$rc"
+          }
+          trap finish EXIT
+          timeout --kill-after=10s 8m python3 "$GITHUB_WORKSPACE/tests/Qga.GuestExec.Probe.py" "$PWD/qga.sock"
+          for attempt in $(seq 1 45); do
+            if ! kill -0 "$qemu_pid" 2>/dev/null; then
+              wait "$qemu_pid"
+              printf 'QGA_GUEST_EXEC_PASS\n'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'FAIL: VM did not shut down within 45s after guest-shutdown' >&2
+          exit 1
