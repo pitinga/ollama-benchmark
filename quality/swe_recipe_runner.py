@@ -35,6 +35,8 @@ class RecipeFailure(ValueError):
 
 # Diagnostic categories only: never return raw candidate command output.
 MAX_DIAGNOSTIC_BYTES=64*1024
+# Maven can insert SGR color codes even in otherwise plain error lines.
+ANSI_SGR=re.compile(rb"\x1b\[[0-9;]{0,32}m")
 DIAGNOSTIC_PATTERNS=(
     (46,rb"cannot find symbol|package [a-z0-9_.$]+ does not exist"),
     (47,rb"invalid target release|release version [0-9]+ not supported|source option [0-9]+ is no longer supported|target option [0-9]+ is no longer supported|inaccessibleobjectexception|illegalaccesserror"),
@@ -44,7 +46,7 @@ DIAGNOSTIC_PATTERNS=(
     (30,rb"permission denied|eacces|erofs|read.only file system"),
     (29,rb"cannot find module|module_not_found|could not resolve dependencies|could not find artifact|non.resolvable parent pom|cannot access .{0,200} in offline mode|plugin.{0,200}could not be resolved|modulenotfounderror|no module named"),
     (31,rb"validation error|unrecognized (?:cli )?(?:option|argument)|unknown option|configuration error|invalid configuration"),
-    (33,rb"no tests found|no tests were executed|no tests matching"),
+    (33,rb"no tests found|no tests were executed|no tests matching|no tests to run!"),
     (32,rb"compilation failure|compilation error|failed to compile|syntaxerror|syntax error"),
 )
 
@@ -54,10 +56,16 @@ MAVEN_DIAGNOSTIC_PATTERNS=(
     (59,rb"unable to create (?:new )?native thread|pthread_create failed|resource temporarily unavailable|cannot fork"),
     (58,rb"outofmemoryerror|java heap space|gc overhead limit exceeded|cannot allocate memory"),
     (60,rb"no space left on device|disk quota exceeded"),
-    (61,rb"processing of -javaagent failed|error while instrumenting|agent library failed to init|\$jacocoaccess"),
+    (61,rb"processing of -javaagent failed|error while instrumenting|agent library failed to init|\$jacocoaccess|illegalclassformatexception[^\r\n]{0,300}org\.jacoco"),
     (69,rb"could not create the java virtual machine|could not reserve enough space|error occurred during initialization of vm"),
     (71,rb"noclassdeffounderror|classnotfoundexception|could not find or load main class"),
-    (57,rb"forked vm terminated|error occurred in starting fork|error in the forked process|surefirebooterforkexception|forked process.{0,120}(?:crashed|terminated)"),
+    (57,rb"forked vm terminated|error occurred in starting fork|error in the forked process|surefirebooterforkexception|forked process.{0,120}(?:crashed|terminated)|error creating properties files for forking|error while executing forked tests|error creating archive file|unable to create classloader to find test suites"),
+    # Killed is a process termination signature, not proof of OOM.
+    (70,rb"(?m)^\s*killed[ \t]*\r?$"),
+    (74,rb"unable to generate classpath|unable to locate surefire-booter in the list of plugin artifacts"),
+    (75,rb'parameter "skipafterfailurecount" expects (?:junit|testng)'),
+    (77,rb"(?:java\.lang\.)?(?:nosuchmethoderror|nosuchfielderror|abstractmethoderror)"),
+    (76,rb"there are test failures\."),
     (68,rb"disablexmlreport\s*=\s*true"),
     (62,rb"failed to execute goal [^\r\n]{0,160}maven-surefire-plugin:"),
     (63,rb"failed to execute goal [^\r\n]{0,160}maven-compiler-plugin:"),
@@ -70,7 +78,7 @@ MAVEN_DIAGNOSTIC_PATTERNS=(
 SUCCESS_DIAGNOSTIC_CODES={49,68}
 
 def diagnostic_code(raw,patterns=DIAGNOSTIC_PATTERNS):
-    lower=raw[-MAX_DIAGNOSTIC_BYTES:].lower()
+    lower=ANSI_SGR.sub(b"",raw[-MAX_DIAGNOSTIC_BYTES:]).lower()
     return next((code for code,pattern in patterns
                  if re.search(pattern,lower)),0)
 
@@ -91,7 +99,7 @@ def command_result(argv,cwd,env,timeout):
                 tail.extend(chunk)
                 # Scan while draining, not only the final Maven summary.
                 # Keep bounded categories, never unbounded log content.
-                lower=bytes(tail[-(len(chunk)+1024):]).lower()
+                lower=ANSI_SGR.sub(b"",bytes(tail[-(len(chunk)+1024):])).lower()
                 for code,pattern in patterns:
                     if re.search(pattern,lower):
                         categories.add(code)
@@ -221,7 +229,12 @@ def execute(recipe, root):
         if recipe.get("layout")=="dayjs":
             result=dayjs_phases(root,env,recipe.get("timezone_profile","standard-four"))
         else:
-            result=command_result(recipe["argv"],cwd=root,env=env,timeout=480)
+            argv=recipe["argv"]
+            # Ask Maven for exception causes, not debug logs. Only fixed
+            # diagnostic codes leave the bounded command output collector.
+            if argv[0]=="mvn" and "-e" not in argv and "--errors" not in argv:
+                argv=[argv[0],"-e",*argv[1:]]
+            result=command_result(argv,cwd=root,env=env,timeout=480)
         exit_code=result.returncode
     except subprocess.TimeoutExpired as exc:
         raise RecipeFailure("Reviewed command timed out", 22) from exc

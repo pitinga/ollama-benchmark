@@ -153,6 +153,56 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(value.diagnostic,want)
                 self.assertNotIn("hidden-secret",repr(value))
 
+    @unittest.skipIf(sys.platform=="win32","POSIX process fixture")
+    def test_surefire_2191_root_cause_diagnostics(self):
+        import os
+        fake=self.root/"mvn"
+        fake.write_text('#!'+sys.executable+'\nimport sys\nprint(sys.argv[1])\nprint("x"*200000)\nraise SystemExit(1)\n')
+        fake.chmod(0o755)
+        env=dict(os.environ,PATH=str(self.root)+os.pathsep+os.environ.get("PATH",""))
+        goal="[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:2.19.1:test (default-test) on project rocketmq-client: "
+        cases=(
+            (goal+"No tests were executed!",33),
+            (goal+"No tests to run!",33),
+            (goal+"Error creating properties files for forking",57),
+            (goal+"Error while executing forked tests.",57),
+            (goal+"Error creating archive file",57),
+            (goal+"Unable to create classloader to find test suites",57),
+            (goal+"java.lang.instrument.IllegalClassFormatException: Error while instrumenting hidden-secret",61),
+            (goal+"java.lang.instrument.IllegalClassFormatException: org.jacoco.agent.rt.internal.Probe",61),
+            (goal+"java.lang.OutOfMemoryError: Java heap space",58),
+            (goal+"\nKilled\n",70),
+            (goal+"Unable to generate classpath: hidden-secret",74),
+            (goal+"Unable to locate surefire-booter in the list of plugin artifacts",74),
+            (goal+'Parameter "skipAfterFailureCount" expects JUnit Version 4.0 or higher.',75),
+            (goal+"There are test failures.",76),
+            (goal+"java.lang.NoSuchMethodError: hidden-secret",77),
+            (goal+"\n[INFO] No tests to run.\n",62),
+            (goal+"\n[INFO] org.apache.maven.surefire.booter.ForkedBooter\n",62),
+            (goal+"\n[INFO] testNameKilledByUser\n",62),
+            (goal+"\n\x1b[31mNo tests to run!\x1b[0m",33),
+            (goal+"\n[ERROR] There are test failures.\nCaused by: java.lang.OutOfMemoryError",58),
+        )
+        for msg,want in cases:
+            with self.subTest(want=want,msg=msg):
+                value=runner.command_result(["mvn",msg],self.root,env,10)
+                self.assertEqual(value.returncode,1)
+                self.assertEqual(value.diagnostic,want)
+                self.assertNotIn("hidden-secret",repr(value))
+
+    def test_maven_stacktrace_option_is_diagnostic_only(self):
+        recipe={"schema":1,"argv":["mvn","-B","-o","test"],"report_format":"junit",
+                "report_globs":["result.xml"],"test_ids":{results.raw_id("a.B","testA"):"upstream"}}
+        calls=[]
+        def fake(argv,*args,**kwargs):
+            calls.append(argv)
+            self.put('<testsuite><testcase classname="a.B" name="testA"/></testsuite>')
+            return type("P",(),{"returncode":0,"diagnostic":0})()
+        with patch.object(runner,"command_result",side_effect=fake):
+            self.assertEqual(runner.execute(recipe,self.root),{"tests":{"upstream":"PASS"}})
+        self.assertEqual(calls,[["mvn","-e","-B","-o","test"]])
+        self.assertEqual(recipe["argv"],["mvn","-B","-o","test"])
+
     def test_maven_real_xml_still_requires_consistent_result(self):
         recipe={"schema":1,"argv":["mvn","test"],"report_format":"junit",
                 "report_globs":["result.xml"],"test_ids":{results.raw_id("a.B","testA"):"upstream"}}

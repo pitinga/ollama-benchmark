@@ -317,7 +317,9 @@ def evaluate(payload):
                         66:"SWE_MAVEN_JACOCO_GOAL_FAILED",67:"SWE_MAVEN_OTHER_GOAL_FAILED",
                         68:"SWE_MAVEN_XML_DISABLED",69:"SWE_MAVEN_JVM_START_FAILURE",
                         70:"SWE_MAVEN_PROCESS_SIGNAL",71:"SWE_MAVEN_CLASS_LOADING_FAILURE",
-                        73:"SWE_MAVEN_RESOURCE_GOAL_FAILED"}.get(
+                        73:"SWE_MAVEN_RESOURCE_GOAL_FAILED",74:"SWE_MAVEN_SUREFIRE_CLASSPATH_FAILURE",
+                        75:"SWE_MAVEN_SUREFIRE_EARLY_ABORT_CONFIGURATION",
+                        76:"SWE_MAVEN_TEST_FAILURE_WITHOUT_REPORTS",77:"SWE_MAVEN_LINKAGE_FAILURE"}.get(
                             proc.returncode,"SWE_RECIPE_RUNNER_FAILED")
             raise HarnessError(diagnostic)
         if not output.is_file() or output.is_symlink() or output.stat().st_size>16*1024**2:
