@@ -1,0 +1,98 @@
+name: Debian 13 native sandbox VM smoke (one shot)
+on:
+  push:
+    branches: [feature/v3.8-adaptive]
+    paths: ['.github/workflows/native-debian-qemu-once.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: >-
+      ${{ github.event.head_commit.message == 'test: validate native Linux smoke on Debian 13 VM once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install VM tooling and verify official image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git hash-object tests/Sandbox.Linux.Smoke.sh)" = eb5a513537f83264731ec379997c8f546358facc
+          sudo -n timeout 120 apt-get update -qq
+          sudo -n timeout 180 apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          mkdir "$RUNNER_TEMP/debian-vm"
+          cd "$RUNNER_TEMP/debian-vm"
+          origin=https://cdimage.debian.org/cdimage/cloud/trixie/latest
+          image=debian-13-genericcloud-amd64.qcow2
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 1048576 "$origin/SHA512SUMS" -o SHA512SUMS
+          awk -v f="$image" '($2 == f || $2 == "*" f) && length($1) == 128 && $1 ~ /^[0-9a-f]+$/ {print $1 "  " f; n++} END {if (n != 1) exit 1}' SHA512SUMS > expected.sha512
+          cat expected.sha512
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 1073741824 "$origin/$image" -o "$image"
+          sha512sum --check --strict expected.sha512
+          qemu-img info "$image"
+          qemu-img resize -f qcow2 "$image" 6G
+          qemu-system-x86_64 --version
+      - name: Boot Debian and run unchanged trusted smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/debian-vm"
+          cat > guest-run.sh <<'GUEST'
+          #!/bin/bash
+          set -euo pipefail
+          exec > /dev/ttyS0 2>&1
+          trap 'rc=$?; trap - EXIT; echo "DEBIAN_VM_SMOKE_EXIT=$rc"; sync; systemctl poweroff; exit "$rc"' EXIT
+          . /etc/os-release
+          test "$ID" = debian
+          test "$VERSION_ID" = 13
+          printf 'Guest: %s\n' "$PRETTY_NAME"
+          uname -r
+          export DEBIAN_FRONTEND=noninteractive
+          timeout 120 apt-get update -qq
+          timeout 180 apt-get install -y --no-install-recommends bubblewrap dbus-user-session python3
+          version=$(dpkg-query -W -f='${Version}' bubblewrap)
+          dpkg --compare-versions "$version" ge '0.12.0-1~deb13u1'
+          test ! -u /usr/bin/bwrap
+          printf 'bubblewrap package %s\n' "$version"
+          /usr/bin/bwrap --version
+          sha256sum /usr/local/bin/sandbox-linux-smoke
+          useradd --create-home --shell /bin/bash sandboxprobe
+          uid=$(id -u sandboxprobe)
+          loginctl enable-linger sandboxprobe
+          systemctl start "user@$uid.service"
+          test -S "/run/user/$uid/bus"
+          runuser -u sandboxprobe -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            timeout --kill-after=3s 65s systemd-run --user --wait --pipe --collect \
+              --property=MemoryMax=134217728 --property=MemorySwapMax=0 --property=TasksMax=32 \
+              --property=CPUQuota=100% --property=RuntimeMaxSec=45s /usr/bin/bash /usr/local/bin/sandbox-linux-smoke
+          GUEST
+          bash -n guest-run.sh
+          python3 - "$GITHUB_WORKSPACE/tests/Sandbox.Linux.Smoke.sh" <<'PY'
+          import json, pathlib, sys
+          files = [(pathlib.Path(sys.argv[1]), "/usr/local/bin/sandbox-linux-smoke"), (pathlib.Path("guest-run.sh"), "/usr/local/bin/sandbox-guest-run")]
+          config = {
+              "ssh_pwauth": False,
+              "disable_root": True,
+              "write_files": [{"path": dst, "permissions": "0755", "owner": "root:root", "content": src.read_text()} for src, dst in files],
+              "runcmd": [["/bin/bash", "/usr/local/bin/sandbox-guest-run"]],
+          }
+          pathlib.Path("user-data").write_text("#cloud-config\n" + json.dumps(config) + "\n")
+          pathlib.Path("meta-data").write_text("instance-id: ollama-sandbox-smoke\nlocal-hostname: sandbox-debian\n")
+          PY
+          cloud-localds seed.img user-data meta-data
+          accel=tcg,thread=multi
+          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
+          printf 'QEMU acceleration: %s\n' "$accel"
+          sha256sum "$GITHUB_WORKSPACE/tests/Sandbox.Linux.Smoke.sh"
+          timeout --kill-after=10s 9m qemu-system-x86_64 \
+            -accel "$accel" -m 2048 -smp 2 -display none -monitor none -serial stdio -no-reboot \
+            -drive file=debian-13-genericcloud-amd64.qcow2,format=qcow2,if=virtio \
+            -drive file=seed.img,format=raw,if=virtio,readonly=on \
+            -nic user,model=virtio-net-pci | tee guest.log
+          tr -d '\r' < guest.log > guest-normalized.log
+          grep -Fx 'NATIVE_LINUX_SMOKE_PASS' guest-normalized.log
+          grep -Fx 'DEBIAN_VM_SMOKE_EXIT=0' guest-normalized.log
