@@ -297,6 +297,48 @@ def rocketmq_1636_symbol_conflict(row, base_source):
                 and re.search(rb"\bCHARACTER_MAX_LENGTH\b", base_source))
 
 
+ROCKETMQ_1636_REPAIR_ID = "apache__rocketmq-1636-repair-v1"
+ROCKETMQ_1636_TEST_PATH = "client/src/test/java/org/apache/rocketmq/client/ValidatorsTest.java"
+
+
+def rocketmq_1636_repair_variant(row, base_source):
+    """Explicit diagnostic variant; never mutate the pinned catalog row."""
+    if (row.get("suite") != "swe-polybench-java" or row.get("repo") != "apache/rocketmq"
+            or not rocketmq_1636_symbol_conflict(row, base_source)
+            or row.get("baseline", {}).get(
+                "org.apache.rocketmq.client.ValidatorsTest.testCheckTopic_TooLongTopic") != "FAIL"):
+        raise ValueError("RocketMQ repair requires exact reviewed failing control")
+    patch = row["test_patch"]
+    lines = patch.splitlines(keepends=True)
+    plain = [line.rstrip("\r\n") for line in lines]
+    expected = [
+        "     public void testCheckTopic_TooLongTopic() {",
+        '-        String tooLongTopic = StringUtils.rightPad("TooLongTopic", Validators.CHARACTER_MAX_LENGTH + 1, "_");',
+        "-        assertThat(tooLongTopic.length()).isGreaterThan(Validators.CHARACTER_MAX_LENGTH);",
+        '+        String tooLongTopic = StringUtils.rightPad("TooLongTopic", Validators.TOPIC_MAX_LENGTH + 1, "_");',
+        "+        assertThat(tooLongTopic.length()).isGreaterThan(Validators.TOPIC_MAX_LENGTH);",
+    ]
+    matches = [i for i in range(len(plain)) if plain[i:i+len(expected)] == expected]
+    if (len(matches) != 1 or sum(line.count("Validators.TOPIC_MAX_LENGTH") for line in plain
+                                if line.startswith("+") and not line.startswith("+++")) != 2):
+        raise ValueError("RocketMQ repair test hunk differs from reviewed upstream change")
+    index = matches[0]
+    headers = [i for i in range(index) if plain[i].startswith("diff --git ")]
+    if (not headers or plain[headers[-1]] != f"diff --git a/{ROCKETMQ_1636_TEST_PATH} b/{ROCKETMQ_1636_TEST_PATH}"
+            or f"--- a/{ROCKETMQ_1636_TEST_PATH}" not in plain[headers[-1]:index]
+            or f"+++ b/{ROCKETMQ_1636_TEST_PATH}" not in plain[headers[-1]:index]
+            or not any(line.startswith("@@ ") for line in plain[headers[-1]:index])):
+        raise ValueError("RocketMQ repair hunk is not in the exact reviewed test file")
+    for i in (index+3, index+4):
+        lines[i] = lines[i].replace("Validators.TOPIC_MAX_LENGTH", "127")
+    repaired = "".join(lines)
+    return dict(row, id=ROCKETMQ_1636_REPAIR_ID, test_patch=repaired,
+                source=dict(row["source"], repair_protocol=ROCKETMQ_1636_REPAIR_ID,
+                            original_id=row["id"], original_row_sha256=swe_catalog.digest(row),
+                            original_test_patch_sha256=hashlib.sha256(patch.encode("utf-8")).hexdigest(),
+                            repaired_test_patch_sha256=hashlib.sha256(repaired.encode("utf-8")).hexdigest()))
+
+
 def check_rocketmq_1636_base(row, checkout):
     if row.get("id") != "apache__rocketmq-1636":
         return False
@@ -324,16 +366,19 @@ def fetch_catalog(output,review=REVIEW):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=sorted(REVIEWS), default=REVIEW["id"])
+    parser.add_argument("--case", choices=sorted(REVIEWS)+[ROCKETMQ_1636_REPAIR_ID], default=REVIEW["id"])
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--contract-only", action="store_true", help="Check all immutable reviewed identities without Docker")
     args = parser.parse_args()
-    review=REVIEWS[args.case]
+    repair = args.case == ROCKETMQ_1636_REPAIR_ID
+    review=REVIEWS["apache__rocketmq-1636" if repair else args.case]
     inventory,sha=swe_plan.read_bound(args.inventory,"UPSTREAM_IMAGE_INVENTORY_NOT_VERIFIED")
     if sha!=INVENTORY_SHA:
         raise ValueError("Inventory digest differs from reviewed input")
     if args.contract_only:
+        if repair:
+            parser.error("Repair variant requires actual controls")
         if args.report is not None:
             parser.error("Contract-only mode does not write a case report")
         print(json.dumps({"status":"REVIEW_TABLE_VALID","cases":validate_review_table(inventory),
@@ -348,6 +393,8 @@ def main():
     report = {"schema": 1, "suite": review["suite"], "id": review["id"],
               "base_commit": review["base_commit"], "inventory_sha256": sha,
               "review_sha256": swe_catalog.digest(review), "controls_verified": False}
+    if repair:
+        report.update(id=ROCKETMQ_1636_REPAIR_ID, original_id=review["id"], variant_controls_verified=False)
     def record(status):
         report["status"] = status
         value = dict(report)
@@ -380,7 +427,23 @@ def main():
             pin = review["pinned_reference"]
             checkout = work / "checkout"
             fetch_reviewed_base(checkout, review["base_commit"], review["repo"])
-            if check_rocketmq_1636_base(row, checkout):
+            if repair:
+                base_source = subprocess.check_output(
+                    ["git", "-C", str(checkout), "cat-file", "blob", "HEAD:" + ROCKETMQ_1636_VALIDATORS],
+                    timeout=30)
+                original_row = row
+                row = rocketmq_1636_repair_variant(original_row, base_source)
+                report["original_catalog_sha256"] = catalog["sha256"]
+                report["repair_provenance"] = row["source"]
+                # Derived catalog is private to this disposable control run;
+                # official source, cohort counts and historical receipts stay unchanged.
+                catalog = dict(catalog, tasks=[row if item is original_row else item for item in catalog["tasks"]])
+                catalog.pop("sha256")
+                catalog["sha256"] = swe_catalog.digest(catalog)
+                report["catalog_sha256"] = catalog["sha256"]
+                prepare.write_json(catalog_file, catalog)
+                record("REPAIR_VARIANT_PREPARED")
+            elif check_rocketmq_1636_base(row, checkout):
                 report["control_input_conflict"] = {
                     "phase": "BASE", "reason": "BASE_VALIDATORS_SYMBOL_REFERENCE_CONFLICT",
                     "asset_sha256": row["source"]["asset_sha256"],
@@ -394,7 +457,7 @@ def main():
             record("RECIPE_PREPARED")
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Disk reserve would be exceeded by derived image")
-            tag = "ollama-quality-swe-reviewed:" + review["id"].replace("__", "-")
+            tag = "ollama-quality-swe-reviewed:" + row["id"].replace("__", "-")
             # Unique disposable runner; do not replace an existing tag.
             if preflight.inspect(tag) is not None:
                 raise RuntimeError("Reviewed image tag already exists")
@@ -467,10 +530,12 @@ def main():
             report["control_identity"] = verified["controls"]["identity"]
             report["control_counts"] = {k:verified["controls"][k] for k in
                 ("expected_tests","base_passed_tests","reference_passed_tests")}
-            report["controls_verified"] = True
+            report["controls_verified"] = not repair
+            if repair:
+                report["variant_controls_verified"] = True
             report["base"] = "FAIL_WITH_EXACT_TRANSITIONS"
             report["gold"] = "PASS"
-            record("VERIFIED")
+            record("REPAIR_VARIANT_VERIFIED" if repair else "VERIFIED")
         except Exception as exc:
             if report["status"] not in ("CONTROL_MISMATCH_OR_INFRASTRUCTURE","PYTEST_RUNTIME_UNAVAILABLE","CONTROL_INPUT_INCOMPATIBLE"):
                 report["error_type"] = type(exc).__name__

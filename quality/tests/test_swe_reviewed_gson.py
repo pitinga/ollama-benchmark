@@ -36,6 +36,48 @@ class ReviewedGsonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reviewed.rocketmq_1636_symbol_conflict(dict(row, source={}), base)
 
+    def test_rocketmq_repair_variant_preserves_original_and_binds_identity(self):
+        base = b"class Validators { public static final int CHARACTER_MAX_LENGTH = 255; }"
+        blob = hashlib.sha1(b"blob " + str(len(base)).encode("ascii") + b"\x00" + base).hexdigest()
+        path = "client/src/test/java/org/apache/rocketmq/client/ValidatorsTest.java"
+        patch = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,4 +1,4 @@\n"
+                 "     public void testCheckTopic_TooLongTopic() {\n"
+                 '-        String tooLongTopic = StringUtils.rightPad("TooLongTopic", Validators.CHARACTER_MAX_LENGTH + 1, "_");\n'
+                 "-        assertThat(tooLongTopic.length()).isGreaterThan(Validators.CHARACTER_MAX_LENGTH);\n"
+                 '+        String tooLongTopic = StringUtils.rightPad("TooLongTopic", Validators.TOPIC_MAX_LENGTH + 1, "_");\n'
+                 "+        assertThat(tooLongTopic.length()).isGreaterThan(Validators.TOPIC_MAX_LENGTH);\n"
+                 "     }\n")
+        row = dict(reviewed.REVIEWS["apache__rocketmq-1636"],
+                   source={"dataset": reviewed.swe_catalog.POLY_DATASET,
+                           "revision": reviewed.swe_catalog.POLY_REVISION,
+                           "asset_path": "test.csv", "asset_sha256": reviewed.swe_catalog.POLY_SHA256},
+                   reference="unchanged reference", test_patch=patch,
+                   baseline={"org.apache.rocketmq.client.ValidatorsTest.testCheckTopic_TooLongTopic": "FAIL",
+                             "org.apache.rocketmq.client.ValidatorsTest.other": "PASS"})
+        original = json.loads(json.dumps(row))
+        with mock.patch.object(reviewed, "ROCKETMQ_1636_BASE_BLOB", blob):
+            variant = reviewed.rocketmq_1636_repair_variant(row, base)
+            self.assertEqual(row, original)
+            self.assertEqual(variant["id"], "apache__rocketmq-1636-repair-v1")
+            self.assertEqual(variant["baseline"], row["baseline"])
+            self.assertEqual(variant["reference"], row["reference"])
+            self.assertEqual(variant["test_patch"], patch.replace("Validators.TOPIC_MAX_LENGTH", "127"))
+            self.assertEqual(variant["source"]["original_row_sha256"], reviewed.swe_catalog.digest(row))
+            self.assertEqual(variant["source"]["original_test_patch_sha256"], hashlib.sha256(patch.encode()).hexdigest())
+            self.assertEqual(variant["source"]["repaired_test_patch_sha256"], hashlib.sha256(variant["test_patch"].encode()).hexdigest())
+            self.assertNotEqual(reviewed.swe_catalog.digest(variant), reviewed.swe_catalog.digest(row))
+            for wrong in (dict(row, id="other"), dict(row, source={}),
+                          dict(row, baseline={"other": "FAIL"}),
+                          dict(row, test_patch=patch.replace(path, "other.java")),
+                          dict(row, test_patch=patch.replace("testCheckTopic_TooLongTopic", "differentTest")),
+                          dict(row, test_patch=patch.replace("Validators.TOPIC_MAX_LENGTH + 1", "Validators.TOPIC_MAX_LENGTH + 2")),
+                          dict(row, test_patch=patch + patch),
+                          dict(row, test_patch=patch + "+assertTrue(Validators.TOPIC_MAX_LENGTH > 0);\n")):
+                with self.assertRaises(ValueError):
+                    reviewed.rocketmq_1636_repair_variant(wrong, base)
+            with self.assertRaises(ValueError):
+                reviewed.rocketmq_1636_repair_variant(row, base + b" ")
+
     def test_maven_exact_mapping(self):
         a="com.google.gson.FooTest.testCase"
         b="com.google.gson.FooTest.testParameter[java.lang.String]"
