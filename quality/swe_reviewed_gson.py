@@ -19,6 +19,7 @@ import run
 import swe
 import swe_catalog
 import swe_dayjs
+import swe_maven_provider
 import swe_pytest
 import swe_image_preflight as preflight
 import swe_plan
@@ -455,6 +456,13 @@ def main():
             report["upstream_image_id"] = image_contract(pin,review)
             context, report["recipe_sha256"] = build_recipe(row, work, checkout, review)
             record("RECIPE_PREPARED")
+            if repair:
+                # Host resolves only the fixed provider POM; the model and
+                # the reviewed source never execute with network access.
+                provider_manifest = swe_maven_provider.prepare_cache(context, work)
+                report["maven_provider_manifest"] = provider_manifest
+                report["maven_provider_manifest_sha256"] = swe_maven_provider.digest(provider_manifest)
+                record("MAVEN_PROVIDER_PREPARED")
             if shutil.disk_usage("/").free < preflight.RESERVE_DISK + preflight.MAX_IMAGE_BYTES:
                 raise RuntimeError("Disk reserve would be exceeded by derived image")
             tag = "ollama-quality-swe-reviewed:" + row["id"].replace("__", "-")
@@ -477,6 +485,12 @@ def main():
                             "test ! -e /testbed && test ! -e /home/fix.patch && "
                             "test ! -e /home/test.patch && "
                             "test \"$(git -c safe.directory=/opt/quality-repo -C /opt/quality-repo rev-list --all --count)\" = 1")
+            if repair:
+                report["maven_provider_probe"] = swe_maven_provider.offline_probe(image, provider_manifest)
+                if report["maven_provider_probe"]["status"] != "PASS":
+                    record("MAVEN_PROVIDER_OFFLINE_FAILED")
+                    raise RuntimeError("Offline Surefire provider probe failed")
+                record("MAVEN_PROVIDER_OFFLINE_VERIFIED")
             if review.get("layout")=="pytest":
                 try:
                     checked_command("docker","run","--rm","--pull=never","--network=none",
@@ -537,7 +551,7 @@ def main():
             report["gold"] = "PASS"
             record("REPAIR_VARIANT_VERIFIED" if repair else "VERIFIED")
         except Exception as exc:
-            if report["status"] not in ("CONTROL_MISMATCH_OR_INFRASTRUCTURE","PYTEST_RUNTIME_UNAVAILABLE","CONTROL_INPUT_INCOMPATIBLE"):
+            if report["status"] not in ("CONTROL_MISMATCH_OR_INFRASTRUCTURE","PYTEST_RUNTIME_UNAVAILABLE","CONTROL_INPUT_INCOMPATIBLE","MAVEN_PROVIDER_OFFLINE_FAILED"):
                 report["error_type"] = type(exc).__name__
                 record("PREPARATION_OR_INFRASTRUCTURE_FAILED")
             raise
