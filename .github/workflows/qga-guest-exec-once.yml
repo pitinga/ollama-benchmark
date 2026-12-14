@@ -8,9 +8,9 @@ permissions:
 jobs:
   probe:
     if: >-
-      ${{ github.event.head_commit.message == 'test: install offline Debian guest agent directly with dpkg' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+      ${{ github.event.head_commit.message == 'test: increase QGA runner package installation timeout' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -23,7 +23,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -m py_compile tests/Qga.GuestExec.Probe.py
           sudo -n timeout 120 apt-get update -qq
-          sudo -n timeout 300 apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils libguestfs-tools
+          sudo -n timeout 900 apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils libguestfs-tools
           qemu-system-x86_64 --version
           virt-customize --version
       - name: Verify Debian 13 image and preinstall QEMU Guest Agent
