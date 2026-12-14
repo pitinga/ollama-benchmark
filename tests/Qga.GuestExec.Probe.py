@@ -2,6 +2,7 @@
 """One-shot QEMU Guest Agent transport probe; no benchmark fixture is run."""
 import base64
 import json
+import secrets
 import socket
 import sys
 import time
@@ -18,6 +19,37 @@ class Agent:
             self.sock.connect(path)
         self.stream = self.sock.makefile('rwb', buffering=0)
 
+    def sync(self):
+        token = secrets.randbits(63)
+        command = {'execute': 'guest-sync-delimited', 'arguments': {'id': token}}
+        self.sock.sendall(b'\xff' + json.dumps(command).encode() + b'\n')
+        end = time.monotonic() + 8
+        frame = bytearray()
+        marked = False
+        while time.monotonic() < end:
+            self.sock.settimeout(max(0.01, end - time.monotonic()))
+            byte = self.sock.recv(1)
+            if not byte:
+                raise ConnectionError('QGA disconnected during synchronization')
+            if byte == b'\xff':
+                marked = True
+                frame.clear()
+            elif marked and byte == b'\n':
+                try:
+                    result = json.loads(frame)
+                    if result.get('return') == token:
+                        self.sock.settimeout(8)
+                        return
+                except (ValueError, AttributeError):
+                    pass
+                marked = False
+                frame.clear()
+            elif marked:
+                frame.extend(byte)
+                if len(frame) > 65536:
+                    raise ValueError('QGA synchronization frame too large')
+        raise TimeoutError('QGA synchronization deadline exceeded')
+
     def close(self):
         self.stream.close()
         self.sock.close()
@@ -26,7 +58,7 @@ class Agent:
         command = {'execute': name}
         if args is not None:
             command['arguments'] = args
-        self.stream.write(json.dumps(command, separators=(',', ':')).encode() + b'\n')
+        self.sock.sendall(json.dumps(command, separators=(',', ':')).encode() + b'\n')
         raw = self.stream.readline()
         if not raw:
             raise ConnectionError(f'QGA disconnected during {name}')
@@ -69,7 +101,8 @@ def main():
         candidate = None
         try:
             candidate = Agent(path)
-            candidate.call('guest-ping')
+            candidate.sync()
+            assert candidate.call('guest-ping') == {}, 'unexpected guest-ping response'
             agent = candidate
             break
         except (OSError, ConnectionError, TimeoutError, ValueError) as exc:
@@ -83,6 +116,7 @@ def main():
     try:
         print('QGA-02 guest-ping PASS', flush=True)
         info = agent.call('guest-info')
+        assert isinstance(info, dict) and 'supported_commands' in info, f'unexpected guest-info response: {info!r}'
         enabled = {c['name'] for c in info['supported_commands'] if c.get('enabled', False)}
         required = {'guest-exec', 'guest-exec-status', 'guest-shutdown'}
         assert required <= enabled, f'QGA required commands unavailable: {required - enabled}'

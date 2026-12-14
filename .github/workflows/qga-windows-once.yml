@@ -8,7 +8,7 @@ permissions:
 jobs:
   prepare:
     if: >-
-      ${{ github.event.head_commit.message == 'test: validate QGA guest-exec on Windows runner once' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+      ${{ github.event.head_commit.message == 'test: synchronize QGA transport before Windows probes' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
