@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## Alpine actual failure resolved in design: disk versus filesystem (2026-12-15 UTC)
+
+Run [49527001547](https://github.com/pitinga/ollama-benchmark/actions/runs/49527001547) inspected actual Alpine ext4 root `/dev/sda3` and proved offline APK tar copy failed with `No space left on device`. `qemu-img resize 4G` enlarged only the disk container, **not its ext4 partition/filesystem**. Corrected to create a new 4G qcow2 and `virt-resize --expand /dev/sda3` from exact signed source before any package transfer; offline GPG/APK checks retained. Next validate full CI; original failure not a package-version mismatch. No success/image artifact yet.
+
+
 ## Alpine offline package install failure (2026-12-15 UTC)
 
 Run [49526567978](https://github.com/pitinga/ollama-benchmark/actions/runs/49526567978) confirms good official Alpine cloud image GPG signature (trusted pinned primary fingerprint), Alpine 3.25 signed repositories resolved QGA 11.1.4-r0, Node26.15.0, Python3.14.11, Java25.0.5.1 and Maven3.10.1; libguestfs inspected the guest and copied offline files. `virt-customize --run-command 'apk add --no-network ...'` failed without usable apk diagnostics; exact root cause unknown. Added verbose libguestfs tracing and explicit guest directory check; no weakening of package integrity or guest offline requirement. New one-shot CI run required before fixing the actual cause. Golden image not produced. 

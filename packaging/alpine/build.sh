@@ -27,9 +27,11 @@ docker run --rm --platform linux/amd64 -v "$tmp/packages:/packages" alpine:3.25 
   test "$(find /packages -name "*.apk" | wc -l)" -gt 10
   chmod -R a+rX /packages
 '
-cp "$tmp/source" "$tmp/working.qcow2"
-qemu-img resize "$tmp/working.qcow2" 4G
-sudo -n env LIBGUESTFS_BACKEND=direct LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 timeout --kill-after=10s 15m virt-customize -v -x --no-network -a "$tmp/working.qcow2" --mkdir /opt/benchmark-apks --copy-in "$tmp/packages:/opt/benchmark-apks" --run-command 'test -n "$(find /opt/benchmark-apks/packages -maxdepth 1 -name "*.apk" -print -quit)" && apk -vv add --no-network /opt/benchmark-apks/packages/*.apk' --run-command 'rc-update add qemu-guest-agent default' --run-command 'id benchmark >/dev/null 2>&1 || adduser -D -s /bin/sh benchmark' --run-command 'apk info -e qemu-guest-agent qemu-guest-agent-openrc python3 nodejs npm openjdk25-jdk maven bash git coreutils util-linux shadow' --delete /opt/benchmark-apks/packages
+qemu-img create -f qcow2 "$tmp/working.qcow2" 4G
+# qemu-img resize changes only the virtual disk; Alpine root EXT4 is /dev/sda3.
+# virt-resize expands both partition and filesystem before injecting offline APKs.
+sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 10m virt-resize --expand /dev/sda3 "$tmp/source" "$tmp/working.qcow2"
+sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 15m virt-customize -v --no-network -a "$tmp/working.qcow2" --mkdir /opt/benchmark-apks --copy-in "$tmp/packages:/opt/benchmark-apks" --run-command 'test -n "$(find /opt/benchmark-apks/packages -maxdepth 1 -name "*.apk" -print -quit)" && apk -vv add --no-network /opt/benchmark-apks/packages/*.apk' --run-command 'rc-update add qemu-guest-agent default' --run-command 'id benchmark >/dev/null 2>&1 || adduser -D -s /bin/sh benchmark' --run-command 'apk info -e qemu-guest-agent qemu-guest-agent-openrc python3 nodejs npm openjdk25-jdk maven bash git coreutils util-linux shadow' --delete /opt/benchmark-apks/packages
 sudo -n chown "$(id -u):$(id -g)" "$tmp/working.qcow2"
 qemu-img check "$tmp/working.qcow2"
 image="$dest/alpine-benchmark-amd64.qcow2"
