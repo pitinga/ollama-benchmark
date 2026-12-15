@@ -130,7 +130,7 @@ def main():
         agent.exec('/bin/sh', ['-c', 'printf "qga-stdout\\n"; printf "qga-stderr\\n" >&2; exit 42'], 42,
                    'qga-stdout\n', 'qga-stderr\n')
         print('QGA-05/06 exitcode and stdout/stderr PASS', flush=True)
-        agent.exec('/usr/bin/timeout', ['--kill-after=1s', '2s', '/usr/bin/sleep', '15'], 124, '', '', 12)
+        agent.exec('/usr/bin/timeout', ['--kill-after=1s', '2s', '/bin/sleep', '15'], 124, '', '', 12)
         print('QGA-07 guest process timeout PASS', flush=True)
         uid = agent.exec('/bin/sh', ['-c', 'runuser -u benchmark -- id -u'], 0)
         assert uid.strip().isdigit() and int(uid.strip()) > 0, f'unexpected user: {uid!r}'

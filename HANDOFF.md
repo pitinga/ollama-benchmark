@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine QGA boot: path-specific smoke failure (2026-12-15 UTC)
+
+[Run 49528467445](https://github.com/pitinga/ollama-benchmark/actions/runs/49528467445), job 152486146618, downloaded the exact signed and SHA256-verified golden-image artifact from successful build 49527629595, created disposable QCOW2 overlay, booted Alpine 3.25.0/kernel 7.3.7-1-virt without a NIC, and QGA 11.1.4 passed guest-ping, guest-info, OS release, uname, exit 42, stdout and stderr. The fixture's Debian-specific `/usr/bin/sleep` did not exist in Alpine (`timeout` exit 127), so negative timeout, nonroot, installed tools and shutdown were not reached. Corrected only the trusted fixture to Alpine `/bin/sleep`, with no image rebuild or safety relaxation. Exact-message one-shot rerun pending. Existing runtime/package integration remains unqualified.
+
+
 ## V3.8 — Golden Alpine image built, QGA boot acceptance pending (2026-12-15 UTC)
 
 [Run 49527629595](https://github.com/pitinga/ollama-benchmark/actions/runs/49527629595) PASS for build, qemu-img check, manifest SHA256 and artifact upload. Source Alpine 3.25 official GPG signature verified. Unqualified QCOW2 artifact 576391028 bytes ZIP upload, id 16873040578, retention 1 day. Root disk fix used virt-resize to grow both partition and ext4. This proof is **not** boot, nonroot executable, cgroup, host Windows, packaging or physical acceptance. Added a one-shot Ubuntu QEMU smoke that downloads the existing exact artifact rather than rebuilding, verifies checksum, boots overlay with -nic none, executes Alpine QGA positive/negative commands and nonroot plus installed-tool checks, and requires actual VM poweroff. Status pending until logs prove exit markers. No release, no ready-for-review, historical sandbox untouched.
