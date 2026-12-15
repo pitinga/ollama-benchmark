@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Golden Alpine image built, QGA boot acceptance pending (2026-12-15 UTC)
+
+[Run 49527629595](https://github.com/pitinga/ollama-benchmark/actions/runs/49527629595) PASS for build, qemu-img check, manifest SHA256 and artifact upload. Source Alpine 3.25 official GPG signature verified. Unqualified QCOW2 artifact 576391028 bytes ZIP upload, id 16873040578, retention 1 day. Root disk fix used virt-resize to grow both partition and ext4. This proof is **not** boot, nonroot executable, cgroup, host Windows, packaging or physical acceptance. Added a one-shot Ubuntu QEMU smoke that downloads the existing exact artifact rather than rebuilding, verifies checksum, boots overlay with -nic none, executes Alpine QGA positive/negative commands and nonroot plus installed-tool checks, and requires actual VM poweroff. Status pending until logs prove exit markers. No release, no ready-for-review, historical sandbox untouched.
+
+
 ## Alpine actual failure resolved in design: disk versus filesystem (2026-12-15 UTC)
 
 Run [49527001547](https://github.com/pitinga/ollama-benchmark/actions/runs/49527001547) inspected actual Alpine ext4 root `/dev/sda3` and proved offline APK tar copy failed with `No space left on device`. `qemu-img resize 4G` enlarged only the disk container, **not its ext4 partition/filesystem**. Corrected to create a new 4G qcow2 and `virt-resize --expand /dev/sda3` from exact signed source before any package transfer; offline GPG/APK checks retained. Next validate full CI; original failure not a package-version mismatch. No success/image artifact yet.
