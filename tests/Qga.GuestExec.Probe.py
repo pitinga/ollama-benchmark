@@ -122,8 +122,12 @@ def main():
         assert required <= enabled, f'QGA required commands unavailable: {required - enabled}'
         print(f'QGA-03 guest-info PASS (version={info["version"]})', flush=True)
         release = agent.exec('/usr/bin/cat', ['/etc/os-release'], 0)
-        assert 'ID=debian\n' in release and 'VERSION_ID="13"' in release, 'not Debian 13'
-        print('QGA-01 Debian 13 PASS', flush=True)
+        ubuntu = '--ubuntu' in sys.argv[2:]
+        if ubuntu:
+            assert 'ID=ubuntu\n' in release and 'VERSION_ID="24.04"' in release, 'not Ubuntu 24.04'
+        else:
+            assert 'ID=debian\n' in release and 'VERSION_ID="13"' in release, 'not Debian 13'
+        print('QGA-01 Ubuntu 24.04 PASS' if ubuntu else 'QGA-01 Debian 13 PASS', flush=True)
         kernel = agent.exec('/usr/bin/uname', ['-r'], 0)
         assert kernel.strip()
         print('QGA-04 uname PASS', flush=True)
@@ -137,9 +141,9 @@ def main():
         print('QGA-08 non-root execution PASS', flush=True)
         print('QGA_EXEC_TESTS_PASS', flush=True)
         if '--sandbox' in sys.argv[2:]:
-            output = agent.exec('/usr/bin/bash', ['/usr/local/bin/Qga.Sandbox.Run.sh'], 0, deadline=150)
+            output = agent.exec('/usr/bin/bash', ['/usr/local/bin/Qga.Ubuntu.Sandbox.Run.sh' if ubuntu else '/usr/local/bin/Qga.Sandbox.Run.sh'], 0, deadline=150)
             assert 'NATIVE_LINUX_SMOKE_PASS' in output.splitlines(), 'sandbox marker missing'
-            assert 'DEBIAN_VM_SMOKE_EXIT=0' in output.splitlines(), 'sandbox exit marker missing'
+            assert ('UBUNTU_VM_SMOKE_EXIT=0' if ubuntu else 'DEBIAN_VM_SMOKE_EXIT=0') in output.splitlines(), 'sandbox exit marker missing'
         try:
             agent.call('guest-shutdown', {'mode': 'powerdown'})
         except (ConnectionError, BrokenPipeError, OSError):
