@@ -1,5 +1,12 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — accepted Alpine golden-image direction (2026-12-15 UTC)
+
+[ADR-0002](docs/adr/adr-0002-alpine-functional-vm.md) is the canonical current functional-execution architecture and delivery sequence. One prebuilt Alpine guest on QEMU across Windows/Debian/Ubuntu hosts; native Ollama and PowerShell; no Bubblewrap or guest provisioning at runtime. Embed image and lock in existing single self-extracting PS1. Prior native sandbox plans and guest comparisons are historical/superseded where conflicting; preserve safety, scoring, final gates and historical evidence. Implementation pending; prioritize executable RC1 and physical Windows 10 test.
+
+Decision base: ba800a54013e28b7968e95507d5fe362c8b77167. PR #3 remains draft. QGA Linux and Windows proof and Debian fixture evidence retained; Ubuntu guest Bubblewrap failure no longer blocks the new architecture. Next action: inventory functional dependencies and packaging/build.py, resolve exact stable versions, then build Alpine golden image and integrated executor. No code, CI, release or physical test in this documentation cycle. Main and workflow triggers reviewed; global cycle policy consulted. No full skill consultation or dependency research in this documentation-only cycle.
+
+
 **Last updated:** 2026-12-14  
 **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)  
 **Current active branch:** `feature/v3.8-adaptive` — [draft PR #3](https://github.com/pitinga/ollama-benchmark/pull/3). `develop` created from stable `main` at f6b2d35. Resume from the live feature HEAD, not detached candidates. PR #3 retargeted to `develop` and verified still draft; do not mark ready until correction work is complete. Do not use old work/feature refs.

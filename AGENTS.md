@@ -1,5 +1,12 @@
 # Ollama Benchmark — agent instructions
 
+## V3.8 — accepted Alpine golden-image direction (2026-12-15 UTC)
+
+[ADR-0002](docs/adr/adr-0002-alpine-functional-vm.md) is the canonical current functional-execution architecture and delivery sequence. One prebuilt Alpine guest on QEMU across Windows/Debian/Ubuntu hosts; native Ollama and PowerShell; no Bubblewrap or guest provisioning at runtime. Embed image and lock in existing single self-extracting PS1. Prior native sandbox plans and guest comparisons are historical/superseded where conflicting; preserve safety, scoring, final gates and historical evidence. Implementation pending; prioritize executable RC1 and physical Windows 10 test.
+
+For V3.8, this owner decision supersedes conflicting portable/external dependency and low-memory evaluator clauses below: QEMU is an external host prerequisite for functional evaluation; the Alpine image and its dependencies are embedded, host Python/Docker/WSL remain unnecessary. Keep functional opt-in/defer semantics until explicitly changed; never silently execute generated code on host. Optional checksum is not a required user download. No new guest distribution adapters or Bubblewrap qualification. Follow ADR-0002 security and delivery gates.
+
+
 Read [HANDOFF.md](HANDOFF.md), current main, active PRs, current workflow definitions and the owner's global engineering policy in the private repository `pitinga/pitinga-development`, `docs/CI-DEVELOPMENT-CYCLES.md`, before making changes. If the private policy is not accessible, follow the rules below; do not assume other private access.
 
 ## KISS — simplicity first (owner, 2026-12-14)

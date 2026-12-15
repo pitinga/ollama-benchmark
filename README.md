@@ -1,5 +1,12 @@
 # Ollama Benchmark
 
+## V3.8 — accepted Alpine golden-image direction (2026-12-15 UTC)
+
+[ADR-0002](docs/adr/adr-0002-alpine-functional-vm.md) is the canonical current functional-execution architecture and delivery sequence. One prebuilt Alpine guest on QEMU across Windows/Debian/Ubuntu hosts; native Ollama and PowerShell; no Bubblewrap or guest provisioning at runtime. Embed image and lock in existing single self-extracting PS1. Prior native sandbox plans and guest comparisons are historical/superseded where conflicting; preserve safety, scoring, final gates and historical evidence. Implementation pending; prioritize executable RC1 and physical Windows 10 test.
+
+This is the planned V3.8 distribution, not a claim that the current stable release already implements it. User downloads only Ollama-Benchmark-V3.8.ps1; first run extracts verified embedded assets and prepares host prerequisites as needed. Existing run instructions below describe the current released behavior.
+
+
 A reproducible, unattended Windows / PowerShell 7 benchmark for local Ollama models, focused on code review, refactoring and multi-file development rather than autocomplete.
 
 ## Start here

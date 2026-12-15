@@ -1,5 +1,10 @@
 # Ollama Benchmark — Roadmap
 
+## V3.8 — accepted Alpine golden-image direction (2026-12-15 UTC)
+
+[ADR-0002](docs/adr/adr-0002-alpine-functional-vm.md) is the canonical current functional-execution architecture and delivery sequence. One prebuilt Alpine guest on QEMU across Windows/Debian/Ubuntu hosts; native Ollama and PowerShell; no Bubblewrap or guest provisioning at runtime. Embed image and lock in existing single self-extracting PS1. Prior native sandbox plans and guest comparisons are historical/superseded where conflicting; preserve safety, scoring, final gates and historical evidence. Implementation pending; prioritize executable RC1 and physical Windows 10 test.
+
+
 This document preserves long-term product ideas independently of the operational handoff. For the current implementation plan, priorities, and execution status, see [HANDOFF.md](HANDOFF.md) and [V3.8 plan](docs/V3.8-PLAN.md). These exploratory ideas do not change the approved development sequence.
 
 ## Future ideas — alternative inference engines and ternary models
