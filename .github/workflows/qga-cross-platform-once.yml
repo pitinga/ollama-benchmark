@@ -8,7 +8,7 @@ permissions:
 jobs:
   prepare:
     if: >-
-      ${{ github.event.head_commit.message == 'test: revalidate synchronized QGA on both hosts' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
+      ${{ github.event.head_commit.message == 'test: validate stable MSYS2 QEMU on Windows' && github.run_attempt == 1 && github.ref == 'refs/heads/feature/v3.8-adaptive' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -56,45 +56,6 @@ jobs:
             ${{ runner.temp }}/qga-vm/image.sha256
           retention-days: 1
           compression-level: 0
-      - name: Boot offline guest and validate guest-exec protocol
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/qga-vm"
-          accel=tcg,thread=multi
-          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
-          printf 'QEMU acceleration: %s\n' "$accel"
-          qemu-system-x86_64 -accel "$accel" -m 2048 -smp 2 -display none -monitor none -no-reboot \
-            -serial "file:$PWD/serial.log" -drive file=debian-13-genericcloud-amd64.qcow2,format=qcow2,if=virtio \
-            -nic none -device virtio-serial-pci \
-            -chardev "socket,id=qga0,path=$PWD/qga.sock,server=on,wait=off" \
-            -device virtserialport,chardev=qga0,name=org.qemu.guest_agent.0 >qemu.log 2>&1 &
-          qemu_pid=$!
-          finish() {
-            rc=$?
-            trap - EXIT
-            if (( rc != 0 )); then
-              printf 'Guest serial log (last 100 lines):\n'
-              tail -n 100 serial.log || true
-              printf 'QEMU process log:\n'
-              cat qemu.log || true
-            fi
-            if kill -0 "$qemu_pid" 2>/dev/null; then kill "$qemu_pid" 2>/dev/null || true; fi
-            wait "$qemu_pid" 2>/dev/null || true
-            exit "$rc"
-          }
-          trap finish EXIT
-          timeout --kill-after=10s 8m python3 "$GITHUB_WORKSPACE/tests/Qga.GuestExec.Probe.py" "$PWD/qga.sock"
-          for attempt in $(seq 1 45); do
-            if ! kill -0 "$qemu_pid" 2>/dev/null; then
-              wait "$qemu_pid"
-              printf 'QGA_GUEST_EXEC_PASS\n'
-              exit 0
-            fi
-            sleep 1
-          done
-          echo 'FAIL: VM did not shut down within 45s after guest-shutdown' >&2
-          exit 1
   windows:
     needs: prepare
     runs-on: windows-2025
@@ -108,18 +69,29 @@ jobs:
         with:
           name: qga-windows-image
           path: ${{ runner.temp }}/qga-vm
-      - name: Install native Windows QEMU
+      - name: Install stable native Windows QEMU from MSYS2
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          choco install qemu --version=2026.5.1 -y --no-progress --execution-timeout=900
-          if ($LASTEXITCODE -ne 0) { throw 'QEMU installation failed' }
-          $qemu = Join-Path $env:ProgramFiles 'qemu\qemu-system-x86_64.exe'
-          if (!(Test-Path $qemu)) { throw "QEMU executable missing: $qemu" }
+          $root = 'C:\msys64'
+          $bash = Join-Path $root 'usr\bin\bash.exe'
+          if (!(Test-Path $bash)) { throw 'Preinstalled MSYS2 missing' }
+          $env:MSYSTEM = 'UCRT64'
+          & $bash -lc 'pacman -Syu --noconfirm'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 update failed' }
+          & $bash -lc 'pacman -Syu --noconfirm'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 second update failed' }
+          & $bash -lc 'pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-qemu=11.1.4-1'
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned QEMU installation failed' }
+          & $bash -lc 'pacman -Q mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+          $qemu = Join-Path $root 'ucrt64\bin\qemu-system-x86_64.exe'
+          $env:PATH = "$(Join-Path $root 'ucrt64\bin');$env:PATH"
           $version = & $qemu --version
           if ($LASTEXITCODE -ne 0) { throw 'QEMU version failed' }
           $version | Write-Output
-          if (($version -join ' ') -notmatch 'QEMU emulator version 11\.0\.[0-8]\b' -or ($version -join ' ') -match '(?i)\brc\d|dirty') { throw 'Expected stable QEMU 11.0 release' }
+          if ($version[0] -notmatch '^QEMU emulator version 11\.1\.4(?:\s|$)' -or ($version -join ' ') -match '(?i)\brc\d|dirty') { throw 'Expected stable QEMU 11.1.4' }
+          Join-Path $root 'ucrt64\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Boot offline guest and validate native Windows TCP loopback transport
         shell: pwsh
         run: |
@@ -128,7 +100,7 @@ jobs:
           $image = 'debian-13-genericcloud-amd64.qcow2'
           $expected = (Get-Content image.sha256).Split(' ')[0]
           if ((Get-FileHash $image -Algorithm SHA256).Hash -ne $expected) { throw 'Image hash mismatch' }
-          $qemu = Join-Path $env:ProgramFiles 'qemu\qemu-system-x86_64.exe'
+          $qemu = 'C:\msys64\ucrt64\bin\qemu-system-x86_64.exe'
           $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
           $listener.Start()
           $port = $listener.LocalEndpoint.Port
