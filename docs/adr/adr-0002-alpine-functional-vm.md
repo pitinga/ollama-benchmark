@@ -23,3 +23,7 @@ Create fresh disposable QCOW2 overlay per isolated evaluation, immutable verifie
 5. Deliver executable RC1 for physical Windows 10/Ollama test, then Linux physical qualification as available; fix actual blockers, retain existing final acceptance and owner release approval.
 
 No implementation, image build, CI or release performed by this ADR. Exact package inventory, musl compatibility, resource enforcement, package size and physical tests remain open.
+
+## Implementation checkpoint — hosted Alpine Golden Image (2026-12-15 UTC)
+
+Build source, manifest generator and QGA probe are implemented on the V3.8 feature branch. Evidence: [signed, offline image build PASS](https://github.com/pitinga/ollama-benchmark/actions/runs/49527629595) and [Alpine 3.25.0 QGA boot smoke PASS](https://github.com/pitinga/ollama-benchmark/actions/runs/49528975717). QCOW2 SHA256 `0efaef4ca324411f1b3513166df9de896bb6c9d33c02ee2ac7e8ace71c30e762`; image artifact hosted Actions retention one day, not a final release. These proofs cover boot, installed base runtimes, no NIC, nonroot and basic command timeout, not full evaluator safety or every benchmark language. Open critical work: inventory and embed full functional environment, cgroup-equivalent per-test enforcement, QGA transport/transfer integration, bounded single-file PS1 extraction and physical-host checks. The legacy sandbox remains unchanged until equivalent gates pass. The prior ADR statement that *no implementation or CI* existed is superseded by this checkpoint; architecture and final release approval unchanged.
