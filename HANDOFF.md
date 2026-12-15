@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## Alpine build first workflow diagnostic (2026-12-15 UTC)
+
+Run [49526229792](https://github.com/pitinga/ollama-benchmark/actions/runs/49526229792) failed instantly with zero jobs; the first YAML used an unquoted scalar containing `build: add` in the `if` condition. Corrected by YAML double-quoting the full condition and gating the new exact commit message. Build/image proof still pending; failure is definition-level, not image runtime. No release.
+
+
 ## V3.8 — Alpine golden image build pipeline (2026-12-15 UTC)
 
 Owner authorized implementation on the single active feature branch. Added CI-only Alpine 3.25.0 official cloud QCOW2 source with SHA512, GPG signer fingerprint check; offline resolved signed Alpine APK dependencies for QGA, Python, Node, Java and Maven; OpenRC QGA auto-start; non-root benchmark account; compressed QCOW2 and deterministic resolved package manifest. Exact one-shot push gate, 50-minute cap and 1-day unqualified artifact. **This is a first build increment, not yet runtime qualification**: no Alpine guest boot, QGA functional smoke, or cgroup equivalence tested; no self-extracting PS1 integration yet because current packaging/build.py limits files to 16 MiB. Existing Bubblewrap path remains until replacement gates pass; no release or physical test. Skills read: GitHub Actions hardening/efficiency, PowerShell development/security, Superpowers execution/verification, Trail of Bits scoped patch, Engineering Governance implementation plan, Bash defensive patterns, AI evaluation. QGA skill read returned internal tool error. Next: inspect CI result and repair build, boot-test golden image and only then safely integrate the embedded artifact with streaming extraction. No root/main/PR-ready change.
