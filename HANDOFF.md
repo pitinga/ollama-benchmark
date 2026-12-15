@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine golden image build pipeline (2026-12-15 UTC)
+
+Owner authorized implementation on the single active feature branch. Added CI-only Alpine 3.25.0 official cloud QCOW2 source with SHA512, GPG signer fingerprint check; offline resolved signed Alpine APK dependencies for QGA, Python, Node, Java and Maven; OpenRC QGA auto-start; non-root benchmark account; compressed QCOW2 and deterministic resolved package manifest. Exact one-shot push gate, 50-minute cap and 1-day unqualified artifact. **This is a first build increment, not yet runtime qualification**: no Alpine guest boot, QGA functional smoke, or cgroup equivalence tested; no self-extracting PS1 integration yet because current packaging/build.py limits files to 16 MiB. Existing Bubblewrap path remains until replacement gates pass; no release or physical test. Skills read: GitHub Actions hardening/efficiency, PowerShell development/security, Superpowers execution/verification, Trail of Bits scoped patch, Engineering Governance implementation plan, Bash defensive patterns, AI evaluation. QGA skill read returned internal tool error. Next: inspect CI result and repair build, boot-test golden image and only then safely integrate the embedded artifact with streaming extraction. No root/main/PR-ready change.
+
+
 ## V3.8 — accepted Alpine golden-image direction (2026-12-15 UTC)
 
 [ADR-0002](docs/adr/adr-0002-alpine-functional-vm.md) is the canonical current functional-execution architecture and delivery sequence. One prebuilt Alpine guest on QEMU across Windows/Debian/Ubuntu hosts; native Ollama and PowerShell; no Bubblewrap or guest provisioning at runtime. Embed image and lock in existing single self-extracting PS1. Prior native sandbox plans and guest comparisons are historical/superseded where conflicting; preserve safety, scoring, final gates and historical evidence. Implementation pending; prioritize executable RC1 and physical Windows 10 test.
