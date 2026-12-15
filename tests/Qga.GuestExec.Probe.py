@@ -136,6 +136,10 @@ def main():
         assert uid.strip().isdigit() and int(uid.strip()) > 0, f'unexpected user: {uid!r}'
         print('QGA-08 non-root execution PASS', flush=True)
         print('QGA_EXEC_TESTS_PASS', flush=True)
+        if '--sandbox' in sys.argv[2:]:
+            output = agent.exec('/usr/bin/bash', ['/usr/local/bin/Qga.Sandbox.Run.sh'], 0, deadline=150)
+            assert 'NATIVE_LINUX_SMOKE_PASS' in output.splitlines(), 'sandbox marker missing'
+            assert 'DEBIAN_VM_SMOKE_EXIT=0' in output.splitlines(), 'sandbox exit marker missing'
         try:
             agent.call('guest-shutdown', {'mode': 'powerdown'})
         except (ConnectionError, BrokenPipeError, OSError):
