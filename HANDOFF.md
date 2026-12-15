@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## Alpine signed-source gate diagnosis (2026-12-15 UTC)
+
+Run [49526358060](https://github.com/pitinga/ollama-benchmark/actions/runs/49526358060) downloaded official image (94.7 MiB), SHA512 metadata and Alpine key, but stopped before GPG verify with exit 1; old fingerprint comparison required the entire keyring's newline-separated fingerprints to equal a single primary fingerprint, rejecting a valid multi-key/subkey certificate. Change to assert the exact expected fingerprint is *present*, then retain detached-image GPG signature verification. Build/boot unqualified; no safety bypass. New single-push exact gate only.
+
+
 ## Alpine build first workflow diagnostic (2026-12-15 UTC)
 
 Run [49526229792](https://github.com/pitinga/ollama-benchmark/actions/runs/49526229792) failed instantly with zero jobs; the first YAML used an unquoted scalar containing `build: add` in the `if` condition. Corrected by YAML double-quoting the full condition and gating the new exact commit message. Build/image proof still pending; failure is definition-level, not image runtime. No release.
