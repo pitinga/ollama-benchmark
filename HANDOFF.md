@@ -1,5 +1,10 @@
 # Project handoff — Ollama Benchmark
 
+## Alpine offline package install failure (2026-12-15 UTC)
+
+Run [49526567978](https://github.com/pitinga/ollama-benchmark/actions/runs/49526567978) confirms good official Alpine cloud image GPG signature (trusted pinned primary fingerprint), Alpine 3.25 signed repositories resolved QGA 11.1.4-r0, Node26.15.0, Python3.14.11, Java25.0.5.1 and Maven3.10.1; libguestfs inspected the guest and copied offline files. `virt-customize --run-command 'apk add --no-network ...'` failed without usable apk diagnostics; exact root cause unknown. Added verbose libguestfs tracing and explicit guest directory check; no weakening of package integrity or guest offline requirement. New one-shot CI run required before fixing the actual cause. Golden image not produced. 
+
+
 ## Alpine signed-source gate diagnosis (2026-12-15 UTC)
 
 Run [49526358060](https://github.com/pitinga/ollama-benchmark/actions/runs/49526358060) downloaded official image (94.7 MiB), SHA512 metadata and Alpine key, but stopped before GPG verify with exit 1; old fingerprint comparison required the entire keyring's newline-separated fingerprints to equal a single primary fingerprint, rejecting a valid multi-key/subkey certificate. Change to assert the exact expected fingerprint is *present*, then retain detached-image GPG signature verification. Build/boot unqualified; no safety bypass. New single-push exact gate only.
