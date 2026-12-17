@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+import errno
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path('/sys/fs/cgroup')
@@ -21,6 +23,19 @@ def verify(group):
 def verify_result(result):
     if result.returncode or result.stderr or result.stdout != b'{"uid":1001,"fixture":"ok"}\n':
         raise ValueError('unexpected trusted fixture result')
+
+
+def cleanup_group(group, deadline=5.0):
+    (group / 'cgroup.kill').write_text('1')
+    end = time.monotonic() + deadline
+    while True:
+        try:
+            group.rmdir()
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY or time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
 
 
 def main():
@@ -43,13 +58,12 @@ def main():
             os.setuid(UID)
 
         child = subprocess.run(['/usr/bin/python3', '-I', '-c',
-            'import os; print(\'{"uid":%d,"fixture":"ok"}\' % os.getuid())'], 
+            'import os; print(\'{"uid":%d,"fixture":"ok"}\' % os.getuid())'],
             env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.DEVNULL,
             capture_output=True, timeout=5, preexec_fn=enter)
         verify_result(child)
     finally:
-        (group / 'cgroup.kill').write_text('1')
-        group.rmdir()
+        cleanup_group(group)
     print(json.dumps({'status': 'PASS', 'scope': 'guest-positive-control-only'}))
 
 
