@@ -18,9 +18,10 @@ class ManifestTests(unittest.TestCase):
         self.image_path = self.output / "alpine-benchmark-amd64.qcow2"
         self.image_path.write_bytes(b"\x00" * 1024)
 
-        # Create apk-lock.txt with valid packages
+        # Create apk-lock.txt with valid packages (manifest.py requires >= 11)
         packages = ["qemu-guest-agent", "qemu-guest-agent-openrc", "python3",
-                    "nodejs", "bash", "git", "coreutils", "util-linux", "shadow"]
+                    "nodejs", "bash", "git", "coreutils", "util-linux", "shadow",
+                    "curl", "gnupg", "openssl"]
         (self.output / "apk-lock.txt").write_text("\n".join(packages) + "\n")
 
     def tearDown(self):
@@ -63,20 +64,20 @@ class ManifestTests(unittest.TestCase):
 
     def test_manifest_validates_source_sha512(self):
         """Verify manifest.py rejects invalid SHA512."""
-        with self.assertRaises(SystemExit):
-            subprocess.run(
-                [sys.executable, "packaging/alpine/manifest.py",
-                 str(self.output),
-                 "https://example.com/image.qcow2",
-                 "invalid_sha512",
-                 "--java-image-index", "sha256:abc",
-                 "--java-image-amd64", "sha256:def",
-                 "--maven-url", "https://example.com/maven.tar.gz",
-                 "--maven-sha512", "a" * 128],
-                cwd=Path(__file__).resolve().parent.parent,
-                check=False,
-                capture_output=True,
-            )
+        result = subprocess.run(
+            [sys.executable, "packaging/alpine/manifest.py",
+             str(self.output),
+             "https://example.com/image.qcow2",
+             "invalid_sha512",
+             "--java-image-index", "sha256:abc",
+             "--java-image-amd64", "sha256:def",
+             "--maven-url", "https://example.com/maven.tar.gz",
+             "--maven-sha512", "a" * 128],
+            cwd=Path(__file__).resolve().parent.parent,
+            check=False,
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
 
     def test_manifest_rejects_duplicate_packages(self):
         """Verify manifest.py rejects duplicate package names in apk-lock.txt."""
