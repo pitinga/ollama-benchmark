@@ -1,5 +1,21 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine 3.25 APK drift fix and positive control rerun (2026-12-18 UTC)
+
+Owner authorized fixing the Alpine 3.25 APK drift blocker on `feature/v3.8-adaptive` (PR #3 remains draft; no merge or release). Changes in this atomic commit:
+- `packaging/alpine/build.sh`: require `virt-cat` and `virt-resize`; extract `/lib/apk/db/installed` from the GPG- and SHA512-verified base QCOW2 into a temp file via `virt-cat`, parse non-virtual installed package names (filtering virtual `.`-prefixed, `virtual meta package`, and non-positive `S:` archive-size stanzas, with strict package-name regex validation), and pass both target packages and base packages into the signed `alpine:3.25` `apk fetch --recursive` snapshot (preserving `--no-network`, no `--allow-untrusted`, and all signature/hash checks).
+- `.github/workflows/alpine-cgroup-fixture-once.yml`: update the exact one-shot commit gate to `fix: include base image APKs in offline Alpine snapshot`.
+
+Local validation: `bash -n packaging/alpine/build.sh`, LF line-ending check on `packaging/alpine/build.sh`, `py_compile` on `packaging/alpine/*.py`, `unittest discover -s packaging/alpine -p "test_cgroup_probe.py" -v` (4/4), synthetic `/lib/apk/db/installed` parser check, and `git diff --check`. `shellcheck`, PyYAML parse (`yaml` module unavailable), Docker `apk fetch`, libguestfs/QEMU image build, and guest cgroup execution NOT RUN locally; pending hosted CI.
+
+Skills consulted (per `AGENTS.md`):
+- PowerShell (`powershell-skills`): no `.ps1` files changed.
+- Bash (`bash-skills`): defensive `set -euo pipefail`, temp file instead of process substitution for `virt-cat`, strict quoting, `virt-cat`/`virt-resize` tool checks, regex validation of package names, `bash -n` passed (`shellcheck` NOT RUN locally).
+- Engineering Governance (`engineering-governance-skills`): atomic commit, `HANDOFF.md` checkpoint, exact one-shot CI gate, draft PR #3 untouched, no merge/release.
+- AI Evaluation (`ai-evaluation-skills`): guest positive-control scope only; no negative enforcement, scoring, or release claim.
+
+Next action: inspect hosted one-shot CI run logs/warnings, record verified evidence in `HANDOFF.md`, and remove temporary `.github/workflows/alpine-cgroup-fixture-once.yml`.
+
 ## V3.8 — Alpine cgroup positive control blocked by Alpine 3.25 APK drift (2026-12-18 UTC)
 
 Source commit `726174cd50c19ce3038e9bf5329dc7dca2cd60b2` on `feature/v3.8-adaptive` (PR #3 remains draft). [Run 49939650051](https://github.com/pitinga/ollama-benchmark/actions/runs/49939650051), job `153924043456`, completed `failure` in 3m06s.

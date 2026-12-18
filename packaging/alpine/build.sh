@@ -6,7 +6,7 @@ test "$#" -eq 1
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 dest=$(realpath -m -- "$1")
 test "$dest" != / && test "$dest" != "$script_dir"
-for tool in curl docker qemu-img virt-customize sha512sum sha256sum gpg timeout python3; do command -v "$tool" >/dev/null || { echo "Missing: $tool" >&2; exit 1; }; done
+for tool in curl docker qemu-img virt-cat virt-resize virt-customize sha512sum sha256sum gpg timeout python3; do command -v "$tool" >/dev/null || { echo "Missing: $tool" >&2; exit 1; }; done
 mkdir -p "$dest"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -20,13 +20,45 @@ gpg --homedir "$tmp/gnupg" --batch --with-colons --fingerprint | awk -F: '$1=="f
 gpg --homedir "$tmp/gnupg" --batch --verify "$tmp/source.asc" "$tmp/source"
 sha512=$(awk '{print $1}' "$tmp/source.sha512")
 test "$sha512" = "$(sha512sum "$tmp/source" | awk '{print $1}')"
+sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 5m virt-cat -a "$tmp/source" /lib/apk/db/installed > "$tmp/base-installed.db"
+test -s "$tmp/base-installed.db"
+python3 - "$tmp/base-installed.db" "$tmp/base-packages.txt" <<'PY'
+import pathlib
+import re
+import sys
+
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict")
+pkgs = set()
+for stanza in re.split(r"\r?\n\s*\r?\n", raw.strip()):
+    name = desc = size = ""
+    for line in stanza.splitlines():
+        if line.startswith("P:"):
+            name = line[2:].strip()
+        elif line.startswith("T:"):
+            desc = line[2:].strip()
+        elif line.startswith("S:"):
+            size = line[2:].strip()
+    # Skip virtual packages (leading '.', 'virtual meta package', or missing/zero archive size S:)
+    if not name or name.startswith(".") or desc == "virtual meta package" or not size.isdigit() or int(size) <= 0:
+        continue
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
+        raise SystemExit(f"Invalid APK package name in base image: {name!r}")
+    pkgs.add(name)
+if not pkgs:
+    raise SystemExit("No non-virtual installed packages found in base image")
+pathlib.Path(sys.argv[2]).write_text("\n".join(sorted(pkgs)) + "\n", encoding="utf-8")
+PY
+test -s "$tmp/base-packages.txt"
+mapfile -t base_pkgs < "$tmp/base-packages.txt"
+test "${#base_pkgs[@]}" -gt 0
+target_pkgs=(qemu-guest-agent qemu-guest-agent-openrc python3 nodejs npm openjdk25-jdk maven bash git coreutils util-linux shadow)
 mkdir -p "$tmp/packages"
 docker run --rm --platform linux/amd64 -v "$tmp/packages:/packages" alpine:3.25 sh -ec '
   apk update
-  apk fetch --recursive --output /packages qemu-guest-agent qemu-guest-agent-openrc python3 nodejs npm openjdk25-jdk maven bash git coreutils util-linux shadow
+  apk fetch --recursive --output /packages "$@"
   test "$(find /packages -name "*.apk" | wc -l)" -gt 10
   chmod -R a+rX /packages
-'
+' _ "${target_pkgs[@]}" "${base_pkgs[@]}"
 qemu-img create -f qcow2 "$tmp/working.qcow2" 4G
 # qemu-img resize changes only the virtual disk; Alpine root EXT4 is /dev/sda3.
 # virt-resize expands both partition and filesystem before injecting offline APKs.
