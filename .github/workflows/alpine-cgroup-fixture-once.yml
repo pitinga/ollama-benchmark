@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   fixture:
-    if: "github.event.head_commit.message == 'fix: accept Alpine 3.25.x in QGA probe and rerun cgroup control' && github.run_attempt == 1"
+    if: "github.event.head_commit.message == 'fix: enable OpenRC unified cgroup v2 and add PREPARE diagnostics' && github.run_attempt == 1"
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     steps:

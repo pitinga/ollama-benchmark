@@ -5,9 +5,9 @@ import probe
 PREPARE = (
     'set -eu; test -f /sys/fs/cgroup/cgroup.controllers; '
     'for c in cpu memory pids; do grep -qw "$c" /sys/fs/cgroup/cgroup.controllers; done; '
-    'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control; '
+    'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control 2>&1; '
     'mkdir -p /sys/fs/cgroup/ollama-fixture; '
-    'echo "+cpu +memory +pids" > /sys/fs/cgroup/ollama-fixture/cgroup.subtree_control'
+    'echo "+cpu +memory +pids" > /sys/fs/cgroup/ollama-fixture/cgroup.subtree_control 2>&1'
 )
 EXPECTED = '{"status": "PASS", "scope": "guest-positive-control-only"}\n'
 

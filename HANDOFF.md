@@ -1,5 +1,22 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine cgroup v2 enablement and PREPARE diagnostics (2026-12-18 UTC)
+
+Owner authorized fixing the guest cgroup v2 blocker on `feature/v3.8-adaptive` (PR #3 remains draft; no merge or release). Changes in this atomic commit:
+- `packaging/alpine/build.sh`: add `rc-update add cgroups sysinit` and `printf 'rc_cgroup_mode="unified"\n' > /etc/rc.conf` to enable OpenRC unified cgroup v2 in the Alpine golden image.
+- `packaging/alpine/probe_with_fixture.py`: add stderr capture (`2>&1`) to `PREPARE` cgroup commands for failure diagnostics.
+- `.github/workflows/alpine-cgroup-fixture-once.yml`: update the exact one-shot commit gate to `fix: enable OpenRC unified cgroup v2 and add PREPARE diagnostics`.
+
+Local validation: `bash -n packaging/alpine/build.sh`, `py_compile` on `packaging/alpine/probe_with_fixture.py`, `git diff --check`. `shellcheck`, Docker `apk fetch`, libguestfs/QEMU image build, and guest cgroup execution NOT RUN locally; pending hosted CI.
+
+Skills consulted (per `AGENTS.md`):
+- PowerShell (`powershell-skills`): no `.ps1` files changed.
+- Bash (`bash-skills`): defensive `set -euo pipefail`, strict quoting, `bash -n` passed (`shellcheck` NOT RUN locally).
+- Engineering Governance (`engineering-governance-skills`): atomic commit, `HANDOFF.md` checkpoint, exact one-shot CI gate, draft PR #3 untouched, no merge/release.
+- AI Evaluation (`ai-evaluation-skills`): guest positive-control scope only; no negative enforcement, scoring, or release claim.
+
+Next action: push to `feature/v3.8-adaptive`, inspect hosted one-shot CI run logs, record verified evidence in `HANDOFF.md`, and remove temporary `.github/workflows/alpine-cgroup-fixture-once.yml`.
+
 ## V3.8 — Alpine cgroup positive control blocked by guest cgroup v2 setup (2026-12-18 UTC)
 
 Source commit `4686b53` on `feature/v3.8-adaptive` (PR #3 remains draft). [Run 50303862404](https://github.com/pitinga/ollama-benchmark/actions/runs/50303862404), job `155164450748`, completed `failure` in 5m30s.
