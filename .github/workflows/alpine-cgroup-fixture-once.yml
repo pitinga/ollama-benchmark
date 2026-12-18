@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  build-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     if: |
@@ -23,6 +23,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Bash syntax validation
+        run: |
+          bash -n packaging/alpine/build.sh
+          echo "BASH_SYNTAX_PASS"
+
+      - name: Python syntax validation
+        run: |
+          python3 -m py_compile packaging/alpine/manifest.py packaging/alpine/probe.py packaging/alpine/cgroup_probe.py packaging/alpine/test_manifest.py packaging/alpine/test_cgroup_probe.py packaging/alpine/probe_with_fixture.py
+          echo "PYTHON_SYNTAX_PASS"
+
+      - name: Unit tests for manifest.py and cgroup_probe.py
+        run: |
+          python3 -m unittest discover -s packaging/alpine -p 'test_*.py' -v
 
       - name: Install build dependencies
         run: |
@@ -66,7 +80,11 @@ jobs:
         run: |
           python3 packaging/alpine/manifest.py alpine-output \
             "https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2" \
-            "sha512:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89"
+            "sha512:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89" \
+            --java-image-index "sha256:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89" \
+            --java-image-amd64 "sha256:7029e62575e8abb072b5d68092bddf5544cbdb22691ad2a7c0a9390e3d58bcf9" \
+            --maven-url "https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz" \
+            --maven-sha512 "8af2fcc48ee6b8f8fc0b21054226e14404b88500df6483cdeb3ae603408f6de27b1397ac591a9fb0d98fee64f4f624fee1383efd25b8998786cda1598fb9ea39"
 
       - name: Upload diagnostics artifact
         uses: actions/upload-artifact@v4
