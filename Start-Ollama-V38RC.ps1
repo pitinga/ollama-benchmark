@@ -9,7 +9,7 @@ $ProgressPreference='SilentlyContinue'
 $pinned=@(@($CatalogPath,$CatalogSha256,$ReviewPath,$ReviewSha256)|Where-Object {$_}).Count
 if($pinned -notin @(0,4) -or ($pinned -and $CheckOnly)){throw 'RC: supply all four pinned input parameters only for execution.'}
 $queueInputs=if($pinned){@{CatalogPath=$CatalogPath;CatalogSha256=$CatalogSha256;ReviewPath=$ReviewPath;ReviewSha256=$ReviewSha256}}else{@{Discover=$true}}
-if (!$IsWindows -or $PSVersionTable.PSVersion.ToString() -cnotin @('7.6.10','7.7.0')){throw 'RC requires Windows and PowerShell 7.6.10 (LTS) or the previously tested 7.7.0.'}
+if (!$IsWindows -or $PSVersionTable.PSVersion.Major -ne 7 -or $PSVersionTable.PSVersion.Minor -lt 6){throw 'RC requires Windows and PowerShell 7.6 or later.'}
 if (!$OllamaExecutable){
     $command=Get-Command ollama.exe -CommandType Application -All -ErrorAction Stop|Where-Object {[IO.File]::Exists($_.Source)}|Select-Object -First 1
     if (!$command){throw 'RC requires pre-installed Ollama 0.40.21.'}
