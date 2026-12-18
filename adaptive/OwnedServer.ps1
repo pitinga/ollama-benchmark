@@ -464,7 +464,17 @@ function Start-AdaptiveOwnedServer {
     for($attempt=1;$attempt -le 2;$attempt++){
         try {return (Start-AdaptiveOwnedServerAttempt $BenchmarkRoot $ManifestDigest $ProtectedModelsDirectory $OllamaExecutable $DeadlineUtc -Cache $Cache -Port $Port -FreeBytes $FreeBytes -ExternalDraftPair $ExternalDraftPair -CpuOnly:$CpuOnly @observerArgs)}
         catch {
-            if ($attempt -eq 2 -or $_.Exception.Message -cnotin @('SERVER: child startup failed.','SERVER: listener startup failed.','SERVER: private port taken during startup.','HTTP_TIMEOUT: bounded request timed out.') -or
+            $retryableMessages = @(
+                'SERVER: child startup failed.',
+                'SERVER: listener startup failed.',
+                'SERVER: private port taken during startup.',
+                'HTTP_TIMEOUT: bounded request timed out.',
+                'SERVER: child job membership mismatch.',
+                'SERVER: private port still occupied'
+            )
+            $exceptionMessage = $_.Exception.Message
+            $isRetryable = $retryableMessages | Where-Object { $exceptionMessage -like "*$_" }
+            if ($attempt -eq 2 -or -not $isRetryable -or
                 $DeadlineUtc -le [datetime]::UtcNow.AddSeconds(90) -or [long](& $FreeBytes) -lt (Get-AdaptivePolicy).ReserveRamBytes -or
                 !(Test-AdaptivePrivatePilotOffline $BenchmarkRoot $Port -IgnorePreferredListener)){throw}
             Write-Warning "[SERVER] Startup attempt $attempt failed after verified cleanup; retrying once."
