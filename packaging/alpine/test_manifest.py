@@ -18,10 +18,12 @@ class ManifestTests(unittest.TestCase):
         self.image_path = self.output / "alpine-benchmark-amd64.qcow2"
         self.image_path.write_bytes(b"\x00" * 1024)
 
-        # Create apk-lock.txt with valid packages (manifest.py requires >= 11)
-        packages = ["qemu-guest-agent", "qemu-guest-agent-openrc", "python3",
-                    "nodejs", "bash", "git", "coreutils", "util-linux", "shadow",
-                    "curl", "gnupg", "openssl"]
+        # Create apk-lock.txt with valid .apk package names (manifest.py requires >= 11)
+        packages = ["qemu-guest-agent-1.2.3-r4.apk", "qemu-guest-agent-openrc-1.2.3-r4.apk",
+                    "python3-3.11.4-r0.apk", "nodejs-20.11.1-r0.apk", "bash-5.2.21-r0.apk",
+                    "git-2.45.2-r0.apk", "coreutils-9.4-r0.apk", "util-linux-2.39.2-r0.apk",
+                    "shadow-4.14.0-r2.apk", "curl-8.5.0-r0.apk", "gnupg-2.4.3-r0.apk",
+                    "openssl-3.1.4-r0.apk"]
         (self.output / "apk-lock.txt").write_text("\n".join(packages) + "\n")
 
     def tearDown(self):
@@ -82,7 +84,7 @@ class ManifestTests(unittest.TestCase):
     def test_manifest_rejects_duplicate_packages(self):
         """Verify manifest.py rejects duplicate package names in apk-lock.txt."""
         (self.output / "apk-lock.txt").write_text(
-            "qemu-guest-agent\nqemu-guest-agent\npython3\n"
+            "qemu-guest-agent-1.2.3-r4.apk\nqemu-guest-agent-1.2.3-r4.apk\npython3-3.11.4-r0.apk\n"
         )
         result = subprocess.run(
             [sys.executable, "packaging/alpine/manifest.py",
