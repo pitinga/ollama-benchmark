@@ -1,5 +1,15 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine cgroup positive control blocked by Alpine 3.25 APK drift (2026-12-18 UTC)
+
+Source commit `726174cd50c19ce3038e9bf5329dc7dca2cd60b2` on `feature/v3.8-adaptive` (PR #3 remains draft). [Run 49939650051](https://github.com/pitinga/ollama-benchmark/actions/runs/49939650051), job `153924043456`, completed `failure` in 3m06s.
+
+**Verified evidence:** `Local fixture unit checks` (4/4 tests) and `Install QEMU and image build dependencies` PASSED; `actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9` (`v7.0.2`) ran with zero Node 20 deprecation warnings.
+
+**Blocker (`Build golden Alpine image offline`):** `virt-customize` offline `apk add --no-network /opt/benchmark-apks/packages/*.apk` exited 1 with `busybox-1.38.0-r10: breaks: busybox-suid-1.38.0-r9[busybox=1.38.0-r9]`. Between 2026-12-15 and 2026-12-17, mutable Alpine `v3.25/main` upgraded `busybox` (`r9 -> r10`), while pinned cloud image `alpine-3.25.0-x86_64-tiny-r0.qcow2` still has `busybox-suid-1.38.0-r9` installed. Because `packaging/alpine/build.sh` resolves `apk fetch --recursive` in `alpine:3.25` without the base image's already-installed packages, `busybox-1.38.0-r10` was fetched without `busybox-suid-1.38.0-r10`. Guest boot and cgroup positive control were not reached; no image artifact was produced.
+
+**Remaining work / next action:** Upon owner authorization, update `packaging/alpine/build.sh` to extract non-virtual installed package names from the verified base QCOW2 `/lib/apk/db/installed` via `virt-cat` and include them in the same signed `apk fetch --recursive` snapshot (preserving `--no-network`, no `--allow-untrusted`, and no security weakening), update the one-shot commit gate in `.github/workflows/alpine-cgroup-fixture-once.yml`, re-run the Alpine cgroup positive control, and remove the temporary workflow after collecting evidence. Documentation-only checkpoint commit; no code changes, CI run, merge, or release.
+
 ## V3.8 — Alpine cgroup positive control fix and rerun (2026-12-17 UTC)
 
 Prior commit `1fdefdb61440d351381ab5aaabb5acef7944310e`, [run 49915980809](https://github.com/pitinga/ollama-benchmark/actions/runs/49915980809), failed immediately in `Local fixture unit checks` before QEMU installation or Alpine image build: `packaging/alpine/test_cgroup_probe.py` invoked relative `'cgroup_probe.py'` while `unittest discover -s packaging/alpine` runs from the repository root (`FileNotFoundError`). Log inspection also showed a Node 20 deprecation warning from `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` (`v4.6.2`).
