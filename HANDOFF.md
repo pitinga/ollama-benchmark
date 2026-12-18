@@ -1,5 +1,23 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine 3.25.x QGA probe update and cgroup positive control rerun (2026-12-18 UTC)
+
+Prior commit `dd766a5` on `feature/v3.8-adaptive` ([Run 50302755962](https://github.com/pitinga/ollama-benchmark/actions/runs/50302755962), job `155160662921`) passed `Local fixture unit checks`, `Install QEMU and image build dependencies`, `Build golden Alpine image offline`, and `Verify image identity` (confirming the Alpine 3.25 APK drift fix), and passed `QGA-02 guest-ping` and `QGA-03 guest-info (11.1.4)`. `Boot disposable guest and run fixed fixture through QGA` failed at `packaging/alpine/probe.py:125` because the signed `v3.25` APK snapshot upgraded `alpine-release` so `/etc/os-release` reported `VERSION_ID=3.25.1` instead of `3.25.0`.
+
+Changes in this atomic commit:
+- `packaging/alpine/probe.py`: accept any Alpine `3.25.x` (`ID=alpine` and `VERSION_ID=3.25.*` in `/etc/os-release`).
+- `.github/workflows/alpine-cgroup-fixture-once.yml`: update the exact one-shot commit gate to `fix: accept Alpine 3.25.x in QGA probe and rerun cgroup control`.
+
+Local validation: `py_compile`, `unittest discover -s packaging/alpine -p "test_cgroup_probe.py" -v` (4/4), `bash -n packaging/alpine/build.sh`, and `git diff --check`. `shellcheck` and hosted QEMU boot/cgroup execution NOT RUN locally; pending hosted CI.
+
+Skills consulted (per `AGENTS.md`):
+- PowerShell (`powershell-skills`): no `.ps1` files changed.
+- Bash (`bash-skills`): `build.sh` unchanged; `bash -n` verified (`shellcheck` NOT RUN locally).
+- Engineering Governance (`engineering-governance-skills`): atomic commit, `HANDOFF.md` checkpoint, exact one-shot CI gate, draft PR #3 untouched, no merge/release.
+- AI Evaluation (`ai-evaluation-skills`): guest positive-control scope only; no negative enforcement, scoring, or release claim.
+
+Next action: inspect hosted one-shot CI run logs, record verified evidence in `HANDOFF.md`, and remove temporary `.github/workflows/alpine-cgroup-fixture-once.yml`.
+
 ## V3.8 — Alpine 3.25 APK drift fix and positive control rerun (2026-12-18 UTC)
 
 Owner authorized fixing the Alpine 3.25 APK drift blocker on `feature/v3.8-adaptive` (PR #3 remains draft; no merge or release). Changes in this atomic commit:

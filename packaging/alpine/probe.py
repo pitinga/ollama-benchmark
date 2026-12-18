@@ -122,8 +122,11 @@ def main():
         assert required <= enabled, f'QGA required commands unavailable: {required - enabled}'
         print(f'QGA-03 guest-info PASS (version={info["version"]})', flush=True)
         release = agent.exec('/bin/cat', ['/etc/os-release'], 0)
-        assert 'ID=alpine\n' in release and 'VERSION_ID=3.25.0' in release, 'not Alpine 3.25.0' 
-        print('QGA-01 Alpine 3.25.0 PASS', flush=True)
+        release_lines = release.splitlines()
+        assert 'ID=alpine' in release_lines and any(
+            line.startswith('VERSION_ID=3.25.') for line in release_lines
+        ), f'not Alpine 3.25.x: {release!r}'
+        print('QGA-01 Alpine 3.25.x PASS', flush=True)
         kernel = agent.exec('/bin/uname', ['-r'], 0)
         assert kernel.strip()
         print('QGA-04 uname PASS', flush=True)
