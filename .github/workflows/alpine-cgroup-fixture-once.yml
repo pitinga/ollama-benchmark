@@ -43,16 +43,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             qemu-system-x86 \
+            qemu-utils \
             libguestfs-tools \
             curl \
             gnupg \
-            sha256sum \
-            sha512sum \
-            timeout \
-            python3 \
-            qemu-img \
-            virt-resize \
-            virt-customize
+            python3
 
       - name: Set up QEMU and libguestfs
         run: |
