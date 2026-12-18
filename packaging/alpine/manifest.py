@@ -16,6 +16,10 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("source_url")
     parser.add_argument("source_sha512")
+    parser.add_argument("--java-image-index", type=str, default="")
+    parser.add_argument("--java-image-amd64", type=str, default="")
+    parser.add_argument("--maven-url", type=str, default="")
+    parser.add_argument("--maven-sha512", type=str, default="")
     args = parser.parse_args()
     image = args.output / "alpine-benchmark-amd64.qcow2"
     packages = (args.output / "apk-lock.txt").read_text().splitlines()
@@ -35,6 +39,13 @@ def main():
         "guest_network": "disabled",
         "guest_provisioning": "build-only",
         "status": "built-unqualified",
+        "runtimes": {
+            "java": {"image": "eclipse-temurin:25-jre-alpine",
+                     "index_digest": args.java_image_index,
+                     "amd64_digest": args.java_image_amd64},
+            "maven": {"url": args.maven_url,
+                      "sha512": args.maven_sha512}
+        },
     }
     (args.output / "Dependencies.lock.json").write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n")

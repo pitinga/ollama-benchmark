@@ -20,6 +20,20 @@ gpg --homedir "$tmp/gnupg" --batch --with-colons --fingerprint | awk -F: '$1=="f
 gpg --homedir "$tmp/gnupg" --batch --verify "$tmp/source.asc" "$tmp/source"
 sha512=$(awk '{print $1}' "$tmp/source.sha512")
 test "$sha512" = "$(sha512sum "$tmp/source" | awk '{print $1}')"
+
+# Eclipse Temurin 25 JRE (OCI digest; replaces openjdk25-jdk APK)
+TEMURIN="eclipse-temurin@sha256:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89"
+docker pull --platform linux/amd64 "$TEMURIN"
+cid=$(docker create --platform linux/amd64 "$TEMURIN")
+docker cp "$cid":/opt/java/openjdk "$tmp/jre-openjdk"
+docker rm "$cid"
+
+# Apache Maven 3.10.1 (upstream tarball, SHA512-verified)
+curl --fail --location --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz -o "$tmp/maven.tar.gz"
+curl --fail --location --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz.sha512 -o "$tmp/maven.sha512"
+sha512sum -c "$tmp/maven.sha512" -S "$tmp/maven.tar.gz"
+tar -xzf "$tmp/maven.tar.gz" -C "$tmp"
+mv "$tmp/apache-maven-3.10.1" "$tmp/maven"
 sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 5m virt-cat -a "$tmp/source" /lib/apk/db/installed > "$tmp/base-installed.db"
 test -s "$tmp/base-installed.db"
 python3 - "$tmp/base-installed.db" "$tmp/base-packages.txt" <<'PY'
@@ -51,7 +65,7 @@ PY
 test -s "$tmp/base-packages.txt"
 mapfile -t base_pkgs < "$tmp/base-packages.txt"
 test "${#base_pkgs[@]}" -gt 0
-target_pkgs=(qemu-guest-agent qemu-guest-agent-openrc python3 nodejs npm openjdk25-jdk maven bash git coreutils util-linux shadow)
+target_pkgs=(qemu-guest-agent qemu-guest-agent-openrc python3 nodejs bash git coreutils util-linux shadow)
 mkdir -p "$tmp/packages"
 docker run --rm --platform linux/amd64 -v "$tmp/packages:/packages" alpine:3.25 sh -ec '
   apk update
@@ -63,7 +77,7 @@ qemu-img create -f qcow2 "$tmp/working.qcow2" 4G
 # qemu-img resize changes only the virtual disk; Alpine root EXT4 is /dev/sda3.
 # virt-resize expands both partition and filesystem before injecting offline APKs.
 sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 10m virt-resize --expand /dev/sda3 "$tmp/source" "$tmp/working.qcow2"
-sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 15m virt-customize -v --no-network -a "$tmp/working.qcow2" --mkdir /opt/benchmark-apks --copy-in "$tmp/packages:/opt/benchmark-apks" --run-command 'test -n "$(find /opt/benchmark-apks/packages -maxdepth 1 -name "*.apk" -print -quit)" && apk -vv add --no-network /opt/benchmark-apks/packages/*.apk' --run-command 'rc-update add qemu-guest-agent default' --run-command 'rc-update add cgroups sysinit' --run-command 'printf "rc_cgroup_mode=\"unified\"\n" > /etc/rc.conf' --run-command 'id benchmark >/dev/null 2>&1 || adduser -D -s /bin/sh benchmark' --run-command 'apk info -e qemu-guest-agent qemu-guest-agent-openrc python3 nodejs npm openjdk25-jdk maven bash git coreutils util-linux shadow' --delete /opt/benchmark-apks/packages
+sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 15m virt-customize -v --no-network -a "$tmp/working.qcow2" --mkdir /opt/benchmark-apks --copy-in "$tmp/jre-openjdk:/opt" --copy-in "$tmp/maven:/usr/share" --run-command 'ln -sf /opt/java/bin/java /usr/bin/java' --run-command 'ln -sf /usr/share/maven/bin/mvn /usr/bin/mvn' --run-command 'test -n "$(find /opt/benchmark-apks/packages -maxdepth 1 -name "*.apk" -print -quit)" && apk -vv add --no-network /opt/benchmark-apks/packages/*.apk' --run-command 'rc-update add qemu-guest-agent default' --run-command 'rc-update add cgroups sysinit' --run-command 'printf "rc_cgroup_mode=\"unified\"\n" > /etc/rc.conf' --run-command 'id benchmark >/dev/null 2>&1 || adduser -D -s /bin/sh benchmark' --run-command 'apk info -e qemu-guest-agent qemu-guest-agent-openrc python3 nodejs bash git coreutils util-linux shadow' --delete /opt/benchmark-apks/packages
 sudo -n chown "$(id -u):$(id -g)" "$tmp/working.qcow2"
 qemu-img check "$tmp/working.qcow2"
 image="$dest/alpine-benchmark-amd64.qcow2"
