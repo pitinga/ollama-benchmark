@@ -1,5 +1,23 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine cgroup positive control PASS (2026-12-18 UTC)
+
+Source commit `f354611` on `feature/v3.8-adaptive` (PR #3 remains draft; no merge or release). One-shot workflow [run 50312941833](https://github.com/pitinga/ollama-benchmark/actions/runs/50312941833), job `fixture`, completed `success` in 7m30s.
+
+**Verified PASS evidence:** `Local fixture unit checks` (4/4), `Install QEMU and image build dependencies`, `Build golden Alpine image offline` (`ALPINE_IMAGE_MANIFEST_PASS`, `ALPINE_GOLDEN_IMAGE_BUILD_PASS`), `Verify image identity`; guest probes QGA-01 (`Alpine 3.25.x`), QGA-02 (`guest-ping`), QGA-03 (`guest-info` QGA `11.1.4`), QGA-04 (`uname`), QGA-05/06 (exit code and separate stdout/stderr), QGA-07 (guest process timeout), QGA-08 (non-root UID `1001`); markers `QGA_EXEC_TESTS_PASS` and `ALPINE_GUEST_TOOLS_AND_ISOLATED_NIC_PASS`. **Cgroup positive control:** unified cgroup v2 confirmed mounted in the guest (`/sys/fs/cgroup/cgroup.controllers` present with `cpu memory pids` enabled via `cgroup.subtree_control`); delegated `ollama-fixture` group created; `probe_with_fixture.py` verified readback `memory.max=134217728`, `memory.swap.max=0`, `pids.max=32`, `cpu.max=100000 100000`, executed the trusted fixture as UID 1001 inside the group (exit 0, `{"uid":1001,"fixture":"ok"}`), bounded `EBUSY` cleanup; markers `ALPINE_CGROUP_POSITIVE_PASS` and `ALPINE_CGROUP_POSITIVE_CONTROL_PASS`. Diagnostics artifact `alpine-cgroup-positive-diagnostics` id 17233103534 (11194 bytes).
+
+**Warnings reviewed (per policy):** QEMU `-no-hpet` deprecation (migrate to `-machine hpet=off` in a future probe update), GPG "key is not certified with a trusted signature" (expected pinned-fingerprint verification, not web-of-trust), `virt-customize` random-seed warning, guest kernel SRSO advisory, offline apk cache `APKINDEX` warnings, Git default-branch hint. No blocking or security-relevant finding; nothing suppressed.
+
+**Scope:** guest positive control only. Per-evaluation cgroup CPU/memory/pid/swap enforcement, guest code/input transfer and isolated output validation, real functional SWE cases, Windows/physical-host proof, and self-extracting PS1 integration remain open (see ADR-0002 acceptance boundary below). Temporary `.github/workflows/alpine-cgroup-fixture-once.yml` removed in this commit after verified evidence; workflow reproducible from `f354611`. No merge/release.
+
+Skills consulted (per `AGENTS.md`):
+- PowerShell (`powershell-skills`): no `.ps1` files changed.
+- Bash (`bash-skills`): no shell scripts changed; workflow removal only.
+- Engineering Governance (`engineering-governance-skills`): verified-evidence checkpoint, temporary workflow removal after evidence, draft PR #3 untouched, no merge/release.
+- AI Evaluation (`ai-evaluation-skills`): guest positive-control scope only; no negative enforcement, scoring, or release claim.
+
+Next action: per ADR-0002 — full functional dependency/tool inventory audit, isolate the cgroup-equivalent executor, resolve the single-file self-extraction strategy for the ~576MB QCOW2 artifact, then integrated Windows/Linux and physical tests.
+
 ## V3.8 — Alpine cgroup v2 enablement and PREPARE diagnostics (2026-12-18 UTC)
 
 Owner authorized fixing the guest cgroup v2 blocker on `feature/v3.8-adaptive` (PR #3 remains draft; no merge or release). Changes in this atomic commit:
