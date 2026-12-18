@@ -31,7 +31,7 @@ docker rm "$cid"
 # Apache Maven 3.10.1 (upstream tarball, SHA512-verified)
 curl --fail --location --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz -o "$tmp/maven.tar.gz"
 curl --fail --location --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz.sha512 -o "$tmp/maven.sha512"
-sha512sum -c "$tmp/maven.sha512" -S "$tmp/maven.tar.gz"
+sha512sum -c "$tmp/maven.sha512"
 tar -xzf "$tmp/maven.tar.gz" -C "$tmp"
 mv "$tmp/apache-maven-3.10.1" "$tmp/maven"
 sudo -n env LIBGUESTFS_BACKEND=direct timeout --kill-after=10s 5m virt-cat -a "$tmp/source" /lib/apk/db/installed > "$tmp/base-installed.db"
