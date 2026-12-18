@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param([switch]$ExtractOnly,[switch]$CheckOnly,[switch]$PrepareOnly,[switch]$WithFunctional,
     [string]$OllamaExecutable,[string]$Python,[ValidateRange(0.1,12)][double]$Hours=12,
-    [string]$CatalogPath,[string]$CatalogSha256,[string]$ReviewPath,[string]$ReviewSha256)
+    [string]$CatalogPath,[string]$CatalogSha256,[string]$ReviewPath,[string]$ReviewSha256,
+    [string]$AlpineImageTag,[string]$AlpineImageSha256)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference=$false
@@ -196,7 +197,7 @@ try {
         if ($Python){Write-Warning 'Python is not used in the default performance/heuristic mode.'}
         $OllamaExecutable=Resolve-PackageOllama $OllamaExecutable
         Assert-PackageTree $runtime $manifest $manifestBytes
-        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:($CheckOnly -or $PrepareOnly) @pinnedInputs
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:($CheckOnly -or $PrepareOnly) -AlpineImageTag $AlpineImageTag -AlpineImageSha256 $AlpineImageSha256 @pinnedInputs
         return
     }
     # Optional legacy isolated evaluator: fail before any expensive installs
@@ -246,7 +247,7 @@ try {
         }
         Assert-PackageTree $runtime $manifest $manifestBytes
         if ($PrepareOnly){return}
-        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly -WithFunctional @pinnedInputs
+        & (Join-Path $runtime 'Start-Ollama-V38RC.ps1') -StateParent $state -Python $venvPython -TaskBundle $taskBundle -OllamaExecutable $OllamaExecutable -Hours $Hours -CheckOnly:$CheckOnly -WithFunctional -AlpineImageTag $AlpineImageTag -AlpineImageSha256 $AlpineImageSha256 @pinnedInputs
     }finally{
         foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')}
     }

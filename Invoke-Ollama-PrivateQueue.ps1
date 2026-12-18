@@ -4,11 +4,12 @@ param([string]$CatalogPath,[string]$CatalogSha256,[switch]$Discover,[switch]$Ref
     [string]$ReviewPath,[string]$ReviewSha256,[switch]$AutoReview,
     [Parameter(Mandatory)][string]$OllamaExecutable,[string]$ProtectedModelsDirectory,
     [string]$StateParent=$PSScriptRoot,[string]$Python="python",[string]$TaskBundle=(Join-Path $PSScriptRoot "quality-data/tasks.json"),
-    [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12)
+    [ValidateRange(11435,65535)][int]$Port=11435,[ValidateRange(0.1,12)][double]$Hours=12,
+    [string]$AlpineImagePath)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 if (!$IsWindows) {throw 'Private queue pilot requires Windows.'}
-foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','SourceInventory','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs','Frontier','FrontierQueue')) {
+foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','SourceInventory','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs','Frontier','FrontierQueue','AlpineImage')) {
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 if (!$ProtectedModelsDirectory) {
@@ -225,7 +226,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
     }
     $run={
         param($queueNode,$cache,$until,[bool]$screenOnly=$false)
-        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate -ScreenOnly:$screenOnly -Frontier
+        $out=Invoke-AdaptivePrivatePilotLocked $PSScriptRoot $root $queueNode.Digest $ProtectedModelsDirectory $exe $started $until -Cache $cache -Port $Port -QueueIdentity $queueId -ExpectedQuantization $queueNode.Quantization -ReviewedContextBufferBytes $queueNode.Review.ContextBufferBytes -AutomaticReview $queueNode.Review -ConditionalQ5 $conditionalQ5 -RemoteCandidate $queueNode.Candidate -ScreenOnly:$screenOnly -Frontier -AlpineImagePath $AlpineImagePath
         if ($out.Status -cne 'PERFORMANCE_RECORDED') {return @{Status=$out.Status}}
         $ref=[ordered]@{Cache=$cache;Campaign=$out.Store.IdentityHash;SummarySha256=(Save-AdaptivePrivateQueueProfileSnapshot $out.Store.Directory)}
         $null=Get-AdaptivePrivateQueueProfileEvidence $root $ref $queueNode.Digest $queueId
@@ -251,7 +252,7 @@ if ($reviews.CatalogSha256 -cne $CatalogSha256) {throw 'QUEUE: review snapshot n
                 $queueNode.StorageStatus='PRIVATE_STORE_PRESENT'
             }
         }
-        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5 -FinalistEvidence $finalistEvidence
+        Invoke-AdaptivePrivateHeuristicReplayLocked $root $queueNode $queueId $ProtectedModelsDirectory $exe $started $until $Port -Python $Python -TaskBundle $TaskBundle -RepositoryRoot $PSScriptRoot -ConditionalQ5 $conditionalQ5 -FinalistEvidence $finalistEvidence -AlpineImagePath $AlpineImagePath
     }
     $resolveQ5={param($queueRows) Resolve-AdaptivePrivateQ5Admissions $root $queueRows $queueId}
     Invoke-AdaptiveFrontierQueue $root $queueId $nodes $deadline $prepare $run $save $runQuality $resolveQ5 -QueueIdentityRecord $identity

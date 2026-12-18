@@ -7,7 +7,8 @@ function Invoke-AdaptivePrivatePilotLocked {
         [Parameter(Mandatory)][string]$OllamaExecutable,[Parameter(Mandatory)][datetime]$started,
         [Parameter(Mandatory)][datetime]$deadline,[ValidateSet('q8_0','q4_0')][string]$Cache='q8_0',
         [ValidateRange(11435,65535)][int]$Port=11435,[switch]$ExportSanitized,[switch]$EvictConfirmedRejected,
-        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate,[switch]$ScreenOnly,[switch]$Frontier)
+        [string]$QueueIdentity,[string]$ExpectedQuantization,[long]$ReviewedContextBufferBytes=0,$AutomaticReview,$ConditionalQ5,$RemoteCandidate,[switch]$ScreenOnly,[switch]$Frontier,
+        [string]$AlpineImagePath)
     $fp=if($Frontier){Get-AdaptiveFrontierPolicy}
     $privatePilotSession=$null
     $privatePilotSessionState=@{Session=$null;Restarts=0;GenerationRetries=0}

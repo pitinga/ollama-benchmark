@@ -133,9 +133,10 @@ function Get-AdaptivePrivateQualityCompletion {
     $heuristic
 }
 function Invoke-AdaptivePrivateHeuristicReplayLocked {
-    param([string]$Root,$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
+    param([string]$Root,[string]$Node,[string]$QueueIdentity,[string]$ProtectedModelsDirectory,
         [string]$OllamaExecutable,[datetime]$StartedUtc,[datetime]$DeadlineUtc,[int]$Port=11435,
-        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot,$ConditionalQ5,$FinalistEvidence)
+        [string]$Python="python",[string]$TaskBundle,[string]$RepositoryRoot,$ConditionalQ5,$FinalistEvidence,
+        [string]$AlpineImagePath)
     $plan=Get-AdaptivePrivateQualityPlan $Root $Node $QueueIdentity -FinalistEvidence $FinalistEvidence
     if (!$plan) {return @{Status='QUALITY_REPLAY_NOT_ADMITTED';FunctionalComplete=$false}}
     $q5Authorization=$null

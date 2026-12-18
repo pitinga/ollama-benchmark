@@ -6,21 +6,21 @@ Owner decided the ~576MB compressed Alpine QCOW2 golden image will **NOT** be em
 
 **Hosting:** presented GitHub Releases (free, public, 2 GiB/file, CDN, immutable per-tag SHA256, no owner quota) over Git LFS (GitHub Free meters 10 GiB bandwidth/month against the repository owner — ~17 image downloads exhaust it, and each image revision adds full-size storage). Final host confirmation and image-size reduction options (headless JDK variant, dropping `npm` if JS cases need runtime only) pending owner review. The compressed image is now ~250-300MB (eclipse-temurin:25-jre-alpine JRE base + Maven 3.10.1 binary, replacing openjdk25-jdk, maven, npm APKs). Each PS1 release will link to its corresponding GitHub Release image asset.
 
-Skills consulted (per `AGENTS.md`): PowerShell (`powershell-skills`): no `.ps1` files changed. Bash (`bash-skills`): no shell scripts changed. Engineering Governance (`engineering-governance-skills`): owner-decision checkpoint; ADR-0002 embed clause superseded pending ADR update; draft PR #3 untouched, no merge/release. AI Evaluation (`ai-evaluation-skills`): scope note only — first-run fetch does not change evaluation or scoring semantics.
+Skills consulted (per `AGENTS.md`): PowerShell (`powershell-skills`): `adaptive/AlpineImage.ps1` created (first-run fetch/verify/cache), `Start-Ollama-V38RC.ps1` and `packaging/bootstrap.ps1` updated (parameters + download before functional path), `Invoke-Ollama-PrivateQueue.ps1`, `adaptive/PrivateQuality.ps1`, `adaptive/PrivatePilot.ps1` updated (parameter chain to QEMU/Python), `AGENTS.md` V3.8 direction superseded (fetch-not-embed). Bash (`bash-skills`): no shell scripts changed. Engineering Governance (`engineering-governance-skills`): owner-decision checkpoint; ADR-0002 updated; `AGENTS.md` V3.8 clause superseded; HANDOFF.md checkpoint updated; draft PR #3 untouched, no merge/release. AI Evaluation (`ai-evaluation-skills`): scope note only — first-run fetch does not change evaluation or scoring semantics.
 
-Next action: upon owner confirmation of host (GitHub Releases recommended) and size-reduction choices, update ADR-0002, add first-run fetch/verify/cache logic to the PS1 (opt-in functional path only), and re-audit the acceptance boundary.
+Next action: Step 3 (integration QEMU/QGA + Alpine image fetch) complete. Remaining: record CI run evidence (run 50385093686 PASS), then step 5 Deliver RC1 for physical Windows 10 test.
 
 ## V3.8 — Slim Alpine golden image (eclipse-temurin:25-jre-alpine base, maven 3.10.1 upstream) (2026-12-18 UTC)
 
 Decision: base guest image = `eclipse-temurin:25-jre-alpine` OCI image (JRE only, ~70MB compressed vs ~300MB full JDK), replacing `openjdk25-jdk` APK. Only necessary packages installed: `qemu-guest-agent`, `qemu-guest-agent-openrc`, `python3`, `nodejs`, `bash`, `git`, `coreutils`, `util-linux`, `shadow`. Dropped: `openjdk25-jdk`, `maven`, `npm`. Java runtime injected via `/opt/java/openjdk` (pinned OCI digest) + symlinks `/usr/bin/java`; Maven binaries extracted from upstream `3.10.1` tarball (SHA512-pinned). Image built offline via `build.sh` (same verified pipeline), compressed QCOW2, ~576MB→~250-300MB. Manifest records runtimes (java index/digest, maven url+sha512). One-shot CI validation recorded as commit <next> on `feature/v3.8-adaptive`.
 
 Skills consulted (per `AGENTS.md`):
-- PowerShell (`powershell-skills`): no `.ps1` files changed.
+- PowerShell (`powershell-skills`): `adaptive/AlpineImage.ps1` created (first-run fetch/verify/cache), `Start-Ollama-V38RC.ps1` and `packaging/bootstrap.ps1` updated (parameters + download before functional path), `Invoke-Ollama-PrivateQueue.ps1`, `adaptive/PrivateQuality.ps1`, `adaptive/PrivatePilot.ps1` updated (parameter chain to QEMU/Python).
 - Bash (`bash-skills`): no shell scripts changed; build.sh package list and virt-customize changes.
-- Engineering Governance (`engineering-governance-skills`): owner-decision checkpoint; ADR-0002 embed clause superseded pending ADR update; draft PR #3 untouched, no merge/release.
+- Engineering Governance (`engineering-governance-skills`): owner-decision checkpoint; ADR-0002 updated; HANDOFF.md checkpoint updated; draft PR #3 untouched, no merge/release.
 - AI Evaluation (`ai-evaluation-skills`): guest positive-control scope only; no negative enforcement, scoring, or release claim.
 
-Next action: update ADR-0002 build/distribution clauses; record CI run evidence; add HANDOFF.md checkpoint at top of next cycle.
+Next action: Step 3 complete — record CI run evidence (run 50385093686 PASS). Step 5 (Deliver RC1 for physical Windows 10 test) remains open pending owner authorization.
 
 ## V3.8 — Alpine cgroup positive control PASS (2026-12-18 UTC)
 

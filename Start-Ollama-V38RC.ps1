@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param([string]$OllamaExecutable,[string]$Python,[string]$TaskBundle=(Join-Path $PSScriptRoot 'quality-data/tasks.json'),[string]$StateParent=$PSScriptRoot,
     [ValidateRange(0.1,12)][double]$Hours=12,[switch]$CheckOnly,[switch]$WithFunctional,
-    [string]$CatalogPath,[string]$CatalogSha256,[string]$ReviewPath,[string]$ReviewSha256)
+    [string]$CatalogPath,[string]$CatalogSha256,[string]$ReviewPath,[string]$ReviewSha256,
+    [string]$AlpineImageTag,[string]$AlpineImageSha256)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $pinned=@(@($CatalogPath,$CatalogSha256,$ReviewPath,$ReviewSha256)|Where-Object {$_}).Count
@@ -19,7 +20,7 @@ if (![IO.File]::Exists($OllamaExecutable) -or [IO.Path]::GetFileName($OllamaExec
 }
 # Always check the actual local resource/ownership prerequisites; no external
 # evaluator processes are launched in the default mode.
-foreach($module in @('Policy','Metadata','Transport','Checkpoint','Download','PrivateStore','OwnedServer')){
+foreach($module in @('Policy','Metadata','Transport','Checkpoint','Download','PrivateStore','OwnedServer','AlpineImage')){
     . (Join-Path $PSScriptRoot "adaptive/$module.ps1")
 }
 $OllamaExecutable=Assert-AdaptiveStagePath $OllamaExecutable
@@ -50,6 +51,14 @@ if ($CheckOnly -and [IO.Directory]::Exists($stateRoot)){
         }
     }
 }
+# Alpine golden image: fetch from GitHub Releases on first functional run,
+# SHA256-verify, content-address cache. No embedded image in the PS1.
+$alpineImagePath=$null
+if ($WithFunctional){
+    $alpineCacheRoot=Join-Path $stateRoot 'alpine-image-cache'
+    $alpineImagePath=Assert-AdaptiveAlpineImageCached -CacheRoot $alpineCacheRoot -Tag $AlpineImageTag -ExpectedSha256 $AlpineImageSha256
+    Write-Host "[ALPINE] Golden image ready: $alpineImagePath"
+}
 if (!$WithFunctional){
     [ordered]@{Status='PERFORMANCE_HEURISTIC_PREFLIGHT_PASSED';Mode='NO_DOCKER';PythonRequired=$false;DockerRequired=$false
         FreeRamBytes=$freeRam;FreeDiskBytes=$freeDisk;OllamaExecutable=$OllamaExecutable;HeuristicFixtures=14
@@ -66,4 +75,5 @@ if (![IO.File]::Exists($TaskBundle)){throw 'RC requires the expanded-v5 task bun
 if ($LASTEXITCODE -ne 0){throw 'RC readiness failed; do not start the campaign.'}
 if ($CheckOnly){return}
 Write-Host 'V3.8 RC: 15 functional cohorts / 225 tasks + 14 heuristic fixtures; SWE deferred. Full release qualification remains open.'
-& (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') @queueInputs -OllamaExecutable $OllamaExecutable -Python $Python -TaskBundle $TaskBundle -StateParent $StateParent -Hours $Hours
+if ($alpineImagePath){$env:ALPINE_IMAGE_PATH=$alpineImagePath}
+& (Join-Path $PSScriptRoot 'Invoke-Ollama-PrivateQueue.ps1') @queueInputs -OllamaExecutable $OllamaExecutable -Python $Python -TaskBundle $TaskBundle -StateParent $StateParent -Hours $Hours -AlpineImagePath $alpineImagePath
