@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "status": "HISTORICAL_CONTROL_EVIDENCE_NOT_A_CURRENT_TASK_BUNDLE",
+  "source_commit": "aed937ddae2764cca1ac30f9b42e3678ce8c75c8",
+  "workflow_run_id": 47853611848,
+  "receipts": [
+    {
+      "id": "google__gson-2475",
+      "artifact_id": 16074997102,
+      "job_id": 146748666773,
+      "expected": 55,
+      "base_passed": 53,
+      "gold_passed": 55,
+      "sha256": "9a991e12caaa90a55ac1c9297d8cfc4dfc7bf1c8c7ad45410ffa43aa811a1baa",
+      "base": "EXACT_TRANSITIONS",
+      "gold": "PASS"
+    },
+    {
+      "id": "google__gson-2549",
+      "artifact_id": 16075546276,
+      "job_id": 146748667487,
+      "expected": 12,
+      "base_passed": 11,
+      "gold_passed": 12,
+      "sha256": "3ff2a5ba65f3bb30bb15e2db922ce086c19811e1ae36a4078a581a197459c561",
+      "base": "EXACT_TRANSITIONS",
+      "gold": "PASS"
+    },
+    {
+      "id": "yt-dlp__yt-dlp-4841",
+      "artifact_id": 16075422166,
+      "job_id": 146748666803,
+      "expected": 104,
+      "base_passed": 103,
+      "gold_passed": 104,
+      "sha256": "25155ffe6f754045ca40c25ad8ad3eeb5d71c79201c0f764b3800a3c83e5a2bb",
+      "base": "EXACT_TRANSITIONS",
+      "gold": "PASS"
+    },
+    {
+      "id": "iamkun__dayjs_1008",
+      "artifact_id": 16074573227,
+      "job_id": 146748666732,
+      "expected": 60,
+      "base_passed": 59,
+      "gold_passed": 60,
+      "sha256": "339342bed289156c8e12eaa035f5e4f0d3cb91c22699733281533fede1fa79bc",
+      "base": "EXACT_TRANSITIONS",
+      "gold": "PASS"
+    },
+    {
+      "id": "iamkun__dayjs_1019",
+      "artifact_id": 16074053286,
+      "job_id": 146748666782,
+      "expected": 60,
+      "base_passed": 59,
+      "gold_passed": 60,
+      "sha256": "d5398dc23d14dc301b86951236c04e89ae256347c076381f421e5769f2a00284",
+      "base": "EXACT_TRANSITIONS",
+      "gold": "PASS"
+    },
+    {
+      "id": "iamkun__dayjs_882",
+      "artifact_id": 16076325107,
+      "job_id": 146748666887,
+      "expected": 57,
+      "base_passed": 56,
+      "gold_passed": null,
+      "sha256": "36e83dda979ccc27514efe78cabf620c5fc4358eaf582769efa364748d703bcc",
+      "base": "EXACT_TRANSITIONS",
+      "gold": "PATCH_OUTSIDE_REVIEWED_SOURCE"
+    }
+  ]
+}

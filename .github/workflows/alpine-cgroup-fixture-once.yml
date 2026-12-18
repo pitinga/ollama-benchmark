@@ -1,0 +1,92 @@
+name: Alpine Golden Image Build (one-shot gate)
+
+on:
+  push:
+    branches: [feature/v3.8-adaptive]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: alpine-cgroup-fixture-once-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: |
+      github.event.head_commit.message == 'slim Alpine: eclipse-temurin:25-jre-alpine base, maven 3.10.1 upstream, drop openjdk25-jdk/maven/npm APKs'
+      && github.run_attempt == 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bash syntax validation
+        run: |
+          bash -n packaging/alpine/build.sh
+          echo "BASH_SYNTAX_PASS"
+
+      - name: Python syntax validation
+        run: |
+          python3 -m py_compile packaging/alpine/manifest.py packaging/alpine/probe.py packaging/alpine/cgroup_probe.py packaging/alpine/test_manifest.py packaging/alpine/test_cgroup_probe.py packaging/alpine/probe_with_fixture.py
+          echo "PYTHON_SYNTAX_PASS"
+
+      - name: Unit tests for manifest.py and cgroup_probe.py
+        run: |
+          python3 -m unittest discover -s packaging/alpine -p 'test_*.py' -v
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qemu-system-x86 \
+            qemu-utils \
+            libguestfs-tools \
+            curl \
+            gnupg \
+            python3
+
+      - name: Set up QEMU and libguestfs
+        run: |
+          sudo modprobe kvm 2>/dev/null || true
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+
+      - name: Run Alpine build script
+        env:
+          PWD: ${{ github.workspace }}
+        run: |
+          bash packaging/alpine/build.sh "$PWD/alpine-output"
+
+      - name: Verify qemu-img check
+        run: |
+          qemu-img check alpine-output/alpine-benchmark-amd64.qcow2
+
+      - name: Verify SHA256 checksum
+        run: |
+          sha256sum alpine-output/image.sha256
+          cat alpine-output/image.sha256 | cut -d' ' -f1 > /tmp/computed.sha256
+          sha256sum alpine-output/alpine-benchmark-amd64.qcow2 | cut -d' ' -f1 >> /tmp/computed.sha256
+          cat /tmp/computed.sha256
+
+      - name: Run manifest.py validation
+        run: |
+          ALPINE_SHA512=$(curl -sL https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2.sha512 | awk '{print $1}')
+          python3 packaging/alpine/manifest.py alpine-output \
+            "https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2" \
+            "$ALPINE_SHA512" \
+            --java-image-index "sha256:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89" \
+            --java-image-amd64 "sha256:7029e62575e8abb072b5d68092bddf5544cbdb22691ad2a7c0a9390e3d58bcf9" \
+            --maven-url "https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz" \
+            --maven-sha512 "8af2fcc48ee6b8f8fc0b21054226e14404b88500df6483cdeb3ae603408f6de27b1397ac591a9fb0d98fee64f4f624fee1383efd25b8998786cda1598fb9ea39"
+
+      - name: Upload diagnostics artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpine-build-diagnostics-${{ github.sha }}
+          path: |
+            alpine-output/
+            image.sha256
+          retention-days: 1

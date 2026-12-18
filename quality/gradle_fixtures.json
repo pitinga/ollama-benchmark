@@ -1,0 +1,454 @@
+[
+  {
+    "id": "lazy-registration",
+    "dsl": "groovy",
+    "prompt": "Register an audit task lazily using tasks.register. Print AUDIT_OK only during task execution; running help must not print it.",
+    "reference": "tasks.register('audit') { doLast { println 'AUDIT_OK' } }\n",
+    "steps": [
+      {
+        "args": [
+          "help"
+        ],
+        "not_output": [
+          "AUDIT_OK"
+        ]
+      },
+      {
+        "args": [
+          "audit"
+        ],
+        "outcomes": {
+          ":audit": "SUCCESS"
+        },
+        "output": [
+          "AUDIT_OK"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "typed-report-incremental",
+    "dsl": "groovy",
+    "prompt": "Define a typed task named report with @InputFile input and @OutputFile output, using RegularFileProperty. Read input.txt, uppercase its content and write build/report.txt. Respect incremental builds and input changes.",
+    "reference": "abstract class ReportTask extends DefaultTask {\n    @InputFile abstract RegularFileProperty getSourceFile()\n    @OutputFile abstract RegularFileProperty getReportFile()\n    @TaskAction void report() {\n        def target = reportFile.get().asFile\n        target.parentFile.mkdirs()\n        target.text = sourceFile.get().asFile.text.toUpperCase(java.util.Locale.ROOT)\n    }\n}\ntasks.register('report', ReportTask) {\n    sourceFile.set(layout.projectDirectory.file('input.txt'))\n    reportFile.set(layout.buildDirectory.file('report.txt'))\n}\n",
+    "steps": [
+      {
+        "args": [
+          "report"
+        ],
+        "write": {
+          "input.txt": "alpha"
+        },
+        "files": {
+          "build/report.txt": "ALPHA"
+        },
+        "outcomes": {
+          ":report": "SUCCESS"
+        }
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "outcomes": {
+          ":report": "UP_TO_DATE"
+        }
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "write": {
+          "input.txt": "beta"
+        },
+        "files": {
+          "build/report.txt": "BETA"
+        },
+        "outcomes": {
+          ":report": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "property-provider",
+    "dsl": "groovy",
+    "prompt": "Register greet using providers.gradleProperty('who').orElse('world'). Print GREET:<value> only at execution. Support default and overridden project property.",
+    "reference": "def who = providers.gradleProperty('who').orElse('world')\ntasks.register('greet') { doLast { println \"GREET:${who.get()}\" } }\n",
+    "steps": [
+      {
+        "args": [
+          "greet"
+        ],
+        "output": [
+          "GREET:world"
+        ]
+      },
+      {
+        "args": [
+          "greet",
+          "-Pwho=Abner"
+        ],
+        "output": [
+          "GREET:Abner"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "task-dependency",
+    "dsl": "groovy",
+    "prompt": "Create producer and consumer tasks. consumer must depend on producer. producer writes build/input.txt containing TOKEN. consumer reads it and writes build/output.txt containing TOKEN-DONE.",
+    "reference": "def input = layout.buildDirectory.file('input.txt')\ndef output = layout.buildDirectory.file('output.txt')\ndef producer = tasks.register('producer') {\n    outputs.file(input)\n    doLast { def f = input.get().asFile; f.parentFile.mkdirs(); f.text = 'TOKEN' }\n}\ntasks.register('consumer') {\n    dependsOn(producer)\n    inputs.file(input)\n    outputs.file(output)\n    doLast { output.get().asFile.text = input.get().asFile.text + '-DONE' }\n}\n",
+    "steps": [
+      {
+        "args": [
+          "consumer"
+        ],
+        "files": {
+          "build/input.txt": "TOKEN",
+          "build/output.txt": "TOKEN-DONE"
+        },
+        "outcomes": {
+          ":producer": "SUCCESS",
+          ":consumer": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "conditional-task",
+    "dsl": "groovy",
+    "prompt": "Register audit. Print AUDIT_OK when run; skip with task onlyIf when -PskipAudit=true, not otherwise.",
+    "reference": "def skip = providers.gradleProperty('skipAudit').map { it == 'true' }.orElse(false)\ntasks.register('audit') {\n    onlyIf { !skip.get() }\n    doLast { println 'AUDIT_OK' }\n}\n",
+    "steps": [
+      {
+        "args": [
+          "audit"
+        ],
+        "output": [
+          "AUDIT_OK"
+        ],
+        "outcomes": {
+          ":audit": "SUCCESS"
+        }
+      },
+      {
+        "args": [
+          "audit",
+          "-PskipAudit=true"
+        ],
+        "not_output": [
+          "AUDIT_OK"
+        ],
+        "outcomes": {
+          ":audit": "SKIPPED"
+        }
+      },
+      {
+        "args": [
+          "audit",
+          "-PskipAudit=false"
+        ],
+        "outcomes": {
+          ":audit": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "finalizer",
+    "dsl": "groovy",
+    "prompt": "Register broken which throws GradleException('INTENTIONAL_FAILURE') during execution. Register cleanup which writes build/cleanup.txt containing DONE, and ensure cleanup runs even when broken fails.",
+    "reference": "def marker = layout.buildDirectory.file('cleanup.txt')\ndef cleanup = tasks.register('cleanup') { doLast { def f = marker.get().asFile; f.parentFile.mkdirs(); f.text = 'DONE' } }\ntasks.register('broken') {\n    finalizedBy(cleanup)\n    doLast { throw new GradleException('INTENTIONAL_FAILURE') }\n}\n",
+    "steps": [
+      {
+        "args": [
+          "broken"
+        ],
+        "expected_failure": true,
+        "output": [
+          "INTENTIONAL_FAILURE"
+        ],
+        "files": {
+          "build/cleanup.txt": "DONE"
+        },
+        "outcomes": {
+          ":broken": "FAILED",
+          ":cleanup": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "copy-filter",
+    "dsl": "groovy",
+    "prompt": "Register a Copy task named collectReports. Copy only .json files from input/ recursively to build/reports, preserving relative paths; exclude all other files.",
+    "reference": "tasks.register('collectReports', Copy) {\n    from(layout.projectDirectory.dir('input'))\n    into(layout.buildDirectory.dir('reports'))\n    include('**/*.json')\n}\n",
+    "steps": [
+      {
+        "args": [
+          "collectReports"
+        ],
+        "write": {
+          "input/a.json": "{}",
+          "input/nested/b.json": "[]",
+          "input/no.txt": "ignore"
+        },
+        "files": {
+          "build/reports/a.json": "{}",
+          "build/reports/nested/b.json": "[]"
+        },
+        "absent": [
+          "build/reports/no.txt"
+        ],
+        "outcomes": {
+          ":collectReports": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sync-removes-stale",
+    "dsl": "groovy",
+    "prompt": "Register a Sync task named mirror to synchronize input/ into build/mirror, including removal of stale destination files.",
+    "reference": "tasks.register('mirror', Sync) {\n    from(layout.projectDirectory.dir('input'))\n    into(layout.buildDirectory.dir('mirror'))\n}\n",
+    "steps": [
+      {
+        "args": [
+          "mirror"
+        ],
+        "write": {
+          "input/a.txt": "A",
+          "input/b.txt": "B"
+        },
+        "files": {
+          "build/mirror/a.txt": "A",
+          "build/mirror/b.txt": "B"
+        }
+      },
+      {
+        "args": [
+          "mirror"
+        ],
+        "remove": [
+          "input/b.txt"
+        ],
+        "files": {
+          "build/mirror/a.txt": "A"
+        },
+        "absent": [
+          "build/mirror/b.txt"
+        ],
+        "outcomes": {
+          ":mirror": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "zip-archive",
+    "dsl": "groovy",
+    "prompt": "Register a Zip task named pack. Create build/packages/reports.zip from input/ including only JSON files, preserving relative paths.",
+    "reference": "tasks.register('pack', Zip) {\n    from(layout.projectDirectory.dir('input')) { include('**/*.json') }\n    archiveFileName.set('reports.zip')\n    destinationDirectory.set(layout.buildDirectory.dir('packages'))\n    preserveFileTimestamps = false\n    reproducibleFileOrder = true\n}\n",
+    "steps": [
+      {
+        "args": [
+          "pack"
+        ],
+        "write": {
+          "input/a.json": "A",
+          "input/nested/b.json": "B",
+          "input/no.txt": "X"
+        },
+        "archives": {
+          "build/packages/reports.zip": {
+            "a.json": "A",
+            "nested/b.json": "B"
+          }
+        },
+        "outcomes": {
+          ":pack": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "configuration-cache",
+    "dsl": "groovy",
+    "prompt": "Register a task audit that reads the project property label (default demo) using a Provider, prints AUDIT:<label>, and supports configuration cache without execution-time Project access.",
+    "reference": "def label = providers.gradleProperty('label').orElse('demo')\ntasks.register('audit') { doLast { println \"AUDIT:${label.get()}\" } }\n",
+    "steps": [
+      {
+        "args": [
+          "audit",
+          "--configuration-cache",
+          "--configuration-cache-problems=fail",
+          "-Plabel=ci"
+        ],
+        "output": [
+          "AUDIT:ci",
+          "Configuration cache entry stored."
+        ]
+      },
+      {
+        "args": [
+          "audit",
+          "--configuration-cache",
+          "--configuration-cache-problems=fail",
+          "-Plabel=ci"
+        ],
+        "output": [
+          "AUDIT:ci",
+          "Reusing configuration cache."
+        ]
+      }
+    ]
+  },
+  {
+    "id": "base-lifecycle",
+    "dsl": "groovy",
+    "prompt": "Apply Gradle base plugin and wire a generateReport task into the build lifecycle. generateReport writes build/report.txt containing OK. clean must delete it.",
+    "reference": "plugins { id 'base' }\ndef report = layout.buildDirectory.file('report.txt')\ndef generateReport = tasks.register('generateReport') {\n    outputs.file(report)\n    doLast { def f=report.get().asFile; f.parentFile.mkdirs(); f.text='OK' }\n}\ntasks.named('build') { dependsOn(generateReport) }\n",
+    "steps": [
+      {
+        "args": [
+          "build"
+        ],
+        "files": {
+          "build/report.txt": "OK"
+        },
+        "outcomes": {
+          ":generateReport": "SUCCESS"
+        }
+      },
+      {
+        "args": [
+          "clean"
+        ],
+        "absent": [
+          "build/report.txt"
+        ],
+        "outcomes": {
+          ":clean": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "java-toolchain",
+    "dsl": "groovy",
+    "prompt": "Apply java plugin. Configure Java 25 toolchain and expose a task verifyToolchain that prints TOOLCHAIN:<language version> using javaToolchains.launcherFor. Do not download a JDK.",
+    "reference": "plugins { id 'java' }\njava { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\ndef launcher = javaToolchains.launcherFor(java.toolchain)\ntasks.register('verifyToolchain') { doLast { println \"TOOLCHAIN:${launcher.get().metadata.languageVersion.asInt()}\" } }\n",
+    "steps": [
+      {
+        "args": [
+          "verifyToolchain"
+        ],
+        "output": [
+          "TOOLCHAIN:25"
+        ],
+        "outcomes": {
+          ":verifyToolchain": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "kotlin-property-provider",
+    "dsl": "kotlin",
+    "prompt": "Using Kotlin DSL register greet lazily. Print GREET:<value> from providers.gradleProperty(\"who\") with default world.",
+    "reference": "val who = providers.gradleProperty(\"who\").orElse(\"world\")\ntasks.register(\"greet\") { doLast { println(\"GREET:\" + who.get()) } }\n",
+    "steps": [
+      {
+        "args": [
+          "greet"
+        ],
+        "output": [
+          "GREET:world"
+        ]
+      },
+      {
+        "args": [
+          "greet",
+          "-Pwho=ci"
+        ],
+        "output": [
+          "GREET:ci"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "kotlin-copy",
+    "dsl": "kotlin",
+    "prompt": "Using Kotlin DSL register a Copy task collectReports to copy only JSON files recursively from input/ to build/reports.",
+    "reference": "tasks.register<Copy>(\"collectReports\") {\n    from(layout.projectDirectory.dir(\"input\"))\n    into(layout.buildDirectory.dir(\"reports\"))\n    include(\"**/*.json\")\n}\n",
+    "steps": [
+      {
+        "args": [
+          "collectReports"
+        ],
+        "write": {
+          "input/a.json": "{}",
+          "input/nested/b.json": "[]",
+          "input/no.txt": "ignore"
+        },
+        "files": {
+          "build/reports/a.json": "{}",
+          "build/reports/nested/b.json": "[]"
+        },
+        "absent": [
+          "build/reports/no.txt"
+        ],
+        "outcomes": {
+          ":collectReports": "SUCCESS"
+        }
+      }
+    ]
+  },
+  {
+    "id": "kotlin-typed-report",
+    "dsl": "kotlin",
+    "prompt": "Using Kotlin DSL define a typed task named report with @InputFile and @OutputFile RegularFileProperty. Copy input.txt to build/report.txt with uppercase content. Support up-to-date checks.",
+    "reference": "abstract class ReportTask : DefaultTask() {\n    @get:InputFile abstract val sourceFile: RegularFileProperty\n    @get:OutputFile abstract val reportFile: RegularFileProperty\n    @TaskAction fun report() {\n        val file = reportFile.get().asFile\n        file.parentFile.mkdirs()\n        file.writeText(sourceFile.get().asFile.readText().uppercase(java.util.Locale.ROOT))\n    }\n}\ntasks.register<ReportTask>(\"report\") {\n    sourceFile.set(layout.projectDirectory.file(\"input.txt\"))\n    reportFile.set(layout.buildDirectory.file(\"report.txt\"))\n}\n",
+    "steps": [
+      {
+        "args": [
+          "report"
+        ],
+        "write": {
+          "input.txt": "abc"
+        },
+        "files": {
+          "build/report.txt": "ABC"
+        },
+        "outcomes": {
+          ":report": "SUCCESS"
+        }
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "outcomes": {
+          ":report": "UP_TO_DATE"
+        }
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "write": {
+          "input.txt": "xyz"
+        },
+        "files": {
+          "build/report.txt": "XYZ"
+        },
+        "outcomes": {
+          ":report": "SUCCESS"
+        }
+      }
+    ]
+  }
+]

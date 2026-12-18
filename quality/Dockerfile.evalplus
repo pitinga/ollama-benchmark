@@ -1,0 +1,5 @@
+# Explicit, trusted build step; evaluation never installs packages or accesses network.
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends git g++ && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir evalplus==0.3.1
+ENV PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1

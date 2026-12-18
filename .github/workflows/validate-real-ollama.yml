@@ -2,20 +2,37 @@ name: Validate Real Ollama Integration
 on:
   workflow_dispatch:
   push:
-    branches: ['feature/**']
+    branches: [main]
     paths:
       - '.github/workflows/validate-real-ollama.yml'
       - 'tests/Adaptive.RealOllama.Tests.ps1'
-      - 'adaptive/OwnedServer.ps1'
-      - 'adaptive/OwnedServerChild.ps1'
-      - 'adaptive/OwnedJob.cs'
+      - 'tests/Adaptive.RealSource.Tests.ps1'
+      - 'tests/Adaptive.Catalog.Tests.ps1'
+      - 'tests/Adaptive.Runtime.Tests.ps1'
+      # The focused preflight is an input of this workflow as well.
+      - 'tests/Adaptive.Qualification.Tests.ps1'
+      - 'tests/Adaptive.Frontier.Tests.ps1'
+      - 'tests/Adaptive.FrontierQueue.Tests.ps1'
+      - 'tests/Adaptive.PolicyCentralization.Tests.ps1'
+      - 'tests/Adaptive.RemoteCatalog.Tests.ps1'
+      - 'tests/Adaptive.Checkpoint.Tests.ps1'
+      - 'tests/Adaptive.AutoReview.Tests.ps1'
+      - 'tests/PowerShell.RuntimeCompatibility.Tests.ps1'
+      - 'tests/Package.Prerequisites.Tests.ps1'
+      # Cover all files included by packaging/build.py, not a hand-maintained
+      # subset of adaptive modules. Ordinary unrelated docs remain excluded.
+      - 'adaptive/**'
       - 'packaging/**'
       - 'Start-Ollama-V38RC.ps1'
       - 'Invoke-Ollama-PrivateQueue.ps1'
-      - 'quality/rc_prepare.py'
-      - 'quality/rc_preflight.py'
+      - 'Invoke-Ollama-PrivatePilot.ps1'
+      - 'quality/**'
+      - '!quality/tests/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'docs/V3.8-RC-RUNBOOK.md'
   pull_request:
-    branches: [main]
+    branches: [main, develop]
     types: [ready_for_review]
 permissions:
   contents: read
@@ -23,16 +40,56 @@ concurrency:
   group: real-ollama-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  real-cpu-smoke:
+  source-admission:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - name: Focused deterministic regressions before external requests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=(Get-Command pwsh -ErrorAction Stop).Source
+          foreach($test in @('Adaptive.Catalog.Tests.ps1','Adaptive.Runtime.Tests.ps1','Adaptive.Qualification.Tests.ps1','Adaptive.Frontier.Tests.ps1','Adaptive.FrontierQueue.Tests.ps1','Adaptive.PolicyCentralization.Tests.ps1','Adaptive.RemoteCatalog.Tests.ps1','Adaptive.Checkpoint.Tests.ps1','Adaptive.AutoReview.Tests.ps1')){
+            & $exe -NoProfile -NonInteractive -File (Join-Path $PWD "tests/$test")
+            if($LASTEXITCODE -ne 0){throw "Preflight failed: $test"}
+          }
+      - name: Verify real Qwen source and minimum-context admission before costly inference
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -NonInteractive -File tests/Adaptive.RealSource.Tests.ps1
+          if($LASTEXITCODE -ne 0){throw 'CAT-09 admission preflight failed; no expensive inference started.'}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          python-version: '3.11'
+          name: qwen-source-admission-receipt
+          path: ${{ runner.temp }}/qwen-source-admission.json
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success()
+        with:
+          name: verified-source-inputs
+          path: ${{ runner.temp }}/verified-source-inputs
+          if-no-files-found: error
+          retention-days: 7
+  real-cpu-smoke:
+    needs: source-admission
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-source-inputs
+          path: ${{ runner.temp }}/verified-source-inputs
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
       - name: Build single-file portable release candidate
         shell: pwsh
         run: |
@@ -47,10 +104,17 @@ jobs:
           if ($a.Hash -cne $b.Hash) {throw 'Non-deterministic portable build'}
       - name: Download exact upstream releases and verify asset digests
         shell: pwsh
+        env:
+          RELEASE_API_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_API_TOKEN)) {throw 'Release metadata authentication unavailable.'}
+          $releaseApiToken=ConvertTo-SecureString $env:RELEASE_API_TOKEN -AsPlainText -Force
+          Remove-Item Env:RELEASE_API_TOKEN
           function Get-VerifiedReleaseZip($Repository,$Tag,$Asset,$Destination) {
-            $release=Invoke-RestMethod "https://api.github.com/repos/$Repository/releases/tags/$Tag" -TimeoutSec 30
+            # Authenticate only the fixed GitHub REST metadata endpoint.
+            # Never forward the credential to redirects or asset downloads.
+            $release=Invoke-RestMethod "https://api.github.com/repos/$Repository/releases/tags/$Tag" -Authentication Bearer -Token $releaseApiToken -MaximumRedirection 0 -Headers @{Accept='application/vnd.github+json'} -TimeoutSec 30
             $selected=@($release.assets|Where-Object name -ceq $Asset)
             if ($release.tag_name -cne $Tag -or $selected.Count -ne 1 -or
                 $selected[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$' -or
@@ -65,19 +129,27 @@ jobs:
             Expand-Archive -LiteralPath $zip -DestinationPath $Destination
             Remove-Item -LiteralPath $zip
           }
-          Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.7.0' 'PowerShell-7.7.0-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
+          Get-VerifiedReleaseZip 'PowerShell/PowerShell' 'v7.6.10' 'PowerShell-7.6.10-win-x64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-pwsh')
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          & $pwsh -NoProfile -NonInteractive -File tests/PowerShell.RuntimeCompatibility.Tests.ps1 -RequireExactLts -AdditionalFiles (Join-Path $env:RUNNER_TEMP 'package/Ollama-Benchmark-V3.8.ps1')
+          if ($LASTEXITCODE -ne 0) {throw 'Declared LTS compatibility failed before Ollama asset downloads'}
           Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.21' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-ollama')
+          Get-VerifiedReleaseZip 'ollama/ollama' 'v0.40.20' 'ollama-windows-amd64.zip' (Join-Path $env:RUNNER_TEMP 'real-ci-incompatible-ollama')
       - name: Validate exact generated artifact extraction and reuse
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          & $pwsh -NoProfile -NonInteractive -File tests/Package.Prerequisites.Tests.ps1
+          if ($LASTEXITCODE -ne 0) {throw 'Portable prerequisite regression failed'}
           $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
           $null=New-Item -ItemType Directory -Path $dir
           $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
           Copy-Item (Join-Path $env:RUNNER_TEMP 'package/Ollama-Benchmark-V3.8.ps1') $script
           $runtime=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
           if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $runtime 'adaptive/OwnedServer.ps1'))) {throw 'Portable extraction failed'}
+          & $pwsh -NoProfile -NonInteractive -File tests/PowerShell.RuntimeCompatibility.Tests.ps1 -RequireExactLts -Root $runtime
+          if ($LASTEXITCODE -ne 0) {throw 'Extracted runtime LTS compatibility failed'}
           $second=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
           if ($LASTEXITCODE -or $runtime -cne $second) {throw 'Portable reuse failed'}
           $original=Join-Path $runtime 'adaptive/OwnedServer.ps1'
@@ -90,27 +162,218 @@ jobs:
           $third=& $pwsh -NoProfile -NonInteractive -File $script -ExtractOnly
           if ($LASTEXITCODE -or $third -cne $runtime) {throw 'Restored artifact failed validation'}
           "PORTABLE_RUNTIME=$runtime" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-      - name: Run real production components with one tiny CPU model
+      - name: Execute actual portable preparation and readiness without Python or Docker
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
           $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
-          & $pwsh -NoProfile -NonInteractive -File (Join-Path $env:PORTABLE_RUNTIME 'tests/Adaptive.RealOllama.Tests.ps1') -OllamaExecutable $ollama
+          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
+          $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
+          $savedPath=$env:PATH
+          try {
+            $env:PATH="$([IO.Path]::GetDirectoryName($pwsh));$env:SystemRoot\System32;$env:SystemRoot"
+            foreach($mode in @('-PrepareOnly','-CheckOnly')){
+              $output=& $pwsh -NoProfile -NonInteractive -File $script $mode -OllamaExecutable $ollama
+              if ($LASTEXITCODE) {throw "Actual portable $mode failed."}
+              $receipt=($output|Select-Object -Last 1)|ConvertFrom-Json -AsHashtable
+              if ($receipt.Status -cne 'PERFORMANCE_HEURISTIC_PREFLIGHT_PASSED' -or $receipt.Mode -cne 'NO_DOCKER' -or
+                  $receipt.PythonRequired -ne $false -or $receipt.DockerRequired -ne $false -or
+                  $receipt.FunctionalStatus -cne 'FUNCTIONAL_DEFERRED_NO_SANDBOX' -or $receipt.FullQualityComplete -ne $false){
+                throw 'Unexpected portable readiness receipt.'
+              }
+              $output|Write-Host
+            }
+            $root=Join-Path $dir 'ollama-benchmark-adaptive'
+            foreach($unexpected in @('.quality-venv','quality-data','pip-cache')){
+              if (Test-Path -LiteralPath (Join-Path $root $unexpected)){throw "No-Docker mode unexpectedly prepared $unexpected"}
+            }
+          } finally {$env:PATH=$savedPath}
+      - name: Run real CPU cache transition and owned-server resilience scenarios
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          & $pwsh -NoProfile -NonInteractive -File (Join-Path $env:PORTABLE_RUNTIME 'tests/Adaptive.RealOllama.Tests.ps1') -OllamaExecutable $ollama -IncompatibleOllamaExecutable (Join-Path $env:RUNNER_TEMP 'real-ci-incompatible-ollama/ollama.exe')
           if ($LASTEXITCODE -ne 0) {throw "Real Ollama integration failed: $LASTEXITCODE"}
-      - uses: actions/upload-artifact@v5
+      - name: Run distributed PS1 through actual automatic queue
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $pwsh=Join-Path $env:RUNNER_TEMP 'real-ci-pwsh/pwsh.exe'
+          $ollama=Join-Path $env:RUNNER_TEMP 'real-ci-ollama/ollama.exe'
+          $dir=Join-Path $env:RUNNER_TEMP 'portable test with spaces'
+          $script=Join-Path $dir 'Ollama-Benchmark-V3.8.ps1'
+          $root=Join-Path $dir 'ollama-benchmark-adaptive/state/ollama-benchmark-adaptive'
+          $sourceInputs=Join-Path $env:RUNNER_TEMP 'verified-source-inputs'
+          $sourceIdentity=Get-Content -LiteralPath (Join-Path $sourceInputs 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
+          . (Join-Path $PWD 'adaptive/Policy.ps1')
+          if($sourceIdentity.Schema -ne 1 -or $sourceIdentity.Commit -cne $env:GITHUB_SHA -or $sourceIdentity.PolicySha256 -cne (Get-AdaptiveFrontierPolicy).PolicySha256){throw 'E2E: verified input source/policy mismatch.'}
+          $pinned=@{CatalogPath=(Join-Path $sourceInputs 'catalog.json');CatalogSha256=$sourceIdentity.CatalogSha256;ReviewPath=(Join-Path $sourceInputs 'review.json');ReviewSha256=$sourceIdentity.ReviewSha256}
+          if((Get-FileHash -LiteralPath $pinned.CatalogPath -Algorithm SHA256).Hash -ine $pinned.CatalogSha256 -or (Get-FileHash -LiteralPath $pinned.ReviewPath -Algorithm SHA256).Hash -ine $pinned.ReviewSha256){throw 'E2E: verified input hash mismatch.'}
+          $savedPath=$env:PATH
+          $budgetMinutes=15
+          $campaignTimer=[Diagnostics.Stopwatch]::StartNew()
+          $foreign=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,11435)
+          $foreign.ExclusiveAddressUse=$true
+          $foreign.Start()
+          try {
+            $env:PATH="$([IO.Path]::GetDirectoryName($pwsh));$env:SystemRoot\System32;$env:SystemRoot"
+            & $pwsh -NoProfile -NonInteractive -File $script -Hours 0.25 -OllamaExecutable $ollama -CatalogPath $pinned.CatalogPath -CatalogSha256 $pinned.CatalogSha256 -ReviewPath $pinned.ReviewPath -ReviewSha256 $pinned.ReviewSha256
+            if ($LASTEXITCODE -ne 0){throw 'E2E: distributed benchmark failed.'}
+            $other=@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object LocalPort -eq 11435)
+            if ($other.Count -ne 1 -or $other[0].OwningProcess -ne $PID){throw 'E2E: foreign listener was not preserved.'}
+          } finally {$campaignTimer.Stop();$env:PATH=$savedPath;$foreign.Stop()}
+          $queues=@(Get-ChildItem (Join-Path $root 'private-queues') -Recurse -Filter queue-summary.json -File)
+          if ($queues.Count -ne 1){throw 'E2E: expected one actual queue receipt.'}
+          foreach($module in @('Policy','Qualification','Advanced')){. (Join-Path $PWD "adaptive/$module.ps1")}
+          $frontierPolicy=Get-AdaptiveFrontierPolicy
+          $queue=Get-Content -LiteralPath $queues[0].FullName -Raw|ConvertFrom-Json -AsHashtable
+          $qwenRows=@($queue.Candidates|Where-Object {$_.Family -match '^qwen(?:[0-9.]+)?(?:-.*)?$'})
+          [ordered]@{Commit=$env:GITHUB_SHA;PolicySha256=$queue.PolicySha256;Observed=$qwenRows.Count;InitialWeight=$frontierPolicy.InitialWeight
+            ObservedInitialWeightTags=@($qwenRows|Where-Object {$_.Name -match ('(?i)[-_]'+[regex]::Escape($frontierPolicy.InitialWeight)+'$')}|ForEach-Object Name)
+            Rows=@(foreach($row in $qwenRows){if($row.MetadataAttempted -or $row.Digest -or $row.AttemptedThisRun){[ordered]@{Name=$row.Name;Digest=$row.Digest;Quantization=$row.Quantization;Status=$row.Status;ReviewStatus=$row.ReviewStatus;MetadataIssue=$row.MetadataIssue;SelectionDecision=$row.SelectionDecision;Attempted=$row.AttemptedThisRun}}})
+          }|ConvertTo-Json -Depth 12|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-qwen-admission.json')
+          $fullProfiles=@($queue.Candidates|ForEach-Object {$_.Profiles})
+          $screenProfiles=@($queue.Candidates|ForEach-Object {$_.ScreeningProfiles})
+          $seenRefs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $profiles=@(foreach($ref in @($fullProfiles)+@($screenProfiles)){if($seenRefs.Add("$($ref.Campaign)/$($ref.SummarySha256)")){$ref}})
+          if (!$profiles.Count -or !$screenProfiles.Count){throw 'E2E: zero recorded frontier Phase A profiles.'}
+          if($queue.Methodology -cne $frontierPolicy.Methodology -or $queue.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: production queue used legacy methodology.'}
+          if(@($queue.Candidates|Where-Object {@($_.ScreeningProfiles).Count -and $_.Quantization -cne $frontierPolicy.InitialWeight}).Count -or @($screenProfiles|Where-Object Cache -cne $frontierPolicy.InitialCache).Count){throw 'E2E: invalid Phase A cache or weights.'}
+          $queueIdentity=Get-Content -LiteralPath (Join-Path $queues[0].DirectoryName 'identity.json') -Raw|ConvertFrom-Json -AsHashtable
+          if($queueIdentity.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: queue identity policy mismatch.'}
+          if($queueIdentity.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'E2E: automatic strict selection not enforced.'}
+          foreach($row in @($queue.Candidates|Where-Object {$_.AttemptedThisRun -or @($_.Profiles).Count})){
+            if($row.SelectionDecision.Status -cne 'SELECTION_CANDIDATE'){throw 'E2E: attempted model without verified selection receipt.'}
+          }
+          $cpuMemory=[Collections.Generic.List[object]]::new()
+          $probeEvidence=[Collections.Generic.List[object]]::new()
+          $validSamples=0
+          $validByManifest=@{}
+          $seenCampaigns=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          foreach($profile in $profiles){
+            $summary=Join-Path $root "$($profile.Campaign)/performance-summary-$($profile.SummarySha256).json"
+            if ((Get-FileHash -LiteralPath $summary).Hash -ine $profile.SummarySha256){throw 'E2E: changed profile receipt.'}
+            $profileSummary=Get-Content -LiteralPath $summary -Raw|ConvertFrom-Json -AsHashtable
+            $probes=@($profileSummary.Qualifications|ForEach-Object {$_.Probes})
+            if($profileSummary.PolicySha256 -cne $frontierPolicy.PolicySha256 -or $profileSummary.EvaluationStage -cnotin @($frontierPolicy.PhaseA,$frontierPolicy.PhaseB) -or @($probes|Where-Object Context -notin $frontierPolicy.Contexts).Count -or ($profileSummary.EvaluationStage -ceq $frontierPolicy.PhaseA -and @($probes|Where-Object Context -ne $frontierPolicy.MinimumContext).Count)){throw 'E2E: invalid frontier context.'}
+            foreach($qualification in @($profileSummary.Qualifications)){
+              foreach($m in @($qualification.Measurements)){
+                $matching=@($qualification.Probes|Where-Object Id -ceq $m.Id)
+                if($matching.Count -ne 1){throw 'E2E: ambiguous probe identity in receipt.'}
+                $decision=Get-AdaptiveContextDecision $matching[0] $m
+                $probeEvidence.Add([ordered]@{Campaign=$profile.Campaign;ManifestDigest=$qualification.Digest;Stage=$profileSummary.EvaluationStage;StopReason=$qualification.StopReason
+                  Probe=$m.Id;Context=$m.Context;Status=$m.Status;Stable=$m.Stable;RetrievalPassed=$m.RetrievalPassed;RetrievalDiagnostic=$m.RetrievalDiagnostic
+                  GenerationDiagnostic=$m.GenerationDiagnostic;EffectiveStatus=$m.EffectiveProfile.Status;EffectiveCache=$m.EffectiveProfile.EffectiveKvCache;FlashAttention=$m.EffectiveProfile.FlashAttention
+                  RateEvidenceValid=$decision.RateEvidenceValid;ContextQualified=$decision.ContextQualified;MinimumRate=$decision.MinimumRate;Samples=@($m.Samples)})
+              }
+            }
+            $probeEvidence.ToArray()|ConvertTo-Json -AsArray -Depth 16|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-probe-evidence.json')
+            if(!$seenCampaigns.Add($profile.Campaign)){continue}
+            $campaignIdentity=Get-Content -LiteralPath (Join-Path $root "$($profile.Campaign)/identity.json") -Raw|ConvertFrom-Json -AsHashtable
+            if($campaignIdentity.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: campaign policy mismatch.'}
+            foreach($checkpoint in Get-ChildItem (Join-Path $root "$($profile.Campaign)/probes") -Filter *.json -File){
+              $record=Get-Content -LiteralPath $checkpoint.FullName -Raw|ConvertFrom-Json -AsHashtable
+              if($record.Identity.Probe.Context -notin $frontierPolicy.Contexts -or $record.Identity.Probe.PolicySha256 -cne $frontierPolicy.PolicySha256){throw 'E2E: legacy inference checkpoint in production queue.'}
+              if ($record.Measurement.EffectiveProfile.Status -cne 'VERIFIED'){continue}
+              $observation=$record.Measurement.MemoryObservation
+              if ($observation.Method -ceq 'SYSTEM_FREE_RAM_SAMPLED_V1' -and $observation.RunnerGpuAllocationBytes -eq 0 -and
+                  $observation.RunnerAllocationBytes -gt 0 -and $record.Measurement.Status -ceq 'OK'){
+                $cpuMemory.Add([ordered]@{
+                  ManifestDigest=$record.Identity.Digest;Campaign=$record.Identity.Campaign;Probe=$record.Identity.Probe.Id
+                  Cache=$profile.Cache;Context=$record.Identity.Probe.Context;MeasurementSha256=$record.MeasurementSha256
+                  EstimateBytes=$observation.EstimatedWorkloadRamBytes;RunnerBytes=$observation.RunnerAllocationBytes
+                  SystemFreeRamDropBytes=$observation.ObservedSystemFreeRamDropBytes
+                  MarginOverRunnerBytes=([long]$observation.EstimatedWorkloadRamBytes-[long]$observation.RunnerAllocationBytes)
+                })
+              }
+              $valid=@($record.Measurement.Samples|Where-Object {$_.Status -ceq 'OK' -and $_.OutputTokens -gt 0 -and $_.Rate -gt 0}).Count
+              $validSamples+=$valid
+              if($valid){$validByManifest[$record.Identity.Digest]=[int]$validByManifest[$record.Identity.Digest]+$valid}
+            }
+          }
+          $cpuMemory.ToArray()|ConvertTo-Json -AsArray -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-cpu-memory.json')
+          if (!$cpuMemory.Count -or @($cpuMemory|Where-Object {$_.MarginOverRunnerBytes -lt 0}).Count){
+            throw 'E2E: missing CPU memory evidence or workload estimate below measured runner allocation.'
+          }
+          if (!$validSamples){throw 'E2E: zero valid measured samples.'}
+          $measuredModels=@(foreach($row in $queue.Candidates){
+            if($row.Digest -and $validByManifest[$row.Digest] -gt 0 -and (@($row.Profiles).Count -or @($row.ScreeningProfiles).Count)){
+              [ordered]@{Name=$row.Name;Digest=$row.Digest;Developer=$row.SelectionDecision.ActualDeveloper;Confidence=$row.SelectionDecision.Confidence;Status=$row.Status;Profiles=@($row.Profiles).Count;ScreeningProfiles=@($row.ScreeningProfiles).Count;ValidSamples=$validByManifest[$row.Digest]}
+            }
+          })
+          $qwenMeasured=@($measuredModels|Where-Object {$_.Developer -ceq 'Alibaba / Qwen' -and $_.Confidence -cin @('PUBLISHER_DOCUMENTED_OLLAMA_DISTRIBUTION','FIRST_PARTY_CARD_RULE_AND_EXACT_WEIGHT')})
+          [ordered]@{Commit=$env:GITHUB_SHA;Queue=$queue.Queue;Scope='HOSTED_WINDOWS_ONLY';Models=$measuredModels;BranchInventory=$queue.BranchInventory;QwenMeasured=$qwenMeasured;Methodology=$queue.Methodology;Branches=@($queue.Branches|ForEach-Object {@{BranchKey=$_.BranchKey;Phase=$_.Phase;PhaseA=$_.PhaseA;StopReason=$_.StopReason;MaximumAchieved=$_.MaximumAchieved}})}|ConvertTo-Json -Depth 12|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-model-evidence.json')
+          $logs=@(Get-ChildItem -LiteralPath (Join-Path $root 'operational-logs') -Filter '*.jsonl' -File)
+          if ($logs.Count -ne 1){throw 'E2E: expected one durable session log.'}
+          $events=@(Get-Content -LiteralPath $logs[0].FullName|ForEach-Object {ConvertFrom-Json -InputObject $_ -AsHashtable})
+          if ($events[0].Event -cne 'SESSION_STARTED' -or $events[-1].Event -cne 'SESSION_FINISHED' -or
+              @($events|Where-Object {$_.Schema -ne 1 -or !$_.Utc}).Count -or
+              !@($events|Where-Object {$_.Event -ceq 'PROBE_FINISHED' -and $_.Fields.ValidSamples -gt 0}).Count){
+            throw 'E2E: durable log lacks session boundaries or actual measured progress.'
+          }
+          $logged=$events[-1].Fields
+          if ($logged.Queue -cne $queue.Queue -or $logged.Discovered -ne @($queue.Candidates).Count -or
+              $logged.Attempted -ne @($queue.Candidates|Where-Object AttemptedThisRun -eq $true).Count -or $logged.Profiles -ne $fullProfiles.Count -or $logged.ScreeningProfiles -ne $screenProfiles.Count){
+            throw 'E2E: durable log aggregate disagrees with queue receipt.'
+          }
+          $expectedCounts=@{}
+          foreach($row in $queue.Candidates){
+            if ([string]::IsNullOrWhiteSpace([string]$row.Status)){throw 'E2E: empty status.'}
+            $expectedCounts[[string]$row.Status]=1+[int]$expectedCounts[[string]$row.Status]
+          }
+          if ($logged.StatusCounts.Count -ne $expectedCounts.Count){throw 'E2E: status group count mismatch.'}
+          foreach($status in $expectedCounts.Keys){
+            if ($logged.StatusCounts[$status] -ne $expectedCounts[$status]){throw 'E2E: status group count mismatch.'}
+          }
+          Copy-Item -LiteralPath $logs[0].FullName -Destination (Join-Path $env:RUNNER_TEMP 'portable-operational.jsonl')
+          $usedPorts=@(foreach($receipt in Get-ChildItem (Join-Path $root 'owned-server-logs') -Recurse -Filter session.json -File){
+            $session=Get-Content -LiteralPath $receipt.FullName -Raw|ConvertFrom-Json -AsHashtable
+            if ($session.State -cne 'STOPPED'){throw 'E2E: unresolved server receipt.'}
+            if ($session.Port -eq 11435 -or $session.Port -lt 11435){throw 'E2E: foreign preferred port was used.'}
+            $session.Port
+          })
+          if (!$usedPorts.Count){throw 'E2E: no owned server receipts.'}
+          if (@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object {$_.LocalPort -in $usedPorts}).Count){throw 'E2E: private listener survived.'}
+          if(!$qwenMeasured.Count){throw 'CAT-09: no Qwen with verified publication/source and actual valid measured profile.'}
+          [ordered]@{Status='PORTABLE_QUEUE_E2E_PASSED';Commit=$env:GITHUB_SHA;BudgetMinutes=$budgetMinutes;ActualElapsedSeconds=[math]::Round($campaignTimer.Elapsed.TotalSeconds,3);Profiles=$fullProfiles.Count;ScreeningProfiles=$screenProfiles.Count;ValidSamples=$validSamples;Scope='HOSTED_WINDOWS_ONLY';ForeignPreferredPortPreserved=$true;UsedPorts=@($usedPorts|Sort-Object -Unique)}|ConvertTo-Json -Compress|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-e2e-receipt.json')
+      - name: Capture portable store diagnostics even on failure
+        if: always()
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'portable test with spaces/ollama-benchmark-adaptive/state/ollama-benchmark-adaptive/owned-model-stores'
+          if (Test-Path -LiteralPath $root){
+            Get-ChildItem -LiteralPath $root -Recurse -Force|ForEach-Object {
+              [ordered]@{Path=[IO.Path]::GetRelativePath($root,$_.FullName);Directory=$_.PSIsContainer;Attributes=[string]$_.Attributes;Bytes=if(!$_.PSIsContainer){$_.Length}else{0}}
+            }|ConvertTo-Json -Depth 4|Set-Content (Join-Path $env:RUNNER_TEMP 'portable-store-diagnostics.json')
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: real-ollama-ci-receipt
           path: |
             ${{ runner.temp }}/real-ollama-ci-receipt.json
             ${{ runner.temp }}/real-ollama-ci-diagnostics.json
+            ${{ runner.temp }}/real-ollama-cache-transition.json
+            ${{ runner.temp }}/real-ollama-sample-diagnostics.json
+            ${{ runner.temp }}/frontier-real-minimum.json
+            ${{ runner.temp }}/real-ollama-recovery.json
+            ${{ runner.temp }}/real-ollama-phase4.json
+            ${{ runner.temp }}/portable-operational.jsonl
+            ${{ runner.temp }}/portable-cpu-memory.json
+            ${{ runner.temp }}/portable-model-evidence.json
+            ${{ runner.temp }}/portable-qwen-admission.json
+            ${{ runner.temp }}/portable-probe-evidence.json
+            ${{ runner.temp }}/portable-e2e-receipt.json
+            ${{ runner.temp }}/portable-store-diagnostics.json
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success()
         with:
-          name: Ollama-Benchmark-V3.8-validated-candidate
+          name: Ollama-Benchmark-V3.8-hosted-e2e-candidate
           path: |
             ${{ runner.temp }}/package/Ollama-Benchmark-V3.8.ps1
             ${{ runner.temp }}/package/SHA256SUMS.txt

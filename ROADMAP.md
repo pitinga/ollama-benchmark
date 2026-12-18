@@ -1,5 +1,10 @@
 # Ollama Benchmark — Roadmap
 
+## V3.8 — accepted Alpine golden-image direction (2026-12-15 UTC)
+
+[ADR-0002](docs/adr/adr-0002-alpine-functional-vm.md) is the canonical current functional-execution architecture and delivery sequence. One prebuilt Alpine guest on QEMU across Windows/Debian/Ubuntu hosts; native Ollama and PowerShell; no Bubblewrap or guest provisioning at runtime. Embed image and lock in existing single self-extracting PS1. Prior native sandbox plans and guest comparisons are historical/superseded where conflicting; preserve safety, scoring, final gates and historical evidence. Implementation pending; prioritize executable RC1 and physical Windows 10 test.
+
+
 This document preserves long-term product ideas independently of the operational handoff. For the current implementation plan, priorities, and execution status, see [HANDOFF.md](HANDOFF.md) and [V3.8 plan](docs/V3.8-PLAN.md). These exploratory ideas do not change the approved development sequence.
 
 ## Future ideas — alternative inference engines and ternary models
@@ -29,3 +34,44 @@ Recorded 2026-12-05. Exploratory backlog only, not an approved implementation mi
 - Preserve hardware eligibility screening, disk/RAM guards, checkpoint isolation, privacy-safe exports and reproducibility. Include the runtime identity in result and checkpoint compatibility rules; never mix these exploratory results into the legacy campaign. Consider whether the native Go core can support optional backends without coupling the upstream Ollama subcommand to unrelated runtimes.
 
 Source: [original roadmap entry, 2026-12-05](https://github.com/pitinga/ollama-benchmark/blob/1b8b62b27fefb1bb3980cff17cd19baef661bc4f/HANDOFF.md#64-future-ideas--alternative-inference-engines-and-ternary-models-deferred). Restored in this dedicated root roadmap on 2026-12-08.
+
+## V3.9 — separate benchmark execution from model catalog generation
+
+**Status:** Owner-approved roadmap direction (2026-12-11); implementation deferred until V3.8 is completed and reviewed.
+
+**Decision:** Supersede the previously proposed standalone V3.8.1 provenance redesign. V3.9 will concentrate on benchmark execution. Move the existing discovery, collection, classification, source/license audit and hardware-independent GGUF metadata preparation code into the existing independent [pitinga/ollama-model-catalog](https://github.com/pitinga/ollama-model-catalog) repository. Reuse the work already implemented in V3.8 rather than rebuilding it.
+
+| Project | Responsibility |
+| --- | --- |
+| ollama-model-catalog | Discover models, collect and audit metadata, identify families and variants, deduplicate manifests and aliases, maintain provenance and publish a compact versioned catalog. |
+| ollama-benchmark (V3.9) | Consume the published catalog, provide high-level family selection, screen the actual local hardware, navigate model branches, run performance and quality benchmarks, apply adaptive pruning and consolidate reproducible results. |
+
+### Catalog direction
+
+- Publish a compact hierarchical JSON organized by family, generation, variant, parameter size and quantization, with common metadata inherited where appropriate. Favor the family-first structure (for example, Qwen → Qwen 2.5 → general/coder → 0.5B/1.5B/3B/7B → quantizations). Study the exact schema, ordering and MoE representation before implementation; do not equate total parameter count with computational cost.
+- Allow the Benchmark user to select one or several families (for example Qwen, Gemma or both), optionally narrowing to generation/variant. The adaptive executor traverses the selected branches; new catalog entries should not require hard-coded menu changes.
+- Study periodic GitHub Actions generation and incremental refresh: collect only new or changed model manifests where possible, reuse digest-addressed evidence, identify aliases and unavailable models, and retain the last successfully validated publication. Determine update cadence, publication mechanism and size target during the V3.9 design.
+- Publish compact audited technical metadata sufficient for local eligibility screening without repeating bulk source investigations or downloading hundreds of MiB of metadata at each benchmark start. Preserve immutable model identities, catalog/schema version, SHA-256, source confidence and auditable evidence separately from the compact consumer payload.
+- Transfer the unresolved definitive provenance work for the 35 temporarily name-classified sources into the catalog project. Keep the 197 previously investigated sources distinct, distinguish documented distribution from exact upstream weight identity, and retire temporary V3.8 rules only when replacement evidence and regression coverage are adequate.
+- Maintain trust boundaries: verify the consumed catalog and actual manifest/model digest, apply local RAM/disk/runtime/geometry guards and current licensing policy, and preserve campaign reproducibility and historical results. A centrally audited candidate is not automatically a benchmark success or a guarantee of local hardware fit.
+
+### Migration boundary
+
+Finish V3.8 using its current approved approach. In V3.9, inventory and migrate catalog-side code, fixtures and evidence; establish the versioned producer/consumer contract and compatibility tests before removing duplicated discovery/audit responsibilities from the Benchmark. Benchmark performance and quality criteria, model-store safety and release gates remain unchanged. No V3.9 code migration, repository setup, schedule activation or release is authorized by this roadmap entry alone.
+
+## Architecture and Clean Code review backlog (2026-12-14)
+
+**Status:** analysis and prioritization only. Reliability corrections approved and implemented separately: see [review disposition and verification](docs/V3.8-REVIEW-RELIABILITY-CYCLE.md). No blanket refactoring or architecture migration authorized.
+
+- A1: inventory dot-sourcing dependency graph, declare public/internal APIs and isolate callback/logger state; test module ordering, scopes and packaging before any psm1 extraction.
+- A2: unify OLLAMA_MODELS precedence and exact executable identity at appropriate boundaries; preserve protected-store path and live resource rechecks.
+- A3: extract focused platform adapters and hash-verified repository readers, keep acquisition/recovery and ownership transactions intact; test Windows cross-session and non-elevated behavior.
+- A4: separate cohesive responsibilities and improve readability incrementally; coordinate catalog classification and metadata boundaries with V3.9, no duplicate migration effort. Do not split by file size alone, apply global formatting, change acceptance or disable analyzer checks.
+
+## V3.8 — Phase C independent functional evaluation review (2026-12-14)
+
+**Status:** REV-05 suspended by owner; architecture proposal under review, implementation and release scope not approved. See [Phase C architecture](docs/V3.8-PHASE-C-ARCHITECTURE.md). Retain the default local PowerShell/Ollama-only contract. Proposed separate generation and isolated test execution with versioned local file jobs and verified returned receipts; preserve adaptive screening, highest qualified context, independent retrieval/heuristics, corpus provenance and no scoring of deferred tasks. No external transport, worker or new infrastructure selected. Do not resume RocketMQ repair until design and relevant scope decided. Existing release gates remain unchanged.
+
+### Native sandbox provider POC (owner approved 2026-12-14)
+
+[Design and qualification plan](docs/V3.8-NATIVE-SANDBOX-POC.md). Cross-platform native Windows and Linux candidate providers, no mandatory Docker; keep evaluator independent from generation and provider selection. Increment 1 is read-only prerequisite inventory and contract tests, not isolation approval. Actual provider enforcement, runtime equivalence, RAM budget and packaging remain pending. No unsafe execution fallback, no weakening release gates, REV-05 remains suspended.

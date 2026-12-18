@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "status": "HISTORICAL_CONTROL_REJECTION_NOT_A_VERIFIED_TASK",
+  "source_commit": "c40a12fcdb8d4375273a6cb7397c2960faaf4a35",
+  "workflow_run_id": 47797262870,
+  "workflow_job_id": 146554526933,
+  "artifact_id": 16049862939,
+  "receipt": {
+    "schema": 1,
+    "suite": "swe-polybench-java",
+    "id": "google__gson-2549",
+    "base_commit": "5471932375be4bb0c27a8a1d38f9f4566d6da7db",
+    "inventory_sha256": "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb",
+    "review_sha256": "540601bf9f066f40c342fb44589db565f0bbf33ada1a7578289909cbca4d23e5",
+    "controls_verified": false,
+    "status": "CONTROL_MISMATCH_OR_INFRASTRUCTURE",
+    "catalog_sha256": "21782d0e449879b48877539ee5e09a5663dd551ac49325b1567310058bed4766",
+    "upstream_image_id": "sha256:0babceda9ba919037873fe6811fc43fbfcc7c7ecc9b29ebcdf07b60aab359553",
+    "recipe_sha256": "5fd953c14b1b0d4709c97004f5608ff4e049a04a68b8b57147c9b14748484661",
+    "derived_image_id": "sha256:a667421cfd711ebf1fe6ea8e704e1b5ed82865970104c8d92b057396a28f551d",
+    "task_identity": "7e229768294ddb6a1c682eee4c353fdbbbdb350ff4e1ec38756bef9fb054fbe5",
+    "rejection": {
+      "identity": "7e229768294ddb6a1c682eee4c353fdbbbdb350ff4e1ec38756bef9fb054fbe5",
+      "suite": "swe-polybench-java",
+      "id": "google__gson-2549",
+      "reason": "Reference did not resolve all expected tests",
+      "phase": "GOLD",
+      "evidence": {
+        "status": "FAIL",
+        "reason": "PATCH_OUTSIDE_REVIEWED_SOURCE"
+      }
+    },
+    "sha256": "d52df1e79e8fa297fa69f049077c747a65955698cc53e596a2f55e93d8e67b85"
+  }
+}

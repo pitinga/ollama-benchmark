@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "status": "HISTORICAL_CONTROL_EVIDENCE_NOT_A_CURRENT_TASK_BUNDLE",
+  "source_commit": "c40a12fcdb8d4375273a6cb7397c2960faaf4a35",
+  "workflow_run_id": 47797262870,
+  "workflow_job_id": 146554527451,
+  "artifact_id": 16050750023,
+  "receipt": {
+    "schema": 1,
+    "suite": "swe-polybench-java",
+    "id": "google__gson-2475",
+    "base_commit": "7b5629bcfca156051253db7d6f6510db5862a967",
+    "inventory_sha256": "d7f333c6476463983fa234811a3300be74945d007375a5f1488e95c5f6277bdb",
+    "review_sha256": "c1a95214fd8ca734a69e96456161df8ff6f3b5c46992efc9903a264097e0c2fc",
+    "controls_verified": true,
+    "status": "VERIFIED",
+    "catalog_sha256": "21782d0e449879b48877539ee5e09a5663dd551ac49325b1567310058bed4766",
+    "upstream_image_id": "sha256:a4417b8dfc7de7b0338809ab9a3c406c61a53087e6650d5d96f2653f002fdf2a",
+    "recipe_sha256": "78ce9e5a9672f54148004266a0b67ca7bb11b155c013fd22e25e61be9084396b",
+    "derived_image_id": "sha256:abc47d00bbb2c57b286a7c26c6cbec5bb926b12fc4dfa889f653dfef74ddb985",
+    "task_identity": "d95802e12b3317e2ed94f6c90027bb5f5cb7e513be3e3a04b2e006490736e86f",
+    "control_identity": "d95802e12b3317e2ed94f6c90027bb5f5cb7e513be3e3a04b2e006490736e86f",
+    "control_counts": {
+      "expected_tests": 55,
+      "base_passed_tests": 53,
+      "reference_passed_tests": 55
+    },
+    "base": "FAIL_WITH_EXACT_TRANSITIONS",
+    "gold": "PASS",
+    "sha256": "b9d24e60db1528815eebd9e5717010c1004b51cf9defdc6a36aec5987337d317"
+  }
+}

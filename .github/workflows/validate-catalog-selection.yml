@@ -1,0 +1,247 @@
+name: Validate Catalog Selection
+on:
+  workflow_dispatch:
+    inputs:
+      catalog_run_id:
+        description: Prior CAT-01 run containing a verified catalog artifact
+        default: '48365242349'
+        required: true
+      catalog_sha256:
+        description: Exact immutable catalog SHA-256
+        default: '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8'
+        required: true
+      resume_run_id:
+        description: Prior classified artifact run (empty for fresh sweep)
+        default: '48841831323'
+        required: false
+      resume_selection_sha256:
+        description: Prior classified snapshot SHA-256 (empty for fresh sweep)
+        default: 'cc4d17ebe9cac38995d247d06c1dc635d748775a719dc3ecc852cdb2a5479f37'
+        required: false
+      compare_qwen_payload:
+        description: Run bounded research comparison (about 5 GB download)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: catalog-selection-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source-selection:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: catalog-coverage-evidence
+          path: ${{ runner.temp }}/accepted-catalog
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.catalog_run_id || '48365242349' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: github.event_name == 'push' || inputs.resume_run_id != ''
+        with:
+          name: catalog-selection-evidence
+          path: ${{ runner.temp }}/previous-selection
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.resume_run_id || '48841831323' }}
+      - name: Verify accepted catalog and classify observed tags
+        shell: pwsh
+        env:
+          CATALOG_SHA: ${{ inputs.catalog_sha256 || '98d8d921914ca1a3728e1886c12cae9470fa30915c8e49cafa8f2698c212b5a8' }}
+          RESUME_SHA: ${{ github.event_name == 'push' && 'cc4d17ebe9cac38995d247d06c1dc635d748775a719dc3ecc852cdb2a5479f37' || inputs.resume_selection_sha256 }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:CATALOG_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid catalog SHA.'}
+          $source=@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'accepted-catalog') -Recurse -File -Filter "$($env:CATALOG_SHA).json")
+          if($source.Count -ne 1 -or (Get-FileHash -LiteralPath $source[0].FullName -Algorithm SHA256).Hash -ine $env:CATALOG_SHA){throw 'SELECTION: accepted catalog not found or changed.'}
+          $root=Join-Path $PWD 'ollama-benchmark-adaptive/catalogs'
+          $null=New-Item -ItemType Directory -Path $root -Force
+          Copy-Item -LiteralPath $source[0].FullName -Destination (Join-Path $root "$($env:CATALOG_SHA).json")
+          $parent=''
+          if($env:RESUME_SHA){
+            if($env:RESUME_SHA -cnotmatch '^[a-f0-9]{64}$'){throw 'SELECTION: invalid resume SHA.'}
+            $old=@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'previous-selection') -Recurse -File -Filter "$($env:RESUME_SHA).json")
+            if($old.Count -ne 1 -or (Get-FileHash -LiteralPath $old[0].FullName -Algorithm SHA256).Hash -ine $env:RESUME_SHA){throw 'SELECTION: prior snapshot not found or changed.'}
+            Copy-Item -LiteralPath $old[0].FullName -Destination (Join-Path $root "$($env:RESUME_SHA).json")
+            $parent=$env:RESUME_SHA
+          }
+          if(!$parent){throw 'SELECTION: V3.8 name-rule finalization requires the verified prior snapshot.'}
+          $receipt=& ./Get-Ollama-AdaptiveSelection.ps1 -CatalogSha256 $env:CATALOG_SHA -ResumeSelectionSha256 $parent -OllamaVersion '0.40.21' -FinalizePendingByName -PassThru
+          if($receipt.Csv.Rows -ne $receipt.ObservedTags -or $receipt.ParentSelectionSha256 -cne $parent){throw 'SELECTION: inventory or resume changed.'}
+          if($receipt.TemporaryNameResolution.ReviewedRepositoryCount -ne 35 -or $receipt.TemporaryNameResolution.UnresolvedRepositoryCount -ne 0){throw 'SELECTION: residual 35 not resolved by owner-approved rules.'}
+          if(!$receipt.TemporaryNameTechnicalCandidates){throw 'SELECTION: no technical candidates produced by temporary rules.'}
+          Write-Host "Temporary name resolutions: $($receipt.TemporaryNameResolution.ReviewedRepositoryCount); technical tags: $($receipt.TemporaryNameTechnicalCandidates)"
+          $receipt.TemporaryNameResolution.Repositories|ForEach-Object {[pscustomobject]$_}|Format-Table Repository,ActualDeveloper,Status -AutoSize|Out-Host
+          $receipt|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-receipt.json') -Encoding utf8
+          Write-Host "Exact matches before rules: $($receipt.PublisherDiscovery.ExactMatchedVariantsBeforeRules); original cards attempted: $($receipt.PublisherDiscovery.OriginalCardsAttempted); rule technical candidates: $($receipt.RuleTechnicalCandidates)"
+          $receipt.RuleTechnicalDevelopers|Format-Table|Out-Host
+      - name: Validate real automatic admission from classified catalog
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $receipt=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-receipt.json') -Raw|ConvertFrom-Json -AsHashtable
+          foreach($module in @('Policy','Metadata','Catalog','RemoteCatalog','SourceInventory','Hardware','Compression','Scheduler','Qualification','Transport','Advanced','Runtime','Checkpoint','Campaign','Functional','Heuristic','Reports','Download','PrivateStore','OwnedServer','PrivatePilot','PrivateQueue','PrivateBroker','PrivateQuality','AutoReview','AutoInputs')){
+            . (Join-Path $PWD "adaptive/$module.ps1")
+          }
+          $root=Join-Path $env:RUNNER_TEMP 'selection-admission'
+          $null=New-Item -ItemType Directory -Path $root -Force
+          $ram=[long]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory)
+          if($ram -le 0){throw 'SELECTION: hosted hardware memory not observed.'}
+          $identity=[ordered]@{Schema=1;Policy='CAT02_HOSTED_ADMISSION';TotalRamBytes=$ram;PinnedCatalogSha256=$receipt.Sha256}
+          # This is metadata admission only, not an inference campaign.
+          # AutoInputs allocates 20% of the input budget after a 90s reserve.
+          # Five minutes yielded just 42s, exhausted by bootstrap and Qwen2.5.
+          # Keep the existing 20-minute job cap and all byte/RAM/model gates.
+          $inputs=Get-AdaptiveAutomaticQueueInputs $root $identity ([datetime]::UtcNow.AddMinutes(20)) -PinnedCatalogPath $receipt.Path -PinnedCatalogSha256 $receipt.Sha256 -Review {
+            param($catalog,$sha,$until,$ram)
+            $seconds=[math]::Floor(($until-[datetime]::UtcNow).TotalSeconds)
+            Write-Host "CAT-02 actual review budget: $seconds seconds"
+            if($seconds -lt 180){throw 'SELECTION: insufficient dedicated admission review budget.'}
+            New-AdaptiveAutomaticReviews $catalog $sha $until $ram
+          }
+          $catalog=Read-AdaptiveRemoteCatalog $inputs.Catalog.Path $inputs.Catalog.Sha256 '0.40.21'
+          if($catalog.SelectionPolicy -cne 'REVIEWED_SOURCE_V1'){throw 'SELECTION: strict policy missing.'}
+          if((Get-FileHash -LiteralPath $inputs.Review.Path -Algorithm SHA256).Hash -ine $inputs.Review.Sha256){throw 'SELECTION: review snapshot changed.'}
+          $reviews=Read-AdaptiveStageJson $inputs.Review.Path
+          Copy-Item -LiteralPath $inputs.Review.Path -Destination (Join-Path $env:RUNNER_TEMP 'selection-review.json')
+          $queue=New-AdaptivePrivateQueue $catalog $reviews
+          $new=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and $_.InitialStatus -ceq 'PENDING'})
+          $waiting=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1' -and $_.InitialStatus -ceq 'WAITING_Q4_EVIDENCE'})
+          $result=[ordered]@{Scope='ACTUAL_AUTOMATIC_QUEUE_ADMISSION_NO_INFERENCE';CatalogSha256=$inputs.Catalog.Sha256;ReviewSha256=$inputs.Review.Sha256;HostRamBytes=$ram
+            NewAdmitted=@($new|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Developer=$_.SelectionDecision.ActualDeveloper;Status=$_.InitialStatus}})
+            WaitingQ4=@($waiting|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus}})
+            RuleCandidateOutcomes=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'RULE_VERIFIED_FIRST_PARTY_SOURCE_V1'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus;ReviewStatus=$_.ReviewStatus}})
+          }
+          Write-Host "New rule-bound admitted manifests: $($new.Count); waiting Q4: $($waiting.Count)"
+          # The prior full comparison established different tensor data.
+          # Exact upstream matches and publisher-documented official Ollama
+          # distribution are independent evidence types; never label one
+          # as the other. Require a real Qwen admission, not a name match.
+          $qwenNew=@($queue|Where-Object {$_.InitialStatus -ceq 'PENDING' -and $_.SelectionDecision.ActualDeveloper -ceq 'Alibaba / Qwen' -and
+            $_.Candidate.SelectionEvidence.Method -cin @('RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1')})
+          $result.QwenAdmitted=@($qwenNew|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Method=$_.Candidate.SelectionEvidence.Method;Confidence=$_.SelectionDecision.Confidence}})
+          # Preserve both gates and all relevant failure evidence before throwing.
+          $sourceByName=@{}
+          foreach($candidate in $catalog.Candidates){
+            if($candidate.SelectionEvidence.Method -cin @('RULE_VERIFIED_FIRST_PARTY_SOURCE_V1','PUBLISHER_DOCUMENTED_REGISTRY_V1')){
+              $sourceByName[$candidate.Name]=$candidate.SelectionEvidence.Method
+            }
+          }
+          $result.VerifiedSourceReviewOutcomes=@($reviews.Outcomes|Where-Object {$sourceByName.ContainsKey($_.Name)}|ForEach-Object {
+            [ordered]@{Name=$_.Name;Digest=$_.Digest;Method=$sourceByName[$_.Name];Status=$_.Status;ReviewIssue=$_.ReviewIssue;ErrorType=$_.ErrorType;ErrorSha256=$_.ErrorSha256}
+          })
+          $result.TemporaryNameQueueOutcomes=@($queue|Where-Object {$_.Candidate.SelectionEvidence.Method -ceq 'OWNER_APPROVED_NAME_REGEX_V38'}|ForEach-Object {@{Name=$_.Name;Digest=$_.Digest;Status=$_.InitialStatus;ReviewStatus=$_.ReviewStatus}})
+          $result.PreferredGoogleOutcomes=@($reviews.Outcomes|Where-Object {$_.Name -match '^(gemma3|codegemma):'}|ForEach-Object {
+            [ordered]@{Name=$_.Name;Status=$_.Status;ReviewIssue=$_.ReviewIssue}
+          })
+          $result.LegacyGoogleDeferred=@($reviews.Outcomes|Where-Object Status -ceq 'DEFERRED_OWNER_PRIORITY_V38').Count
+          Write-Host "Legacy Google deferred: $($result.LegacyGoogleDeferred)"
+          $result.PreferredGoogleOutcomes|ForEach-Object {[pscustomobject]$_}|Format-Table Name,Status,ReviewIssue -AutoSize|Out-Host
+          # Reconcile every observed tag through the actual admission queue.
+          $outcomeByName=@{}
+          foreach($outcome in $reviews.Outcomes){
+            if($outcomeByName.ContainsKey($outcome.Name)){throw 'CAT-07: duplicate review name.'}
+            $outcomeByName[$outcome.Name]=$outcome
+          }
+          $queueNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $allRows=@(foreach($node in $queue){
+            if(!$queueNames.Add($node.Name)){throw 'CAT-07: duplicate queue name.'}
+            $o=$outcomeByName[$node.Name]
+            if($o -and $o.Digest -cne $node.Digest){throw 'CAT-07: review/queue digest mismatch.'}
+            $b=Get-AdaptivePrivateReviewedBranch $node
+            [ordered]@{Name=$node.Name;Family=$node.Family;Tag=$node.Tag;Digest=$node.Digest;Quantization=$node.Quantization;SizeBytes=$node.SizeBytes;ParametersB=$node.ParametersB
+              CatalogStatus=$node.Candidate.Status;MetadataIssue=$node.Candidate.MetadataIssue;InventoryStatus=$node.Candidate.InventoryStatus
+              SelectionStatus=$node.SelectionDecision.Status;SelectionReason=$node.SelectionDecision.Reason;Developer=$node.SelectionDecision.ActualDeveloper
+              Confidence=$node.SelectionDecision.Confidence;SourceRevision=$node.SelectionDecision.SourceRevision
+              ReviewStatus=$o.Status;ReviewIssue=$o.ReviewIssue;GeometryDiagnostic=$o.GeometryDiagnostic;RequiredRamBytes=$o.RequiredRamBytes
+              DeficitBytes=$o.DeficitBytes;LicenseAuthorization=$node.Review.LicensePolicy.Authorization;QueueStatus=$node.InitialStatus
+              BranchKey=$b.Key;BranchEvidenceSha256=$b.EvidenceSha256;InferencePerformed=$false}
+          })
+          if($allRows.Count -ne $catalog.Candidates.Count -or $allRows.Count -ne $receipt.ObservedTags -or @($catalog.Candidates|Where-Object {!$queueNames.Contains($_.Name)}).Count){throw 'CAT-07: queue inventory mismatch.'}
+          $reviewable=@($catalog.Candidates|Where-Object Status -ceq 'REMOTE_REVIEW_REQUIRED')
+          if($reviewable.Count -ne $outcomeByName.Count -or @($reviewable|Where-Object {!$outcomeByName.ContainsKey($_.Name)}).Count){throw 'CAT-07: review coverage mismatch.'}
+          $inventory=Get-AdaptivePrivateBranchInventory $queue
+          $aggregate=Get-AdaptiveAdmissionInventorySummary $allRows
+          if($aggregate.Observed -ne $receipt.ObservedTags -or $aggregate.FamilySummary.Count -ne @($catalog.FamilySummary).Count){throw 'CAT-07: aggregate coverage mismatch.'}
+          $queueDocument=[ordered]@{Schema=1;Scope='ADMISSION_ONLY';Commit=$env:GITHUB_SHA;CatalogSha256=$inputs.Catalog.Sha256;ReviewSha256=$inputs.Review.Sha256
+            Observed=$allRows.Count;ReviewOutcomes=$outcomeByName.Count;BranchInventory=$inventory;QueueCounts=$aggregate.QueueCounts;FamilySummary=$aggregate.FamilySummary;Rows=$allRows}
+          $queuePath=Join-Path $env:RUNNER_TEMP 'selection-queue.json'
+          $queueDocument|ConvertTo-Json -Depth 16|Set-Content -LiteralPath $queuePath -Encoding utf8
+          $result.QueueSha256=(Get-FileHash -LiteralPath $queuePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $result.QueueRows=$allRows.Count
+          $result.BranchInventory=$inventory
+          $qwenBranches=@($allRows|Where-Object {$_.Family -ceq 'qwen2.5' -and $_.QueueStatus -ceq 'PENDING' -and $_.BranchKey}|Group-Object -Property {[string]$_['BranchKey']})
+          if(!@($qwenBranches|Where-Object {@($_.Group|ForEach-Object {$_['ParametersB']}|Sort-Object -Unique).Count -ge 2}).Count){throw 'CAT-09: no actual comparable Qwen2.5 size branch.'}
+          $aggregate.QueueCounts|ForEach-Object {[pscustomobject]$_}|Format-Table Status,Count -AutoSize|Out-Host
+          Write-Host "CAT-07 queue rows: $($allRows.Count); CAT-09 verified branch candidates: $($inventory.VerifiedCandidates); verified branches: $($inventory.VerifiedBranches)"
+          $result.ManifestAttempts=$reviews.ManifestAttempts
+          $result.PrefixBytesCharged=$reviews.PrefixBytesCharged
+          $result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'selection-admission.json') -Encoding utf8
+          $result.VerifiedSourceReviewOutcomes|ForEach-Object {[pscustomobject]$_}|Format-Table Name,Method,Status,ReviewIssue -AutoSize|Out-Host
+          Write-Host "Qwen PENDING manifests: $($qwenNew.Count); exact upstream technical tags: $($receipt.QwenRuleTechnicalCandidates); documented distribution technical tags: $($receipt.QwenDocumentedTechnicalCandidates)"
+          $failures=@()
+          if(!$new.Count){$failures+='no new exact-source rule-bound model actually admitted'}
+          if(!$receipt.QwenTechnicalCandidates -or !$qwenNew.Count){$failures+='no verified-source Qwen actually admitted'}
+          if($failures.Count){throw ('SELECTION: '+($failures -join '; ')+'.')}
+      - name: Measure CAT-06 on the accepted frozen sample only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $sha='0e6238abcfefff5889f129cbf9449c8810d4b362408f2b4fedc05dde4f87ab34'
+          $discovery=@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'accepted-catalog') -Recurse -File -Filter "$sha.json")
+          if($discovery.Count -ne 1){throw 'CAT-06: pinned discovery missing.'}
+          foreach($workers in @(1,8,16,32)){
+            & pwsh -NoProfile -File ./Measure-Ollama-AdaptiveCatalog.ps1 -DiscoveryPath $discovery[0].FullName -DiscoverySha256 $sha -ThrottleLimit $workers -OutputPath (Join-Path $env:RUNNER_TEMP "cat06-measure-$workers.json")
+            if($LASTEXITCODE){throw "CAT-06: measurement failed at throttle $workers."}
+          }
+          $measurements=@(foreach($workers in @(1,8,16,32)){Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP "cat06-measure-$workers.json")|ConvertFrom-Json -AsHashtable})
+          if(@($measurements.RowIdentitySha256|Sort-Object -Unique).Count -ne 1 -or @($measurements|Where-Object {$_.Observed -ne 32 -or $_.Resolved -ne 32 -or $_.NetworkBytes -le 0 -or $_.NetworkRequestCount -lt 32 -or $null -eq $_.NetworkRetryCount}).Count){throw 'CAT-06: sample/telemetry acceptance failed.'}
+          $measurements|ForEach-Object {[pscustomobject]$_}|Format-Table Throttle,WallSeconds,CpuSeconds,ProcessPeakWorkingSetBytes,NetworkBytes,NetworkRequestCount,NetworkRetryCount -AutoSize
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: catalog-selection-evidence
+          path: |
+            ollama-benchmark-adaptive/catalogs/*.json
+            ollama-benchmark-adaptive/catalogs/*.csv
+            ${{ runner.temp }}/selection-receipt.json
+            ${{ runner.temp }}/selection-batches.json
+            ${{ runner.temp }}/selection-admission.json
+            ${{ runner.temp }}/selection-review.json
+            ${{ runner.temp }}/selection-queue.json
+            ${{ runner.temp }}/cat06-measure-*.json
+          if-no-files-found: warn
+  qwen-payload-research:
+    if: inputs.compare_qwen_payload == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - name: Run diagnostic controls
+        run: python tools/compare_gguf_payload.py --self-test
+      - name: Compare one pinned Qwen3 4B pair (no inference)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python -c 'import shutil; assert shutil.disk_usage(".").free > 6500000000, "Insufficient free disk"'
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 420 --max-filesize 2497280480 --output ollama.gguf 'https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f'
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 420 --max-filesize 2497280256 --output upstream.gguf 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf'
+          python "$GITHUB_WORKSPACE/tools/compare_gguf_payload.py" ollama.gguf upstream.gguf --left-sha 3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f --right-sha 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5 --left-size 2497280480 --right-size 2497280256 > qwen-payload-research.json
+          cat qwen-payload-research.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: qwen-payload-research
+          path: ${{ runner.temp }}/qwen-payload-research.json
+          if-no-files-found: warn

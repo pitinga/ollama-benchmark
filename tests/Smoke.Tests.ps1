@@ -26,9 +26,17 @@ $proc=$null
 try {
     $mock=Join-Path $PSScriptRoot 'mock_ollama.py'
     $proc=Start-Process -FilePath python -ArgumentList @(('"{0}"' -f $mock),('"{0}"' -f $ready)) -PassThru -NoNewWindow
-    for ($i=0;$i -lt 100 -and !(Test-Path $ready);$i++) {if ($proc.HasExited) {throw 'Mock server exited'};Start-Sleep -Milliseconds 100}
-    if (!(Test-Path $ready)) {throw 'Mock server startup timed out'}
-    $base='http://127.0.0.1:'+(Get-Content $ready -Raw).Trim()
+    $port=0
+    for ($i=0;$i -lt 100;$i++) {
+        if ($proc.HasExited) {throw 'Mock server exited'}
+        if (Test-Path -LiteralPath $ready) {
+            $value=[string](Get-Content -LiteralPath $ready -Raw)
+            if ([int]::TryParse($value.Trim(),[ref]$port) -and $port -gt 0 -and $port -le 65535) {break}
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($port -le 0 -or $port -gt 65535) {throw 'Mock server startup timed out'}
+    $base="http://127.0.0.1:$port"
     $script:models=[ordered]@{'mock:3b'=2.0}
     $script:state=[ordered]@{PendingDownload=$null;DownloadBudgetUsed=0.0}
     $script:RetryDelaySeconds=0
