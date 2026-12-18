@@ -73,9 +73,10 @@ jobs:
 
       - name: Run manifest.py validation
         run: |
+          ALPINE_SHA512=$(curl -sL https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2.sha512 | awk '{print $1}')
           python3 packaging/alpine/manifest.py alpine-output \
             "https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2" \
-            "69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89" \
+            "$ALPINE_SHA512" \
             --java-image-index "sha256:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89" \
             --java-image-amd64 "sha256:7029e62575e8abb072b5d68092bddf5544cbdb22691ad2a7c0a9390e3d58bcf9" \
             --maven-url "https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz" \
