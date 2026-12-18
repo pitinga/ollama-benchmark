@@ -32,7 +32,7 @@ class ManifestTests(unittest.TestCase):
     def test_manifest_generates_runtimes_section(self):
         """Verify manifest.json contains runtimes section with java and maven."""
         subprocess.run(
-            [sys.executable, "packaging/alpine/manifest.py",
+            [sys.executable, "manifest.py",
              str(self.output),
              "https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2",
              "a" * 128,
@@ -40,7 +40,7 @@ class ManifestTests(unittest.TestCase):
              "--java-image-amd64", "sha256:7029e62575e8abb072b5d68092bddf5544cbdb22691ad2a7c0a9390e3d58bcf9",
              "--maven-url", "https://archive.apache.org/dist/maven/maven-3/3.10.1/binaries/apache-maven-3.10.1-bin.tar.gz",
              "--maven-sha512", "8af2fcc48ee6b8f8fc0b21054226e14404b88500df6483cdeb3ae603408f6de27b1397ac591a9fb0d98fee64f4f624fee1383efd25b8998786cda1598fb9ea39"],
-            cwd=Path(__file__).resolve().parent.parent,
+            cwd=Path(__file__).resolve().parent,
             check=True,
             capture_output=True,
         )
@@ -67,7 +67,7 @@ class ManifestTests(unittest.TestCase):
     def test_manifest_validates_source_sha512(self):
         """Verify manifest.py rejects invalid SHA512."""
         result = subprocess.run(
-            [sys.executable, "packaging/alpine/manifest.py",
+            [sys.executable, "manifest.py",
              str(self.output),
              "https://example.com/image.qcow2",
              "invalid_sha512",
@@ -75,7 +75,7 @@ class ManifestTests(unittest.TestCase):
              "--java-image-amd64", "sha256:def",
              "--maven-url", "https://example.com/maven.tar.gz",
              "--maven-sha512", "a" * 128],
-            cwd=Path(__file__).resolve().parent.parent,
+            cwd=Path(__file__).resolve().parent,
             check=False,
             capture_output=True,
         )
@@ -87,11 +87,11 @@ class ManifestTests(unittest.TestCase):
             "qemu-guest-agent-1.2.3-r4.apk\nqemu-guest-agent-1.2.3-r4.apk\npython3-3.11.4-r0.apk\n"
         )
         result = subprocess.run(
-            [sys.executable, "packaging/alpine/manifest.py",
+            [sys.executable, "manifest.py",
              str(self.output),
              "https://example.com/image.qcow2",
              "a" * 128],
-            cwd=Path(__file__).resolve().parent.parent,
+            cwd=Path(__file__).resolve().parent,
             check=False,
             capture_output=True,
         )
