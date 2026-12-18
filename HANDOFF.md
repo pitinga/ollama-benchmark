@@ -1,5 +1,15 @@
 # Project handoff — Ollama Benchmark
 
+## V3.8 — Alpine cgroup positive control blocked by guest cgroup v2 setup (2026-12-18 UTC)
+
+Source commit `4686b53` on `feature/v3.8-adaptive` (PR #3 remains draft). [Run 50303862404](https://github.com/pitinga/ollama-benchmark/actions/runs/50303862404), job `155164450748`, completed `failure` in 5m30s.
+
+**Verified PASS evidence:** `Local fixture unit checks` (4/4), `Install QEMU and image build dependencies`, `Build golden Alpine image offline` (Alpine 3.25 APK drift fix confirmed), `Verify image identity`, `QGA-01` (`Alpine 3.25.1`), `QGA-02` (`guest-ping`), `QGA-03` (`guest-info` QGA `11.1.4`), `QGA-04` (`uname` `7.3.9-0-virt`), `QGA-05/06`, `QGA-07`, `QGA-08` (UID `1001`), `QGA_EXEC_TESTS_PASS`, and `ALPINE_GUEST_TOOLS_AND_ISOLATED_NIC_PASS` (`Python 3.14.11`, `Node v26.15.1`, Java, Maven, `lo`-only NIC).
+
+**Blocker (`Boot disposable guest and run fixed fixture through QGA`):** `probe_with_fixture.py` `PREPARE` exited `1` with empty `stdout`/`stderr` when checking `/sys/fs/cgroup/cgroup.controllers` and enabling `+cpu +memory +pids`. This indicates unified cgroup v2 is not mounted/enabled at `/sys/fs/cgroup` in the Alpine `tiny` image (OpenRC `cgroups` service and/or `rc_cgroup_mode="unified"` in `/etc/rc.conf` not configured).
+
+**Remaining work / next action:** Upon owner authorization, configure OpenRC unified cgroup v2 in `packaging/alpine/build.sh` (`rc-update add cgroups sysinit` and `rc_cgroup_mode="unified"` in `/etc/rc.conf`), add stderr failure diagnostics to `PREPARE` in `packaging/alpine/probe_with_fixture.py`, update the one-shot commit gate in `.github/workflows/alpine-cgroup-fixture-once.yml`, re-run the Alpine cgroup positive control, and remove the temporary workflow after collecting evidence. Documentation-only checkpoint commit; no code changes, CI run, merge, or release.
+
 ## V3.8 — Alpine 3.25.x QGA probe update and cgroup positive control rerun (2026-12-18 UTC)
 
 Prior commit `dd766a5` on `feature/v3.8-adaptive` ([Run 50302755962](https://github.com/pitinga/ollama-benchmark/actions/runs/50302755962), job `155160662921`) passed `Local fixture unit checks`, `Install QEMU and image build dependencies`, `Build golden Alpine image offline`, and `Verify image identity` (confirming the Alpine 3.25 APK drift fix), and passed `QGA-02 guest-ping` and `QGA-03 guest-info (11.1.4)`. `Boot disposable guest and run fixed fixture through QGA` failed at `packaging/alpine/probe.py:125` because the signed `v3.25` APK snapshot upgraded `alpine-release` so `/etc/os-release` reported `VERSION_ID=3.25.1` instead of `3.25.0`.
