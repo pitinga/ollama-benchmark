@@ -137,14 +137,27 @@ function Invoke-AdaptivePrivateStorePromotion {
             if ($journal.Schema -ne 1 -or $journal.ManifestDigest -cne $digest -or $journal.ModelName -cne $layout.ModelName -or
                 $journal.TransactionId -cnotmatch '^[a-f0-9]{32}$' -or $journal.State -cnotin @('INTENT','DONE','REARMED')) {throw 'STORE: invalid promotion journal.'}
         } else {
-            if ($receipt.Status -cne 'STAGED_NOT_INSTALLED' -or [IO.Directory]::Exists($layout.Directory) -or [IO.File]::Exists($layout.Directory)) {throw 'STORE: refusing to claim preexisting destination.'}
-            foreach($desc in $descriptors) {
-                $from=Assert-AdaptiveStagePath (Join-Path $source "sha256-$($desc.Digest)")
-                if ((Get-AdaptiveStagedBlobHash $from $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: source digest mismatch.'}
+            if ($receipt.Status -cne 'STAGED_NOT_INSTALLED') {throw 'STORE: invalid stage receipt.'}
+            if (-not ([IO.Directory]::Exists($layout.Directory) -or [IO.File]::Exists($layout.Directory))) {
+                foreach($desc in $descriptors) {
+                    $from=Assert-AdaptiveStagePath (Join-Path $source "sha256-$($desc.Digest)")
+                    if ((Get-AdaptiveStagedBlobHash $from $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: source digest mismatch.'}
+                }
+                $journal=[ordered]@{Schema=1;ManifestDigest=$digest;ModelName=$layout.ModelName
+                    TransactionId=[guid]::NewGuid().ToString('N');State='INTENT';StartedUtc=[datetime]::UtcNow.ToString('o')}
+                Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal)
             }
-            $journal=[ordered]@{Schema=1;ManifestDigest=$digest;ModelName=$layout.ModelName
-                TransactionId=[guid]::NewGuid().ToString('N');State='INTENT';StartedUtc=[datetime]::UtcNow.ToString('o')}
-            Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal)
+            # Se o destino já existe, reusa o TransactionId do owner existente
+            # (promoção prévia do mesmo modelo para o mesmo private store).
+            if ([IO.File]::Exists($layout.Owner)) {
+                $existingOwner=Read-AdaptiveStageJson $layout.Owner
+                if ($existingOwner.Schema -eq 1 -and $existingOwner.Storage -ceq 'PRIVATE_SINGLE_DIGEST' -and
+                    $existingOwner.ManifestDigest -ceq $digest) {
+                    $journal=[ordered]@{Schema=1;ManifestDigest=$digest;ModelName=$layout.ModelName;
+                        TransactionId=$existingOwner.TransactionId;State='DONE';StartedUtc=$existingOwner.StartedUtc}
+                    Write-AdaptiveAtomicBytes $journalPath (Get-AdaptiveJsonBytes $journal)
+                }
+            }
         }
         $null=Assert-AdaptiveStagePath $layout.Directory -MayNotExist
         $null=[IO.Directory]::CreateDirectory($layout.Directory)
@@ -174,19 +187,21 @@ function Invoke-AdaptivePrivateStorePromotion {
         }
         $null=Assert-AdaptiveStagePath $layout.Blobs -MayNotExist
         $null=[IO.Directory]::CreateDirectory($layout.Blobs)
-        foreach($desc in $descriptors) {
-            & $guard
-            $from=Assert-AdaptiveStagePath (Join-Path $source "sha256-$($desc.Digest)") -MayNotExist
-            $to=Assert-AdaptiveStagePath (Join-Path $layout.Blobs "sha256-$($desc.Digest)") -MayNotExist
-            $hasSource=[IO.File]::Exists($from);$hasDestination=[IO.File]::Exists($to)
-            if ($hasSource -eq $hasDestination -or ($journal.State -ceq 'DONE' -and $hasSource)) {throw 'STORE: missing or ambiguous blob location.'}
-            if ($hasSource) {
-                if ((Get-AdaptiveStagedBlobHash $from $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: source digest mismatch.'}
+        if ($journal.State -ceq 'INTENT') {
+            foreach($desc in $descriptors) {
                 & $guard
-                & $MoveBlob $from $to
+                $from=Assert-AdaptiveStagePath (Join-Path $source "sha256-$($desc.Digest)") -MayNotExist
+                $to=Assert-AdaptiveStagePath (Join-Path $layout.Blobs "sha256-$($desc.Digest)") -MayNotExist
+                $hasSource=[IO.File]::Exists($from);$hasDestination=[IO.File]::Exists($to)
+                if ($hasSource -eq $hasDestination -or ($journal.State -ceq 'DONE' -and $hasSource)) {throw 'STORE: missing or ambiguous blob location.'}
+                if ($hasSource) {
+                    if ((Get-AdaptiveStagedBlobHash $from $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: source digest mismatch.'}
+                    & $guard
+                    & $MoveBlob $from $to
+                }
+                if ([IO.File]::Exists($from) -or ![IO.File]::Exists($to) -or
+                    (Get-AdaptiveStagedBlobHash $to $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: destination verification failed.'}
             }
-            if ([IO.File]::Exists($from) -or ![IO.File]::Exists($to) -or
-                (Get-AdaptiveStagedBlobHash $to $desc.Bytes $DeadlineUtc $guard) -cne $desc.Digest) {throw 'STORE: destination verification failed.'}
         }
         & $guard
         $null=Assert-AdaptiveStagePath $layout.Manifest -MayNotExist

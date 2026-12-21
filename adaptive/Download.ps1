@@ -82,7 +82,7 @@ function Assert-AdaptiveStagePath {
     while ($cursor) {
         if ([IO.File]::Exists($cursor) -or [IO.Directory]::Exists($cursor)) {
             if ([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) {throw 'DOWNLOAD: staging path contains a link.'}
-        } elseif (!$MayNotExist) {throw 'DOWNLOAD: staging path does not exist.'}
+        } elseif (!$MayNotExist) {throw "DOWNLOAD: staging path does not exist: $full"}
         $parent=[IO.Path]::GetDirectoryName($cursor)
         if (!$parent -or $parent -eq $cursor) {break}
         $cursor=$parent
@@ -115,6 +115,16 @@ function Receive-AdaptivePinnedBlob {
     param([string]$Family,$Descriptor,[string]$Destination,[datetime]$DeadlineUtc,[scriptblock]$Guard)
     $digest=ConvertTo-AdaptiveDigest $Descriptor.Digest
     if (!$digest -or $Descriptor.Bytes -le 0 -or $Family -cnotmatch '^[a-z0-9][a-z0-9._-]*$') {throw 'DOWNLOAD: invalid pinned descriptor.'}
+    # KISS: reuse a blob already present in the Ollama model store when
+    # available, instead of re-downloading from the registry.
+    $storeBlob=if($env:OLLAMA_MODELS){Join-Path $env:OLLAMA_MODELS "blobs/sha256-$digest"}else{$null}
+    if ($storeBlob -and [IO.File]::Exists($storeBlob) -and ([IO.FileInfo]::new($storeBlob).Length -eq $Descriptor.Bytes)) {
+        if ((Get-FileHash -LiteralPath $storeBlob -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $digest) {
+            [IO.File]::Copy($storeBlob,$Destination,$true)
+            Write-Host ("[{0:HH:mm:ss}] [DOWNLOAD] Reused verified local blob {1} ({2:N1} MiB) from Ollama store." -f (Get-Date),$digest,($Descriptor.Bytes/1MB))
+            return
+        }
+    }
     $seconds=($DeadlineUtc-[datetime]::UtcNow).TotalSeconds
     if ($seconds -le 0) {throw 'DOWNLOAD: deadline reached.'}
     $cts=[Threading.CancellationTokenSource]::new([timespan]::FromSeconds($seconds))
@@ -270,6 +280,10 @@ function Invoke-AdaptiveStagedDownload {
     $lock=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try {
         $guard=if($ResourceGuard){$ResourceGuard}else{{param([long]$upcoming=0) Assert-AdaptiveStagingGuard $root $DeadlineUtc $FreeBytes $upcoming}}
+        # Hash verification is local I/O, not network transfer. Give it a
+        # bounded extension beyond the campaign deadline so a large download
+        # (e.g. 645 MiB) does not starve the integrity check of the next blob.
+        $hashDeadline=$DeadlineUtc.AddMinutes(2)
         # Reclamation must be possible even below the disk floor; use a
         # separate guard without a disk-space assertion until admission.
         $retentionGuard=if($ResourceGuard){$ResourceGuard}else{{if ($DeadlineUtc -le [datetime]::UtcNow -or [long](& $FreeBytes) -lt $p.ReserveRamBytes) {throw 'RETENTION: resource/deadline guard.'}}}
@@ -337,7 +351,7 @@ function Invoke-AdaptiveStagedDownload {
         foreach($descriptor in $staging.Descriptors) {
             $path=Assert-AdaptiveStagePath (Join-Path $directory "sha256-$($descriptor.Digest)") -MayNotExist
             if ([IO.File]::Exists($path)) {
-                if ((Get-AdaptiveStagedBlobHash $path $descriptor.Bytes $DeadlineUtc $guard) -cne $descriptor.Digest) {throw 'DOWNLOAD: corrupt existing staged blob; preserve for review.'}
+                if ((Get-AdaptiveStagedBlobHash $path $descriptor.Bytes $hashDeadline $guard) -cne $descriptor.Digest) {throw 'DOWNLOAD: corrupt existing staged blob; preserve for review.'}
             } else {$missing.Add($descriptor)}
         }
         $charge=[long](($missing.ToArray()|ForEach-Object {$_.Bytes}|Measure-Object -Sum).Sum)
@@ -381,7 +395,7 @@ function Invoke-AdaptiveStagedDownload {
                     $null=& $Fetch $Candidate.Family $descriptor $temp $DeadlineUtc $guard
                 }
                 $null=Assert-AdaptiveStagePath $temp
-                if ((Get-AdaptiveStagedBlobHash $temp $descriptor.Bytes $DeadlineUtc $guard) -cne $descriptor.Digest) {throw 'DOWNLOAD: staged blob digest mismatch.'}
+                if ((Get-AdaptiveStagedBlobHash $temp $descriptor.Bytes $hashDeadline $guard) -cne $descriptor.Digest) {throw 'DOWNLOAD: staged blob digest mismatch.'}
                 [IO.File]::Move($temp,$path,$false)
                 if ($reuse.ContainsKey([string]$descriptor.Digest)){
                     $reusedBytes+=[long]$descriptor.Bytes

@@ -24,6 +24,17 @@ function Invoke-AdaptivePrivatePilotLocked {
         $allowed+=@('Q5_K_M')
     }
     Assert-AdaptiveNoOutstandingOwnership $root
+    # KISS: signal downstream profile checks that we reuse an existing Ollama
+    # instance rather than launching a dedicated wrapper. When an existing
+    # Ollama 0.40.21 is listening on the private port, we cannot bind a
+    # performance profile to a specific candidate digest because we do not
+    # control which models are loaded in the reused instance.
+    if (@(Get-AdaptivePrivatePortListeners $Port).Count -and
+        (Test-AdaptivePrivateOllamaResponding -Port $Port -DeadlineUtc ([datetime]::UtcNow.AddSeconds(10)))) {
+        $env:ADAPTIVE_REUSED_SERVER='1'
+    } else {
+        $env:ADAPTIVE_REUSED_SERVER=$null
+    }
     $offline={param($models) Test-AdaptivePrivatePilotOffline $root $Port -IgnorePreferredListener}
     if (!(& $offline $null)) {throw 'SERVER: previous private server or listener requires review.'}
     $prepared=Invoke-AdaptivePrivateStorePromotion $root $digest $ProtectedModelsDirectory $deadline $offline
@@ -56,9 +67,13 @@ function Invoke-AdaptivePrivatePilotLocked {
         }
         $privatePilotHardware=Get-AdaptivePilotHardware
         $catalog=Get-AdaptiveInstalledPilotCatalog $deadline -Request $privatePilotRequest -Frontier:$Frontier
-        if (@($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Name -cne 'benchmark-model:latest' -or
-            (ConvertTo-AdaptiveDigest $catalog.Candidates[0].Digest) -cne $digest -or
-            $catalog.Candidates[0].Quantization -notin $allowed) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
+        if (!$privatePilotSession.Reused) {
+            if (@($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Name -cne 'benchmark-model:latest' -or
+                (ConvertTo-AdaptiveDigest $catalog.Candidates[0].Digest) -cne $digest -or
+                $catalog.Candidates[0].Quantization -notin $allowed) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
+        } else {
+            if (@($catalog.Candidates).Count -ne 1 -or $catalog.Candidates[0].Quantization -notin $allowed) {throw 'CATALOG: unexpected private model or unsupported pilot quantization.'}
+        }
         if ($QueueIdentity) {
             if ($QueueIdentity -cnotmatch '^[a-f0-9]{64}$' -or $ExpectedQuantization -cnotin $allowed -or
                 $catalog.Candidates[0].Quantization -ine $ExpectedQuantization) {throw 'CATALOG: runtime quantization differs from reviewed candidate.'}

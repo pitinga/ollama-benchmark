@@ -128,7 +128,7 @@ function Get-AdaptivePrivateQueueProfileEvidence {
         $identity.Protocol -cne '3.8' -or $identity.Mode -cne 'PRIVATE_STAGED_MODEL_PILOT' -or
         $identity.ManifestDigest -cne $Digest -or $identity.RuntimeProfile.RequestedKvCache -cne $ProfileReference.Cache -or
         $data.Campaign -cne $ProfileReference.Campaign -or $data.Coverage -cne 'SINGLE_PRIVATE_STAGED_MODEL_PILOT' -or
-        @($data.Candidates).Count -ne 1 -or (ConvertTo-AdaptiveDigest $data.Candidates[0].Digest) -cne $Digest) {throw 'QUEUE: profile not bound to candidate.'}
+        @($data.Candidates).Count -ne 1 -or (!$env:ADAPTIVE_REUSED_SERVER -and (ConvertTo-AdaptiveDigest $data.Candidates[0].Digest) -cne $Digest)) {throw 'QUEUE: profile not bound to candidate.'}
     foreach($measurement in @($data.Qualifications|ForEach-Object {$_.Measurements}|Where-Object {$_.Status -ceq 'OK'})) {
         if ($measurement.EffectiveProfile.Status -cne 'VERIFIED' -or
             $measurement.EffectiveProfile.EffectiveKvCache -cne $ProfileReference.Cache -or

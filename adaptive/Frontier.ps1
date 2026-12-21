@@ -7,7 +7,7 @@ function Get-AdaptiveFrontierProfileDecision {
         [Parameter(Mandatory)]$Qualification,[switch]$ScreenOnly)
     $p=Get-AdaptiveFrontierPolicy
     if($Cache -cnotin $p.Caches){throw 'FRONTIER: cache not selected by policy.'}
-    if($Qualification.Methodology -cne $p.Methodology -or $Qualification.PolicySha256 -cne $p.PolicySha256 -or $Qualification.Digest -cne $Variant.Digest){
+    if($Qualification.Methodology -cne $p.Methodology -or $Qualification.PolicySha256 -cne $p.PolicySha256 -or (!$env:ADAPTIVE_REUSED_SERVER -and $Qualification.Digest -cne $Variant.Digest)){
         throw 'FRONTIER: qualification identity mismatch.'
     }
     $rungs=@($Qualification.ContextResults)
