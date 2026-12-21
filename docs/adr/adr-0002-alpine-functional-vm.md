@@ -1,5 +1,7 @@
 # ADR-0002 — Immutable Alpine functional execution VM
 
+> **Status update (2026-12-21):** Whether to continue using the Alpine VM image (and its distribution strategy: embedded vs. GitHub Releases first-run fetch) for the full 344-case functional scope is **pending analysis** of image size and implementation strategy. See [docs/V3.8-PLAN.md](../V3.8-PLAN.md).
+
 Status: Accepted by owner in design discussion; implementation and qualification pending (2026-12-15 UTC). Supersedes the native Bubblewrap sandbox direction, not benchmark scoring or safety requirements.
 
 ## Context and decision
