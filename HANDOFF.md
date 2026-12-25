@@ -1,6 +1,6 @@
 # Project handoff — Ollama Benchmark
 
-- **Last updated:** 2026-12-21 UTC
+- **Last updated:** 2026-12-25 UTC
 - **Repository:** [pitinga/ollama-benchmark](https://github.com/pitinga/ollama-benchmark)
 - **Active branches:** `develop` (sole V3.8 integration branch) and `main` (stable V3.7 at `f6b2d35`). All extra feature/work branches (`feature/v3.8-adaptive`, `feature/functional-coding-benchmarks`, `feature/overnight-benchmark`, `work/lts-language-policy-20261208`, `work/v3.8-adaptive`) and Draft PR #3 have been retired/closed.
 
@@ -23,6 +23,10 @@
 
 1. Analyze functional execution/isolation strategy and image-size tradeoffs for the full **344-case** scope (330 functional + 14 heuristic).
 2. Finalize RC1 delivery and run physical Windows 10 (Intel Iris Xe) validation before any promotion to `main`.
+
+### Deferred V3.9 research (2026-12-25)
+
+Owner requested recording [Magnitude comparison and microbenchmark research](docs/V3.9-MAGNITUDE-RESEARCH.md) for V3.9. Pinned source inspection only; no runtime or policy changes. Resume after V3.8 acceptance: assess minimal profiler and Ollama-calibrated advisory estimates, then optional engine comparison. Existing V3.8 next actions unchanged. Documentation-only cycle; no CI requested. Branch protection read unavailable (403); current develop/main and workflow triggers inspected, no open PR.
 
 ## 4. Skills Consulted (`AGENTS.md`)
 

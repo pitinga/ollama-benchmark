@@ -40,6 +40,10 @@ Recorded 2026-12-05. Exploratory backlog only, not an approved implementation mi
 | ollama-model-catalog | Discover models, collect and audit metadata, identify families/variants, deduplicate manifests/aliases, maintain provenance, and publish a compact hierarchical versioned JSON catalog (`Family -> Generation -> Variant -> Size -> Quantization`). |
 | ollama-benchmark (V3.9) | Consume the published catalog, provide family selection, screen local hardware, navigate branches, run performance/quality benchmarks with adaptive pruning, and consolidate reproducible results. |
 
+### V3.9 research backlog — Magnitude (2026-12-25)
+
+[Research and microbenchmark notes](docs/V3.9-MAGNITUDE-RESEARCH.md): investigate Seismic-style hardware profiling, calibrated pre-download decode estimates and advisory candidate ordering; optional Magnitude backend comparison. Owner approved recording research only. Preserve V3.8 scope and existing V3.9 catalog separation; implementation deferred until V3.8 acceptance.
+
 ## Architecture and Clean Code review backlog (2026-12-14)
 
 **Status:** Analysis and prioritization only; no blanket refactoring authorized.
