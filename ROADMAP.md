@@ -48,6 +48,10 @@ Recorded 2026-12-05. Exploratory backlog only, not an approved implementation mi
 
 [Comparative tooling research](docs/V3.9-TOOLING-RESEARCH.md): GGUF Parser, LLMFit, Magnitude, RooflineDiag, inference-calc, llama.cpp, LLM-Viewer, Vidur, llmspeed and other candidates. Investigate direct reuse, hardware microbenchmarks, predictive screening and calibration before implementing new components. Research only; no V3.8 scope changes.
 
+### V3.9 research backlog — autonomous catalog and community evidence (2026-12-25)
+
+[Catalog automation comparison](docs/V3.9-TOOLING-RESEARCH.md#catalog-wide-automation--follow-up) and [community benchmark research](docs/V3.9-COMMUNITY-BENCHMARK-RESEARCH.md): prioritize automatic discovery and adaptive real qualification without requiring model selection; investigate Local-Bench and LLMFit's GitHub PR/JSON corpus, offline distribution and calibration. Research only, no implementation or V3.8 scope change.
+
 ## Architecture and Clean Code review backlog (2026-12-14)
 
 **Status:** Analysis and prioritization only; no blanket refactoring authorized.
