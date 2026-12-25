@@ -44,6 +44,10 @@ Recorded 2026-12-05. Exploratory backlog only, not an approved implementation mi
 
 [Research and microbenchmark notes](docs/V3.9-MAGNITUDE-RESEARCH.md): investigate Seismic-style hardware profiling, calibrated pre-download decode estimates and advisory candidate ordering; optional Magnitude backend comparison. Owner approved recording research only. Preserve V3.8 scope and existing V3.9 catalog separation; implementation deferred until V3.8 acceptance.
 
+### V3.9 research backlog — external tooling (2026-12-25)
+
+[Comparative tooling research](docs/V3.9-TOOLING-RESEARCH.md): GGUF Parser, LLMFit, Magnitude, RooflineDiag, inference-calc, llama.cpp, LLM-Viewer, Vidur, llmspeed and other candidates. Investigate direct reuse, hardware microbenchmarks, predictive screening and calibration before implementing new components. Research only; no V3.8 scope changes.
+
 ## Architecture and Clean Code review backlog (2026-12-14)
 
 **Status:** Analysis and prioritization only; no blanket refactoring authorized.
